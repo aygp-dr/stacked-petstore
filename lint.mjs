@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fault } from './faults.mjs';
+import { validatePets } from './lib/pets.mjs';
 
 const mode = process.argv[2];
 const findings = [];
@@ -13,16 +14,7 @@ const SHA = process.env.BUILD_SHA || 'dev';
 if (mode === 'src') {
   const pets = JSON.parse(fs.readFileSync('data/pets.json', 'utf8'));
   if (fault() === 'bad-data') pets.push({ ...pets[0] });
-  const seen = new Set();
-  for (const pet of pets) {
-    const where = `data/pets.json ${pet.id}`;
-    if (!/^[a-z0-9-]+$/.test(pet.id || '')) findings.push(`${where}: id must be lowercase letters, digits, hyphens`);
-    if (seen.has(pet.id)) findings.push(`${where}: duplicate id`);
-    seen.add(pet.id);
-    if (!String(pet.name || '').trim()) findings.push(`${where}: empty name`);
-    if (!['dog', 'cat', 'rabbit', 'parrot'].includes(pet.species)) findings.push(`${where}: unknown species ${pet.species}`);
-    if (!Number.isInteger(pet.age) || pet.age < 0 || pet.age > 30) findings.push(`${where}: age must be an integer 0-30`);
-  }
+  findings.push(...validatePets(pets));
 } else if (mode === 'dist') {
   const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
   const files = walk(OUT);

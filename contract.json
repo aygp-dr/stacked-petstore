@@ -1,0 +1,12 @@
+{
+  "routes": ["", "pets/", "faq/", "contact/", "404.html", "version.json", "health.json", "app.js", "style.css"],
+  "pet_pages": true,
+  "json": {
+    "version.json": {"sha": "string"},
+    "health.json": {"status": "string", "sha": "string"}
+  },
+  "ids": {
+    "": ["build", "pets"],
+    "contact/": ["build", "contact-form"]
+  }
+}

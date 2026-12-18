@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fault } from './faults.mjs';
+import { ageText, esc, speciesOf } from './lib/pets.mjs';
 
 const FAULT = fault();
 const SHA = process.env.BUILD_SHA || 'dev';
@@ -12,9 +13,10 @@ const DEPLOY = process.env.DEPLOY === '1';
 if (FAULT === 'build-crash') { console.error('build: planted fault build-crash'); process.exit(1); }
 
 const pets = JSON.parse(fs.readFileSync('data/pets.json', 'utf8'));
-const esc = (text) => String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const ageText = (age) => (age === 0 ? 'under a year' : age === 1 ? '1 year' : `${age} years`);
 const faqHref = FAULT === 'broken-link' ? `${BASE}faqs/` : `${BASE}faq/`;
+const contactLink = FAULT === 'route-removed' ? '' : `<a href="${BASE}contact/">Contact</a>`;
+// Built at run time so that no file in the repository contains the pattern itself.
+const planted = FAULT === 'leaked-key' ? `\n<!-- ${'AKIA' + 'IOSFODNN7' + 'EXAMPLE'} -->` : '';
 
 const layout = (title, body) => `<!DOCTYPE html>
 <html lang="en">
@@ -26,10 +28,10 @@ const layout = (title, body) => `<!DOCTYPE html>
 <link rel="stylesheet" href="${BASE}style.css">
 </head>
 <body>
-<header><a href="${BASE}" id="home">Petstore</a><nav><a href="${BASE}">Pets</a><a href="${faqHref}">FAQ</a><a href="${BASE}contact/">Contact</a></nav></header>
+<header><a href="${BASE}" id="home">Petstore</a><nav><a href="${BASE}">Pets</a><a href="${faqHref}">FAQ</a>${contactLink}</nav></header>
 <main>
 ${body}
-</main>
+</main>${planted}
 <footer>build <code id="build">${esc(SHA)}</code></footer>
 <script src="${BASE}app.js"></script>
 </body>
@@ -37,7 +39,7 @@ ${body}
 `;
 
 const card = (pet) => `<li class="pet" data-species="${esc(pet.species)}"><a href="${BASE}pets/${esc(pet.id)}/">${esc(pet.name)}</a><span>${esc(pet.species)}, ${ageText(pet.age)}</span></li>`;
-const species = [...new Set(pets.map((pet) => pet.species))].sort();
+const species = speciesOf(pets);
 const listPage = layout('Pets', `<h1>Find a pet</h1>
 <div id="filters" role="group" aria-label="Species"><button type="button" data-filter="all" aria-pressed="true">All</button>${species.map((name) => `<button type="button" data-filter="${esc(name)}" aria-pressed="false">${esc(name)}</button>`).join('')}</div>
 <ul id="pets">${pets.map(card).join('\n')}</ul>`);
@@ -46,7 +48,7 @@ const petPage = (pet) => layout(pet.name, `<h1 id="pet-name">${esc(pet.name)}</h
 <p>${esc(pet.species)}, ${ageText(pet.age)}</p>
 ${FAULT === 'adopt-missing' ? '' : `<button type="button" id="adopt">Adopt ${esc(pet.name)}</button>`}
 <form id="adopt-form" hidden novalidate data-pet="${esc(pet.name)}">
-<label for="adopter">Your name</label><input id="adopter" name="adopter" autocomplete="name">
+${FAULT === 'unlabelled-input' ? '' : '<label for="adopter">Your name</label>'}<input id="adopter" name="adopter" autocomplete="name">
 <p id="adopt-error" class="error" hidden>Enter your name.</p>
 <button type="submit">Send request</button>
 </form>
@@ -68,6 +70,7 @@ const pages = {
 <p id="contact-thanks" hidden>Thanks, we'll be in touch.</p>`),
 };
 for (const pet of pets) pages[`pets/${pet.id}/`] = petPage(pet);
+if (FAULT === 'route-removed') delete pages['contact/'];
 
 fs.rmSync(OUT, { recursive: true, force: true });
 for (const [route, html] of Object.entries(pages)) {
@@ -77,9 +80,11 @@ for (const [route, html] of Object.entries(pages)) {
 fs.writeFileSync(path.join(OUT, '404.html'), layout('Not found', `<h1 id="not-found">No such page</h1><p><a href="${BASE}">Back to the pets</a></p>`));
 fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
 const appJs = fs.readFileSync('site/app.js', 'utf8');
-fs.writeFileSync(path.join(OUT, 'app.js'), (FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : '') + appJs);
+const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
+const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : '';
+fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + appJs + scriptSuffix);
 const servedSha = DEPLOY && FAULT === 'wrong-sha' ? '0000000000000000000000000000000000000000' : SHA;
 fs.writeFileSync(path.join(OUT, 'version.json'), JSON.stringify({ sha: servedSha }) + '\n');
-fs.writeFileSync(path.join(OUT, 'health.json'), JSON.stringify({ status: 'ok', sha: servedSha }) + '\n');
+fs.writeFileSync(path.join(OUT, 'health.json'), JSON.stringify(FAULT === 'field-renamed' ? { state: 'ok', sha: servedSha } : { status: 'ok', sha: servedSha }) + '\n');
 fs.writeFileSync(path.join(OUT, '.nojekyll'), '');
 console.log(`build: ${Object.keys(pages).length} routes -> ${OUT} (sha ${SHA}, base ${BASE}${FAULT ? `, fault ${FAULT}` : ''})`);
