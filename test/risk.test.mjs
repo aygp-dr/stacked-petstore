@@ -1,0 +1,71 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { decide, floor, matches, TIERS } from '../lib/risk.mjs';
+
+const config = JSON.parse(fs.readFileSync(new URL('../risk.json', import.meta.url), 'utf8'));
+const directory = new URL('../fixtures/risk/', import.meta.url);
+const file = (path, status = 'modified', additions = 1, deletions = 0) => ({ path, status, additions, deletions });
+
+test('path patterns match what they say', () => {
+  assert.ok(matches('README.md', config.low) && matches('docs/a/b.md', config.low) && matches('a/b/NOTES.md', config.low));
+  assert.ok(!matches('site/app.js', config.low));
+  assert.ok(matches('.github/workflows/ci.yml', config.high) && matches('gates/risk.mjs', config.high) && matches('REVIEW.md', config.high));
+  assert.ok(!matches('lib/pets.mjs', config.high) && !matches('gate.mjs.bak', config.high));
+});
+
+for (const name of fs.readdirSync(directory).filter((f) => f.endsWith('.json')).sort()) {
+  test(`recorded pull request: ${name.replace('.json', '')}`, () => {
+    const { expect, ...input } = JSON.parse(fs.readFileSync(new URL(name, directory), 'utf8'));
+    const result = decide(input, config);
+    assert.deepEqual({ tier: result.tier, required: result.required, pass: result.pass }, expect);
+  });
+}
+
+// Properties, over seeded random pull requests: nothing may ever lower a tier or let fewer people through.
+let state = 42;
+const random = () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 4294967296; };
+const pick = (list) => list[Math.floor(random() * list.length)];
+const paths = ['README.md', 'docs/model.md', 'site/app.js', 'site/style.css', 'data/pets.json', 'lib/pets.mjs', 'test/pets.test.mjs', 'e2e/store.spec.mjs',
+  '.github/workflows/ci.yml', 'gate.mjs', 'gates/budget.mjs', 'budget.json', 'package.json', 'REVIEW.md', 'build.mjs'];
+const randomFiles = () => Array.from({ length: 1 + Math.floor(random() * 5) }, () => file(pick(paths), pick(['modified', 'added', 'removed']), Math.floor(random() * 120), Math.floor(random() * 60)));
+
+test('adding a file to a change never lowers its tier', () => {
+  for (let i = 0; i < 500; i++) {
+    const files = randomFiles();
+    assert.ok(floor([...files, file(pick(paths))], config).tier >= floor(files, config).tier);
+  }
+});
+
+test('a label can raise a tier and can never lower it below the floor', () => {
+  for (let i = 0; i < 500; i++) {
+    const files = randomFiles();
+    const base = decide({ files, commits: [], reviews: [], labels: [], author: 'a', head: 'h' }, config);
+    for (const label of TIERS) {
+      const labelled = decide({ files, commits: [], reviews: [], labels: [`risk:${label}`], author: 'a', head: 'h' }, config);
+      assert.ok(labelled.required >= base.required);
+      assert.equal(labelled.floor, base.floor);
+    }
+  }
+});
+
+test('raising the floor in risk.json never lets fewer people through, and stops zero-person merges', () => {
+  for (let i = 0; i < 500; i++) {
+    const files = randomFiles();
+    const raised = floor(files, { ...config, raise: 1 });
+    assert.ok(raised.tier >= floor(files, config).tier);
+    assert.ok(raised.tier >= 1);
+  }
+});
+
+test('an approval that does not count never turns a failing change into a passing one', () => {
+  const input = { files: [file('site/app.js')], commits: [{ message: 'typed' }], labels: [], author: 'a', head: 'h' };
+  const bad = [
+    { user: 'r', bot: false, state: 'APPROVED', commit_id: 'older', submitted_at: '1' },
+    { user: 'x[bot]', bot: true, state: 'APPROVED', commit_id: 'h', submitted_at: '1' },
+    { user: 'a', bot: false, state: 'APPROVED', commit_id: 'h', submitted_at: '1' },
+    { user: 'r', bot: false, state: 'DISMISSED', commit_id: 'h', submitted_at: '1' },
+  ];
+  for (const review of bad) assert.equal(decide({ ...input, reviews: [review] }, config).pass, false);
+  assert.equal(decide({ ...input, reviews: bad }, config).pass, false);
+});

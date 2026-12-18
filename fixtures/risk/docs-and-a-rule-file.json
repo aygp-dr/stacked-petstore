@@ -1,0 +1,38 @@
+{
+ "expect": {
+  "tier": "high",
+  "required": 2,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [],
+ "files": [
+  {
+   "path": "README.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1
+  },
+  {
+   "path": "docs/x.md",
+   "status": "added",
+   "additions": 20,
+   "deletions": 0
+  },
+  {
+   "path": "REVIEW.md",
+   "status": "modified",
+   "additions": 2,
+   "deletions": 2
+  }
+ ],
+ "commits": [
+  {
+   "message": "typed by a person"
+  }
+ ],
+ "reviews": []
+}

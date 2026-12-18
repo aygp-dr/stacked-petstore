@@ -1,0 +1,18 @@
+# The pipeline and its rules. With "require review from code owners" on, GitHub itself asks the owner
+# to approve any change here, whatever a workflow in the pull request says.
+/.github/        @aygp-dr
+/gate.mjs        @aygp-dr
+/selftest.mjs    @aygp-dr
+/faults.mjs      @aygp-dr
+/gates/          @aygp-dr
+/lib/risk.mjs    @aygp-dr
+/lib/secrets.mjs @aygp-dr
+/scripts/        @aygp-dr
+/risk.json       @aygp-dr
+/contract.json   @aygp-dr
+/budget.json     @aygp-dr
+/package.json    @aygp-dr
+/package-lock.json @aygp-dr
+/REVIEW.md       @aygp-dr
+/AGENTS.md       @aygp-dr
+/CODEOWNERS      @aygp-dr

@@ -1,0 +1,34 @@
+{
+ "expect": {
+  "tier": "high",
+  "required": 2,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [],
+ "files": [
+  {
+   "path": ".github/workflows/ci.yml",
+   "status": "modified",
+   "additions": 3,
+   "deletions": 1
+  }
+ ],
+ "commits": [
+  {
+   "message": "typed by a person"
+  }
+ ],
+ "reviews": [
+  {
+   "user": "reviewer",
+   "bot": false,
+   "state": "APPROVED",
+   "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "submitted_at": "2026-12-18T10:00:00Z"
+  }
+ ]
+}
