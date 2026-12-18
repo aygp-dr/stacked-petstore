@@ -1,0 +1,10 @@
+# Bad on purpose: every permission.
+name: write-all
+on:
+  workflow_dispatch:
+permissions: write-all
+jobs:
+  anything:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "can do anything"

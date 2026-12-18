@@ -1,0 +1,9 @@
+# Bad on purpose: no permissions block, so the token gets whatever the repository default is.
+name: no-permissions
+on:
+  workflow_dispatch:
+jobs:
+  anything:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "permissions unknown"

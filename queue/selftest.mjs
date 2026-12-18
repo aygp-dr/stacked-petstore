@@ -1,0 +1,64 @@
+// Proves the queue's tests can fail. Each fault in DRIVER_FAULTS is planted in the driver
+// (QUEUE_FAULT), and the test case named for it must fail. A planted fault that every
+// case survives means those cases prove nothing, and this exits non-zero.
+// The workflow lint gets the same treatment: each bad fixture must be refused.
+//
+//   node queue/selftest.mjs            each fault against the case that must catch it
+//   node queue/selftest.mjs --full     each fault against every case (slow)
+//   node queue/selftest.mjs no-retry   one fault
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { DRIVER_FAULTS } from './driver.mjs';
+import { lint } from './lint-workflows.mjs';
+import { workDir } from './lab.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const args = process.argv.slice(2);
+const full = args.includes('--full');
+const names = args.filter((arg) => !arg.startsWith('--'));
+const WORK = workDir();
+const faults = Object.entries(DRIVER_FAULTS).filter(([name]) => !names.length || names.includes(name));
+if (names.some((name) => !DRIVER_FAULTS[name])) { console.error(`unknown fault; known: ${Object.keys(DRIVER_FAULTS).join(', ')}`); process.exit(2); }
+
+const runTests = (fault, cases) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [path.join(here, 'test.mjs'), ...cases], { env: { ...process.env, QUEUE_FAULT: fault, WORK: path.join(WORK, `fault-${fault}`), JOBS: full ? '2' : '1' } });
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { out += chunk; });
+  child.on('close', (status) => resolve({ status, out }));
+});
+
+const results = new Map();
+let next = 0;
+const worker = async () => {
+  while (next < faults.length) {
+    const [name, fault] = faults[next++];
+    results.set(name, await runTests(name, full ? [] : [fault.caughtBy]));
+  }
+};
+await Promise.all(Array.from({ length: Math.max(1, Number(process.env.JOBS) || Math.min(4, Math.floor(os.availableParallelism() / 2))) }, worker));
+
+let bad = 0;
+for (const [name, fault] of faults) {
+  const { status, out } = results.get(name);
+  const failed = [...out.matchAll(/^FAIL (T\d+)/gm)].map((match) => match[1]);
+  const caught = status !== 0 && failed.includes(fault.caughtBy);
+  if (!caught) bad++;
+  console.log(`${caught ? 'ok  ' : 'FAIL'} ${name}: ${fault.what}: expected ${fault.caughtBy} to fail, ${failed.length ? `failed: ${failed.join(' ')}` : 'nothing failed'}`);
+  if (!caught) console.log(out.slice(-1500));
+}
+
+if (!names.length) {
+  const fixtures = path.join(here, 'fixtures', 'workflows-bad');
+  const { findings, files } = lint(fixtures);
+  for (const file of files) {
+    const refused = findings.some((finding) => finding.startsWith(`${file}:`));
+    if (!refused) bad++;
+    console.log(`${refused ? 'ok  ' : 'FAIL'} workflow lint refuses ${file}`);
+  }
+  if (!files.length) { bad++; console.log('FAIL no bad workflow fixtures found'); }
+}
+console.log(bad ? `queue selftest: ${bad} planted fault(s) survived` : 'queue selftest: every planted fault is caught by the case that should catch it');
+process.exit(bad ? 1 : 0);

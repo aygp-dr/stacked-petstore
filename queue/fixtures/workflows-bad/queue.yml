@@ -1,0 +1,15 @@
+# Bad on purpose: the driver started by a pull request event would run the pull request's copy of it.
+name: queue
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  queue-drain:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      statuses: write
+    steps:
+      - run: echo "the driver, as edited by the pull request"
