@@ -20,16 +20,34 @@ const IDENTITY = {
   GIT_COMMITTER_EMAIL: 'petstore-queue@users.noreply.github.com',
 };
 
+// The remote could not be reached at all: nothing was sent, so asking again is safe for a read and
+// for a push alike. Seen 2026-12-18 from GitHub's own runners ("Failed to connect to github.com port
+// 443 after 14 ms") and it failed two runs of the driver. A refusal is an answer and never matches.
+export const unreachable = (stderr) => /Failed to connect to |Could not resolve host|Couldn't connect to server|Connection reset by peer|Connection timed out|Operation timed out|The requested URL returned error: 50[0234]/.test(stderr || '');
+// Cut off part way: the remote may or may not have acted. Safe to repeat for a read only.
+export const interrupted = (stderr) => /RPC failed|unexpected disconnect|remote end hung up unexpectedly|early EOF/.test(stderr || '');
+const NETWORK = new Set(['fetch', 'ls-remote', 'push']);
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 export class Git {
   // dir: a clone whose `origin` is the repository the queue serves.
   constructor(dir, env = process.env) { this.dir = dir; this.env = { ...env, ...IDENTITY }; }
 
   // run(args, { input, ok }): ok lists the exit codes that are answers, not errors.
   run(args, { input, ok = [0] } = {}) {
-    const result = spawnSync('git', args, { cwd: this.dir, env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-    if (result.error) throw result.error;
-    if (!ok.includes(result.status)) throw new Error(`git ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
-    return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
+    for (let attempt = 1; ; attempt++) {
+      const result = spawnSync('git', args, { cwd: this.dir, env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      if (result.error) throw result.error;
+      const again = result.status !== 0 && NETWORK.has(args[0]) && attempt < 4
+        && (unreachable(result.stderr) || (args[0] !== 'push' && interrupted(result.stderr)));
+      if (again) {
+        console.error(`queue: git ${args[0]} could not reach the remote (attempt ${attempt} of 4); trying again`);
+        pause((Number(this.env.QUEUE_NETWORK_PAUSE_MS) || 5000) * attempt);
+        continue;
+      }
+      if (!ok.includes(result.status)) throw new Error(`git ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
+      return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
+    }
   }
 
   out(args, options) { return this.run(args, options).out; }
