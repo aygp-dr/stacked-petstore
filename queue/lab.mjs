@@ -46,6 +46,11 @@ export class Lab {
     this.seenRecords = [];
   }
 
+  // The owner's first act on a new estate: tell the queue that main, as deployed, is its baseline.
+  async ready() { await this.driver({ fault: '' }).clear('test estate: main is deployed and verified', 'owner'); return this; }
+
+  static async make(work, name, options) { return new Lab(work, name, options).ready(); }
+
   sh(cwd, args, env = {}) {
     const result = spawnSync('git', args, { cwd, env: { ...GIT_ENV, ...env }, encoding: 'utf8' });
     if (result.status !== 0) throw new Error(`git ${args.join(' ')} (in ${cwd}): ${result.stderr}`);

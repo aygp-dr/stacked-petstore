@@ -1,6 +1,6 @@
 // Only the queue may write. main accepts a commit that carries the `queue` status, and any
-// workflow here that can write statuses could set it; any that can write contents could
-// move the production tag or the queue's refs. So the set of workflows holding those
+// workflow here that can write statuses (or checks, which satisfy the same rule) could set
+// it; any that can write contents could move the production tag or the queue's refs. So the set of workflows holding those
 // permissions is part of the queue's design, and this refuses a change that widens it.
 //
 //   node queue/lint-workflows.mjs [DIR]     zero findings or exit 1
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const WRITER = 'queue.yml';                       // the one workflow that may hold write permissions on the repository
-const GUARDED = ['contents', 'statuses'];         // the permissions that can move main, the tag or the queue's refs
+const GUARDED = ['contents', 'statuses', 'checks']; // can move main, the tag or the queue's refs, or report a required check
 const ONLY_BY_HAND = { 'queue.yml': ['schedule', 'workflow_dispatch'], 'deploy.yml': ['workflow_dispatch'] };
 
 // The top-level keys of `on:`, without a YAML parser: enough for workflows written one key per line.
@@ -37,8 +37,10 @@ export function lint(dir = '.github/workflows') {
     if (!lines.some((line) => /^permissions:/.test(line))) say('no top-level permissions: the token would get the repository default');
     for (const line of lines) {
       if (/^\s*permissions:\s*write-all/.test(line)) say('permissions: write-all');
-      const granted = line.match(/^\s*([a-z-]+):\s*write\s*$/);
-      if (granted && GUARDED.includes(granted[1]) && file !== WRITER) say(`${granted[1]}: write. Only ${WRITER} may hold it`);
+      // Block style, flow style ({contents: write}) and quoted values all count.
+      for (const granted of line.matchAll(/["']?\b([a-z-]+)["']?\s*:\s*["']?write\b/g)) {
+        if (GUARDED.includes(granted[1]) && file !== WRITER) say(`${granted[1]}: write. Only ${WRITER} may hold it`);
+      }
     }
     const on = triggers(lines);
     if (on.includes('pull_request_target')) say('pull_request_target is not used here');

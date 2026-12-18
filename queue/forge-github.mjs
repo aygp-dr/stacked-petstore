@@ -28,9 +28,22 @@ export class GitHubForge {
     return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
   }
 
-  get(route) { return JSON.parse(this.gh(['api', `repos/${this.repo}/${route}`]).out); }
+  // Reads are retried: a run waits on GitHub for many minutes, and one failed poll must not
+  // kill a driver that has a group in production. Writes are not, so nothing is posted twice.
+  read(args) {
+    for (let tries = 1; ; tries++) {
+      const result = this.gh(args, { ok: [0, 1] });
+      if (result.status === 0) return result.out;
+      if (tries === 5 || /HTTP 4\d\d/.test(result.err)) throw new Error(`gh ${args.join(' ')}: ${result.err}`);
+      spawnSync('sleep', [String(5 * tries)]);
+    }
+  }
 
-  pages(route) { return JSON.parse(this.gh(['api', '--paginate', '--slurp', `repos/${this.repo}/${route}`]).out || '[]').flat(); }
+  get(route) { return JSON.parse(this.read(['api', `repos/${this.repo}/${route}`])); }
+
+  pages(route) { return JSON.parse(this.read(['api', '--paginate', '--slurp', `repos/${this.repo}/${route}`]) || '[]').flat(); }
+
+  async openHeads() { return this.pages('pulls?state=open&per_page=100').map((pr) => ({ number: pr.number, head: pr.head.sha })); }
 
   post(route, body, method = 'POST') { return this.gh(['api', '-X', method, `repos/${this.repo}/${route}`, '--input', '-'], { input: JSON.stringify(body) }).out; }
 
@@ -71,7 +84,7 @@ export class GitHubForge {
     const result = spawnSync('node', ['gates/risk.mjs', '--pr', String(number), '--repo', this.repo, '--raise', String(raise)], { env: { ...this.env, GITHUB_STEP_SUMMARY: '' }, encoding: 'utf8' });
     if (result.status === 0) return { ok: true, text: result.stdout.trim() };
     if (result.status === 1) return { ok: false, text: result.stdout.trim() };
-    return { ok: false, text: `risk: could not be computed (exit ${result.status}), so the answer is no\n${result.stderr.trim()}`.trim() };
+    return { ok: false, unknown: true, text: `risk: could not be computed (exit ${result.status}), so the answer is no\n${result.stderr.trim()}`.trim() };
   }
 
   async label(number, { add = [], remove = [] }) {
@@ -97,30 +110,35 @@ export class GitHubForge {
       await sleep(5000);
       run = this.get(`actions/workflows/${file}/runs?event=workflow_dispatch&per_page=30`).workflow_runs.find((candidate) => (candidate.display_title || candidate.name || '').includes(nonce)) || null;
     }
-    if (!run) return { id: null, conclusion: 'not-started' };
+    if (!run) throw new Error(`${file} was dispatched on ${ref} and no run appeared within three minutes; nothing is blamed on a change for that`);
     const deadline = Date.now() + minutes * 60000;
     while (run.status !== 'completed') {
-      if (Date.now() > deadline) { this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1] }); return { id: run.id, conclusion: 'timed-out' }; }
+      if (Date.now() > deadline) { this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1] }); return { id: run.id, conclusion: 'timed-out', head: run.head_sha }; }
       await sleep(15000);
       run = this.get(`actions/runs/${run.id}`);
     }
-    return { id: run.id, conclusion: run.conclusion };
+    return { id: run.id, conclusion: run.conclusion, head: run.head_sha };
   }
 
   // staging.yml on the group ref: the gate (and the gate's selftest) on exactly that commit.
   // The run reports what it checked out and the digest of what it built; the driver compares.
-  async validate({ ref, sha }) {
+  async validate({ ref }) {
     const run = await this.runWorkflow('staging.yml', ref.replace(/^refs\/heads\//, ''), {}, { minutes: 40 });
-    if (!run.id) return { ok: false, stage: 'staging-not-started', run: null };
+    // The platform running out of time is not a verdict on the change: fail this run of the queue instead.
+    if (run.conclusion === 'timed-out') throw new Error(`staging run ${run.id} did not finish in 40 minutes and was cancelled; nothing is blamed on a change for that`);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verdict-'));
     const downloaded = this.gh(['run', 'download', String(run.id), '--repo', this.repo, '-n', 'verdict', '-D', dir], { ok: [0, 1] });
     const verdict = downloaded.status === 0 && fs.existsSync(path.join(dir, 'verdict.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8')) : null;
     fs.rmSync(dir, { recursive: true, force: true });
-    // No verdict: the run ended before the gate could say anything (install failed, or it ran out of time).
-    if (!verdict) return { ok: false, stage: run.conclusion === 'timed-out' ? 'staging-timeout' : 'setup', run: run.id };
+    // No verdict: the run ended before the gate could say anything (the change broke the install, say).
+    if (!verdict) return { ok: false, stage: 'setup', run: run.id };
     if (verdict.verdict !== 'PASS') return { ok: false, stage: verdict.stage || 'unknown', run: run.id };
     if (run.conclusion !== 'success') return { ok: false, stage: 'selftest', run: run.id };
-    return { ok: true, run: run.id, digest: verdict.digest, sha: verdict.sha, tree: verdict.tree, asked: sha };
+    // Which commit the run was on comes from GitHub, not from the run's own report: the report is
+    // written by code in the group. The tree follows from the commit. Both must also match the report.
+    const tree = spawnSync('git', ['rev-parse', `${run.head}^{tree}`], { encoding: 'utf8' }).stdout.trim();
+    const agrees = verdict.sha === run.head && verdict.tree === tree;
+    return { ok: true, run: run.id, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree };
   }
 
   // deploy.yml: `group` takes the build that staging run made; `rollback` puts the production tag's commit back.
@@ -148,7 +166,8 @@ export class GitHubForge {
 
   async wait(ms) { await sleep(ms); }
 
-  actor() { return this.env.GITHUB_ACTOR || 'unknown'; }
+  // The person who started this run. On a re-run GITHUB_ACTOR is still whoever started the first attempt.
+  actor() { return this.env.GITHUB_TRIGGERING_ACTOR || this.env.GITHUB_ACTOR || 'unknown'; }
 
   // Clearing a halt or the breaker is for whoever answers for production: admin by default.
   async requireMayClear() {

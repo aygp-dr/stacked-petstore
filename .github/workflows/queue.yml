@@ -24,8 +24,11 @@ on:
         description: why (required for clear and clear-breaker; it goes in the update log)
         required: false
 permissions: {}
+# One driver at a time. `status` only reads, so it does not wait behind a drain. GitHub keeps
+# one pending run per group: a clear queued behind a long drain can be displaced by the next
+# scheduled run, and is then simply started again.
 concurrency:
-  group: queue
+  group: ${{ inputs.action == 'status' && 'queue-status' || 'queue' }}
   cancel-in-progress: false
 jobs:
   queue-drain:

@@ -112,6 +112,8 @@ export class FakeForge {
       .map((pr) => ({ number: pr.number, title: pr.title, head: pr.head, fetchRef: `refs/heads/${pr.ref}`, labels: [...pr.labels], labeledAt: pr.labeledAt, draft: pr.draft, base: 'main' }));
   }
 
+  async openHeads() { const merged = this.merged(); return [...this.prs.values()].filter((pr) => this.state(pr.number, merged) === 'open').map((pr) => ({ number: pr.number, head: pr.head })); }
+
   async pr(number) { const pr = this.prs.get(number); return { number, state: this.state(number), head: pr.head, labels: [...pr.labels] }; }
 
   async checks(sha) { for (const pr of this.prs.values()) if (pr.checks[sha]) return { ...pr.checks[sha] }; return {}; }

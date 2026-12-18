@@ -1,0 +1,11 @@
+# Bad on purpose: the same permission, quoted, so a careless pattern would miss it.
+name: quoted-write
+on:
+  workflow_dispatch:
+permissions:
+  "statuses": "write"
+jobs:
+  attest:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "could mark any commit as validated"

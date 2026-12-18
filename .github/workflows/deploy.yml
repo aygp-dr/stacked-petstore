@@ -71,6 +71,10 @@ jobs:
               run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN" -q '[.path, .head_sha, .conclusion] | join(" ")')
               [ "$run" = ".github/workflows/staging.yml $SHA success" ] \
                 || { echo "::error::run $ARTIFACT_RUN is not a green staging run on $SHA (it is: $run)"; exit 1; }
+              # And only while the queue says it is taking this very commit to production: its log ends with that intent.
+              git fetch -q origin refs/queue/log
+              git log -1 --format=%B FETCH_HEAD | grep -q '"kind": "intent"' && git log -1 --format=%B FETCH_HEAD | grep -q "\"group_head\": \"$SHA\"" \
+                || { echo "::error::the queue's log does not end with an intent to deploy $SHA"; exit 1; }
               ;;
             rollback)
               [ "$(remote refs/tags/production)" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($(remote refs/tags/production)), not $SHA"; exit 1; }

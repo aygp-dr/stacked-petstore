@@ -1,0 +1,10 @@
+# Bad on purpose: the same permission in flow style, on one line.
+name: flow-map
+on:
+  workflow_dispatch:
+permissions: {contents: write}
+jobs:
+  move:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "could push refs/tags/production"

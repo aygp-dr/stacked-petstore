@@ -38,7 +38,7 @@ function invariants(t, lab, expect = {}) {
     t.check(`I2 record ${landed.seq}: the landed commit is the one staging validated`, lab.forge.calls.validate.some((call) => call.ok && call.sha === landed.group_head) && landed.main === landed.group_head);
     t.check(`I2 record ${landed.seq}: production served that commit before it landed`, lab.forge.calls.deploy.some((call) => call.ok && call.mode === 'group' && call.sha === landed.group_head));
   }
-  const baseline = [...records].reverse().find((r) => ['landed', 'clear', 'adopt'].includes(r.kind));
+  const baseline = [...records].reverse().find((r) => ['landed', 'clear'].includes(r.kind));
   t.check('I3 main is where the queue last left it', expect.outside ? baseline?.main !== main && halted : baseline?.main === main, `main ${main}, last record ${baseline?.main}`);
   if (expect.servingUnknown) t.check('I4 exception: production is in a state nobody verified, and the queue is halted for it', lab.forge.production.serving !== tag && halted);
   else t.check('I4 production serves the commit the production tag names', lab.forge.production.serving === tag, `serving ${lab.forge.production.serving}, production tag ${tag}`);
@@ -68,7 +68,7 @@ test('T01', 'four clean changes: one group, one validation, one deploy, all land
   t.equal('the run ends idle', result.state, 'idle');
   t.equal('one validation of all four', lab.validations(), ['1+2+3+4']);
   t.equal('one deploy to production', lab.deploys(), ['group:ok']);
-  t.equal('the log: adopt, intent, landed', lab.kinds(), ['adopt', 'intent', 'landed']);
+  t.equal('the log: adopt, intent, landed', lab.kinds(), ['clear', 'intent', 'landed']);
   const landed = lab.records().at(-1);
   t.equal('the record names the four', landed.prs.map((p) => p.number), [1, 2, 3, 4]);
   t.equal('the record has old and new main', [landed.old_main, landed.main], [before, lab.main()]);
@@ -95,7 +95,7 @@ test('T02', 'one member has a planted fault: only it is ejected, the rest land',
   t.equal('#3 is open and ejected', [lab.forge.state(3), lab.labels(3)], ['open', [LABEL.ejected]]);
   t.check('#3 is told the stage', lab.comments(3).includes('failed at `e2e`') && lab.comments(3).includes('one retry'), lab.comments(3));
   t.check('nothing of #3 is on main', !lab.has(lab.main(), 'fault.json') && !lab.has(lab.main(), 'files/three.txt'));
-  t.equal('the log', lab.kinds(), ['adopt', 'split', 'intent', 'landed', 'split', 'retry', 'ejected:failed', 'intent', 'landed']);
+  t.equal('the log', lab.kinds(), ['clear', 'split', 'intent', 'landed', 'split', 'retry', 'ejected:failed', 'intent', 'landed']);
   t.equal('the ejection names the stage', lab.records().find((r) => r.kind === 'ejected').stage, 'e2e');
   invariants(t, lab);
 });
@@ -110,7 +110,8 @@ test('T03', 'a fault only production shows: rolled back, split, ejected without 
   t.equal('#1 is merged', lab.forge.state(1), 'merged');
   t.equal('#2 is open and ejected', [lab.forge.state(2), lab.labels(2)], ['open', [LABEL.ejected]]);
   t.check('#2 is told it failed in production and was not retried', lab.comments(2).includes('failed in production') && lab.comments(2).includes('not retried'));
-  t.equal('the log', lab.kinds(), ['adopt', 'intent', 'rolled-back:production', 'split', 'intent', 'landed', 'intent', 'rolled-back:production', 'ejected:production']);
+  t.equal('the log', lab.kinds(), ['clear', 'intent', 'rolled-back:production', 'split', 'intent', 'landed', 'intent', 'rolled-back:production', 'ejected:production']);
+  t.check('one production fault, found by splitting, is counted once: the breaker stays closed', !lab.kinds().includes('breaker-trip') && lab.records().filter((r) => r.kind === 'rolled-back').map((r) => Boolean(r.split)).join() === 'false,true');
   t.check('main moved once, to #1 alone', lab.remote(['rev-list', '--first-parent', '--count', `${before}..${lab.main()}`]) === '1' && !lab.has(lab.main(), 'fault.json'));
   invariants(t, lab);
 });
@@ -143,7 +144,7 @@ test('T05', 'a rename against an edit of the old path is a conflict, in either o
   t.check('the comment names the old path', lab.comments(2).includes('`a.txt`'), lab.comments(2));
   t.equal('the edit was not carried across the rename', lab.read(lab.main(), 'renamed.txt'), 'one\ntwo\nthree');
   invariants(t, lab);
-  const other = new Lab(WORK, 'T05-reversed', { fault: FAULT });
+  const other = await Lab.make(WORK, 'T05-reversed', { fault: FAULT });
   other.pr('fix: edit a.txt', { 'a.txt': 'one\ntwo\nTHREE\n' });
   other.pr('refactor: rename a.txt', { 'a.txt': null, 'renamed.txt': 'one\ntwo\nthree\n' });
   await other.drive();
@@ -193,7 +194,7 @@ test('T07', 'a member\'s branch moves after validation: production rolled back, 
   t.check('#2 is told its branch moved', lab.comments(2).includes('the branch moved'), lab.comments(2));
   t.check('nothing of #2 is on main, old head or new', !lab.has(lab.main(), 'files/two.txt') && !lab.has(lab.main(), 'files/two-more.txt'));
   t.check('#2\'s branch is the commit its author pushed', lab.ref('refs/heads/change-2') === pushed);
-  t.equal('the log', lab.kinds(), ['adopt', 'intent', 'ejected:head-moved', 'rolled-back:member-changed', 'intent', 'landed']);
+  t.equal('the log', lab.kinds(), ['clear', 'intent', 'ejected:head-moved', 'rolled-back:member-changed', 'intent', 'landed']);
   invariants(t, lab);
 });
 
@@ -202,7 +203,7 @@ test('T08', 'a change that fails once on staging passes its retry and lands', as
   await lab.drive();
   t.equal('validated twice alone', lab.validations(), ['1', '1']);
   t.equal('it is merged', [lab.forge.state(1), lab.labels(1)], ['merged', [LABEL.landed]]);
-  t.equal('the log has the retry, and the landing says it came after one', lab.kinds(), ['adopt', 'retry', 'intent', 'landed']);
+  t.equal('the log has the retry, and the landing says it came after one', lab.kinds(), ['clear', 'retry', 'intent', 'landed']);
   t.equal('after_retry is recorded', lab.records().at(-1).after_retry, true);
   invariants(t, lab);
 });
@@ -220,7 +221,6 @@ test('T09', 'a change that fails its retry too is ejected with the stage; it is 
 });
 
 test('T10', 'halt: set, honoured before admitting and again before landing, cleared only with a reason', async (t, lab) => {
-  await lab.drive();   // an empty first run: the queue takes main as its baseline
   lab.pr('feat: one', file('one'));
   await lab.driver({ fault: '' }).halt('planted', 'set by the test').catch(() => {});
   const first = await lab.drive();
@@ -261,7 +261,7 @@ test('T11', 'what landed is compared with what was validated: a difference halts
   t.equal('main is not the validated tree: halt', [result.state, result.reason], ['halted', 'tree-check']);
   t.check('the halt names both trees', /validated tree [0-9a-f]{40}/.test(lab.records().at(-1).detail), lab.records().at(-1).detail);
   invariants(t, lab, { halted: 'tree-check', outside: true });
-  const other = new Lab(WORK, 'T11-other-commit', { fault: FAULT });
+  const other = await Lab.make(WORK, 'T11-other-commit', { fault: FAULT });
   other.pr('feat: one', file('one'));
   const validate = other.forge.validate.bind(other.forge);
   other.forge.validate = async (request) => ({ ...(await validate(request)), sha: other.main(), tree: other.tree(other.main()) });
@@ -442,13 +442,27 @@ test('T21', 'a rollback that does not verify halts the queue and keeps the group
   invariants(t, lab);
 });
 
-test('T22', 'refusals: no baseline when production differs from main; MERGE_AFTER=staging; a bad setting', async (t, lab) => {
-  lab.outside({ 'outside.txt': 'landed before the queue ever ran\n' });
-  lab.pr('feat: one', file('one'));
-  const result = await lab.drive();
-  t.equal('first run with main unlike production: halt, nothing adopted', [result.state, result.reason, lab.kinds()], ['halted', 'production-differs', ['halt:production-differs']]);
-  t.equal('nothing validated', lab.validations(), []);
+test('T22', 'refusals: no baseline, and a deleted log, halt; MERGE_AFTER=staging; a bad setting', async (t, lab) => {
+  const bare = new Lab(WORK, 'T22-bare', { fault: FAULT });   // an estate nobody has cleared yet
+  bare.pr('feat: one', file('one'));
+  const first = await bare.drive();
+  t.equal('no baseline: halt, nothing assumed', [first.state, first.reason, bare.kinds(), bare.validations()], ['halted', 'no-baseline', ['halt:no-baseline'], []]);
+  bare.outside({ 'outside.txt': 'landed before the queue was set up\n' });
   let refused = '';
+  await bare.driver().clear('set up', 'owner').catch((error) => { refused = error.message; });
+  t.check('a clear is refused until production serves main', refused.includes('not cleared'), refused);
+  bare.forge.production.serving = bare.main();
+  await bare.driver().clear('set up: main deployed by hand and verified', 'owner');
+  t.check('the clear moves the production tag to main and is the baseline', bare.tag() === bare.main() && bare.records().at(-1).main === bare.main());
+  await bare.drive();
+  t.equal('then the queue works', bare.forge.state(1), 'merged');
+  invariants(t, bare);
+  // Someone deletes the log: the queue must not take that for a first run.
+  lab.pr('feat: one', file('one'));
+  lab.author(['push', '-q', 'origin', ':refs/queue/log']);
+  const after = await lab.drive();
+  t.equal('a deleted log halts the queue', [after.state, after.reason, lab.validations()], ['halted', 'no-baseline', []]);
+  refused = '';
   await lab.drive({ env: { MERGE_AFTER: 'staging' } }).catch((error) => { refused = error.message; });
   t.check('MERGE_AFTER=staging says plainly that it is not built', refused.includes('not built'), refused);
   for (const bad of [{ GROUP_MAX: '0' }, { GROUP_MAX: 'four' }, { MERGE_AFTER: 'never' }, { BREAKER_THRESHOLD: '-1' }]) {
@@ -456,7 +470,7 @@ test('T22', 'refusals: no baseline when production differs from main; MERGE_AFTE
     try { config(bad); } catch { threw = true; }
     t.check(`a bad setting is refused: ${JSON.stringify(bad)}`, threw);
   }
-  t.equal('defaults', [config().groupMax, config().mergeAfter], [4, 'production']);
+  t.equal('defaults', [config().groupMax, config().mergeAfter, config().protectedPaths], [4, 'production', ['.github/', 'queue/']]);
 });
 
 test('T23', 'a seeded plan of 12 changes (80% clean, 20% faulty) and a pair that fails together: every change ends where the plan predicts', async (t) => {
@@ -470,6 +484,19 @@ test('T23', 'a seeded plan of 12 changes (80% clean, 20% faulty) and a pair that
   invariants(t, outcome.lab);
 });
 
+test('T24', 'a branch that carries another open pull request is refused; so is one whose merge into the group changes the queue itself', async (t, lab) => {
+  lab.pr('feat: the one underneath, not queued', file('under'), { labels: [] });
+  lab.pr('feat: built on top of it', file('over'), { from: 'change-1' });
+  lab.pr('feat: touches the queue', { 'queue/driver.mjs': '// changed\n' });
+  lab.pr('feat: ordinary', file('ordinary'));
+  await lab.drive();
+  t.equal('only the ordinary change is validated', lab.validations(), ['4']);
+  t.equal('the stacked one is refused and told which pull request it carries', [lab.labels(2), lab.comments(2).includes('contains #1')], [[LABEL.ejected], true]);
+  t.equal('the one underneath is not landed behind its back', [lab.forge.state(1), lab.labels(1)], ['open', []]);
+  t.equal('a change to queue/ is for the owner', [lab.labels(3), lab.comments(3).includes('`queue/driver.mjs`')], [[LABEL.needsOwner], true]);
+  invariants(t, lab);
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because
@@ -481,7 +508,7 @@ let bad = 0;
 if (wanted.length === 1) {
   const [{ id, title, run }] = wanted;
   const t = new Checks();
-  try { await run(t, new Lab(WORK, id, { fault: FAULT })); } catch (error) { t.failures.push(`threw: ${error.stack || error.message}`); }
+  try { await run(t, await Lab.make(WORK, id, { fault: FAULT })); } catch (error) { t.failures.push(`threw: ${error.stack || error.message}`); }
   if (t.failures.length) { bad++; console.log(`FAIL ${id} ${title}`); for (const failure of t.failures) console.log(`       ${failure}`); }
   else console.log(`ok   ${id} ${title} (${t.count} checks)`);
   if (process.env.QUEUE_TEST_CHILD) process.exit(bad ? 1 : 0);

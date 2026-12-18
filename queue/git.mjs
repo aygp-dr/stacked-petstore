@@ -40,7 +40,8 @@ export class Git {
 
   tree(commit) { return this.out(['rev-parse', `${commit}^{tree}`]); }
 
-  isAncestor(older, newer) { return this.run(['merge-base', '--is-ancestor', older, newer], { ok: [0, 1] }).status === 0; }
+  // 128: one of the commits is not in this clone, so it cannot be an ancestor of anything fetched.
+  isAncestor(older, newer) { return this.run(['merge-base', '--is-ancestor', older, newer], { ok: [0, 1, 128] }).status === 0; }
 
   // What the remote holds right now, without touching local refs.
   remote(name) { const line = this.out(['ls-remote', 'origin', name]).split('\n').find((l) => l.endsWith(`\t${name}`)); return line ? line.split('\t')[0] : null; }
@@ -81,7 +82,10 @@ export class Git {
 
   emptyTree() { this.empty ||= this.out(['mktree'], { input: '' }); return this.empty; }
 
-  changedPaths(base, head) { return this.out(['diff', '--no-renames', '--name-only', `${base}...${head}`]).split('\n').filter(Boolean); }
+  // Paths that differ. Default: what `head` changed since it left `base` (three dots). direct: the two trees themselves.
+  changedPaths(base, head, { direct = false } = {}) {
+    return this.out(['diff', '--no-renames', '--name-only', ...(direct ? [base, head] : [`${base}...${head}`])]).split('\n').filter(Boolean);
+  }
 
   // push(updates, { atomic }): updates are { ref, to, expect }. `to: null` deletes.
   // `expect` is a lease: the remote ref must still hold that commit (ZERO: must not exist).
