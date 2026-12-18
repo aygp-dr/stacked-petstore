@@ -1,0 +1,14 @@
+{
+  "name": "stacked-petstore",
+  "private": true,
+  "type": "module",
+  "description": "A fake petstore that stands in for a running web app, with planted faults, for testing a deploy pipeline.",
+  "scripts": {
+    "build": "node build.mjs",
+    "gate": "node gate.mjs",
+    "selftest": "node selftest.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2"
+  }
+}

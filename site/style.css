@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0 auto; max-width: 48rem; padding: 0 1rem; }
+header { display: flex; gap: 1.5rem; align-items: baseline; padding: 1rem 0; border-bottom: 2px solid; }
+header nav { display: flex; gap: 1rem; }
+#home { font-weight: 700; }
+#pets { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.pet { display: flex; justify-content: space-between; gap: 1rem; border-bottom: 1px solid #8884; padding: .4rem 0; }
+#filters { display: flex; gap: .5rem; flex-wrap: wrap; }
+button { font: inherit; padding: .4rem .8rem; }
+button[aria-pressed="true"] { font-weight: 700; }
+form { display: grid; gap: .4rem; max-width: 24rem; }
+.error { color: #c00; }
+footer { margin: 2rem 0; font-size: .875rem; opacity: .7; }
+[hidden] { display: none !important; }

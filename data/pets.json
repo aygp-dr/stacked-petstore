@@ -1,0 +1,14 @@
+[
+  {"id": "biscuit", "name": "Biscuit", "species": "dog", "age": 3},
+  {"id": "miso", "name": "Miso", "species": "cat", "age": 5},
+  {"id": "clover", "name": "Clover", "species": "rabbit", "age": 1},
+  {"id": "juniper", "name": "Juniper", "species": "parrot", "age": 7},
+  {"id": "pepper", "name": "Pepper", "species": "dog", "age": 0},
+  {"id": "tofu", "name": "Tofu", "species": "cat", "age": 2},
+  {"id": "hazel", "name": "Hazel", "species": "rabbit", "age": 4},
+  {"id": "captain", "name": "Captain Wobblesworth the Second", "species": "dog", "age": 11},
+  {"id": "olive", "name": "Olive", "species": "cat", "age": 14},
+  {"id": "mango", "name": "Mango", "species": "parrot", "age": 2},
+  {"id": "bramble", "name": "Bramble", "species": "dog", "age": 6},
+  {"id": "pip", "name": "Pip", "species": "rabbit", "age": 0}
+]

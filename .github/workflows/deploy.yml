@@ -1,0 +1,123 @@
+# main -> Pages. A merged change is gated again, deployed, then checked on the
+# public URL. Healthy: the `production` tag moves to it. Unhealthy: the last
+# `production` commit is redeployed. If that redeploy is unhealthy too, stop.
+name: deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: commit to redeploy (rollback)
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+env:
+  SHA: ${{ inputs.sha || github.sha }}
+  BASE: /stacked-petstore/
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: node gate.mjs
+        env:
+          BUILD_SHA: ${{ env.SHA }}
+      - name: deploy build
+        run: node build.mjs
+        env:
+          BUILD_SHA: ${{ env.SHA }}
+          DEPLOY: "1"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    outputs:
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4
+  verify:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: the public URL serves this build
+        run: node smoke.mjs "${{ needs.deploy.outputs.url }}" "$SHA"
+      - name: e2e against the public URL
+        run: npx playwright test
+        env:
+          E2E_URL: ${{ needs.deploy.outputs.url }}
+          BUILD_SHA: ${{ env.SHA }}
+  promote:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+      - name: move the production tag
+        run: |
+          git tag -f production "$SHA"
+          git push -f origin refs/tags/production
+          echo "production = \`$SHA\`" >> "$GITHUB_STEP_SUMMARY"
+  rollback:
+    needs: [deploy, verify]
+    if: failure() && needs.deploy.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: redeploy the last healthy commit, or halt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROLLING_BACK: ${{ inputs.sha }}
+        run: |
+          if [ -n "$ROLLING_BACK" ]; then
+            echo "::error::rollback to $SHA failed verification. Halted: a person must repair production."
+            exit 1
+          fi
+          good=$(git rev-parse -q --verify 'refs/tags/production^{commit}') || {
+            echo "::error::no production tag to roll back to. Halted."; exit 1; }
+          gh workflow run deploy.yml --ref main -f sha="$good"
+          {
+            echo "rolled back: redeploying \`$good\` (the production tag)."
+            echo "main still contains \`$SHA\`, which failed in production: revert it."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::$SHA failed in production; rolling back to $good"
+          exit 1

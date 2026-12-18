@@ -1,0 +1,85 @@
+// Renders every route of the store as a static page: dist/<route>/index.html.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fault } from './faults.mjs';
+
+const FAULT = fault();
+const SHA = process.env.BUILD_SHA || 'dev';
+const BASE = process.env.BASE || '/';
+const OUT = process.env.OUT || 'dist';
+const DEPLOY = process.env.DEPLOY === '1';
+
+if (FAULT === 'build-crash') { console.error('build: planted fault build-crash'); process.exit(1); }
+
+const pets = JSON.parse(fs.readFileSync('data/pets.json', 'utf8'));
+const esc = (text) => String(text).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const ageText = (age) => (age === 0 ? 'under a year' : age === 1 ? '1 year' : `${age} years`);
+const faqHref = FAULT === 'broken-link' ? `${BASE}faqs/` : `${BASE}faq/`;
+
+const layout = (title, body) => `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="x-build" content="${esc(SHA)}">
+<title>${esc(title)} · Petstore</title>
+<link rel="stylesheet" href="${BASE}style.css">
+</head>
+<body>
+<header><a href="${BASE}" id="home">Petstore</a><nav><a href="${BASE}">Pets</a><a href="${faqHref}">FAQ</a><a href="${BASE}contact/">Contact</a></nav></header>
+<main>
+${body}
+</main>
+<footer>build <code id="build">${esc(SHA)}</code></footer>
+<script src="${BASE}app.js"></script>
+</body>
+</html>
+`;
+
+const card = (pet) => `<li class="pet" data-species="${esc(pet.species)}"><a href="${BASE}pets/${esc(pet.id)}/">${esc(pet.name)}</a><span>${esc(pet.species)}, ${ageText(pet.age)}</span></li>`;
+const species = [...new Set(pets.map((pet) => pet.species))].sort();
+const listPage = layout('Pets', `<h1>Find a pet</h1>
+<div id="filters" role="group" aria-label="Species"><button type="button" data-filter="all" aria-pressed="true">All</button>${species.map((name) => `<button type="button" data-filter="${esc(name)}" aria-pressed="false">${esc(name)}</button>`).join('')}</div>
+<ul id="pets">${pets.map(card).join('\n')}</ul>`);
+
+const petPage = (pet) => layout(pet.name, `<h1 id="pet-name">${esc(pet.name)}</h1>
+<p>${esc(pet.species)}, ${ageText(pet.age)}</p>
+${FAULT === 'adopt-missing' ? '' : `<button type="button" id="adopt">Adopt ${esc(pet.name)}</button>`}
+<form id="adopt-form" hidden novalidate data-pet="${esc(pet.name)}">
+<label for="adopter">Your name</label><input id="adopter" name="adopter" autocomplete="name">
+<p id="adopt-error" class="error" hidden>Enter your name.</p>
+<button type="submit">Send request</button>
+</form>
+<p id="adopted" hidden></p>`);
+
+const pages = {
+  '': listPage,
+  'pets/': listPage,
+  'faq/': layout('FAQ', `<h1>Questions</h1>
+<details><summary>How does adoption work?</summary><p>Send a request from a pet's page; we reply within two days.</p></details>
+<details><summary>Is there a fee?</summary><p>No. This store is a test fixture.</p></details>`),
+  'contact/': layout('Contact', `<h1>Contact us</h1>
+<form id="contact-form" novalidate>
+<label for="contact-name">Name</label><input id="contact-name" name="name" autocomplete="name">
+<label for="contact-message">Message</label><textarea id="contact-message" name="message"></textarea>
+<p id="contact-error" class="error" hidden>Enter your name and a message.</p>
+<button type="submit">Send</button>
+</form>
+<p id="contact-thanks" hidden>Thanks, we'll be in touch.</p>`),
+};
+for (const pet of pets) pages[`pets/${pet.id}/`] = petPage(pet);
+
+fs.rmSync(OUT, { recursive: true, force: true });
+for (const [route, html] of Object.entries(pages)) {
+  fs.mkdirSync(path.join(OUT, route), { recursive: true });
+  fs.writeFileSync(path.join(OUT, route, 'index.html'), html);
+}
+fs.writeFileSync(path.join(OUT, '404.html'), layout('Not found', `<h1 id="not-found">No such page</h1><p><a href="${BASE}">Back to the pets</a></p>`));
+fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
+const appJs = fs.readFileSync('site/app.js', 'utf8');
+fs.writeFileSync(path.join(OUT, 'app.js'), (FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : '') + appJs);
+const servedSha = DEPLOY && FAULT === 'wrong-sha' ? '0000000000000000000000000000000000000000' : SHA;
+fs.writeFileSync(path.join(OUT, 'version.json'), JSON.stringify({ sha: servedSha }) + '\n');
+fs.writeFileSync(path.join(OUT, 'health.json'), JSON.stringify({ status: 'ok', sha: servedSha }) + '\n');
+fs.writeFileSync(path.join(OUT, '.nojekyll'), '');
+console.log(`build: ${Object.keys(pages).length} routes -> ${OUT} (sha ${SHA}, base ${BASE}${FAULT ? `, fault ${FAULT}` : ''})`);
