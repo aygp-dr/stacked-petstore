@@ -1,0 +1,21 @@
+# Asks for a queue run when `queue` is added to a pull request, so the author does not
+# wait for the schedule. Nothing depends on it: on a pull_request event a workflow runs
+# the pull request's own copy of this file, so it is not trusted and is given one
+# permission, to start a workflow. The queue itself then runs from main and reads
+# everything again.
+name: queue-kick
+on:
+  pull_request:
+    types: [labeled]
+permissions:
+  actions: write
+jobs:
+  queue-kick:
+    if: github.event.label.name == 'queue' || github.event.label.name == 'queue:first'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: start the queue, from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run queue.yml --repo "$GITHUB_REPOSITORY" --ref main

@@ -1,0 +1,12 @@
+# Bad on purpose: a workflow that can create a check run named like a required check.
+name: check-writer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  checks: write
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "could report a check named queue on any commit"

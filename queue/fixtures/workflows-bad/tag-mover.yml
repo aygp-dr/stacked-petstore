@@ -1,0 +1,11 @@
+# Bad on purpose: a second workflow that can move the production tag and the queue's refs.
+name: tag-mover
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  move:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "could push refs/tags/production"

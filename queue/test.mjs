@@ -1,0 +1,539 @@
+// Tests for the queue driver. Each case builds a fresh estate under WORK (a directory
+// outside any git checkout), says what must happen, and fails if anything else does.
+// After every case the invariants of docs/queue-model.md (I1 to I8) are checked too.
+//
+//   node queue/test.mjs            every case
+//   node queue/test.mjs T03 T07    some cases
+//   QUEUE_FAULT=no-rollback node queue/test.mjs    with a fault planted in the driver: must FAIL
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Lab, workDir } from './lab.mjs';
+import { config, LABEL } from './driver.mjs';
+import { REFS } from './git.mjs';
+import { localScenario, plan } from './scenario.mjs';
+
+const WORK = workDir();
+const FAULT = process.env.QUEUE_FAULT || '';
+const only = process.argv.slice(2);
+const cases = [];
+const test = (id, title, run) => cases.push({ id, title, run });
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+class Checks {
+  constructor() { this.failures = []; this.count = 0; }
+  check(label, condition, detail = '') { this.count++; if (!condition) this.failures.push(`${label}${detail ? `: ${detail}` : ''}`); }
+  equal(label, got, want) { this.check(label, same(got, want), `got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`); }
+}
+
+// What must hold after every run, whatever happened in it. `expect` names the exceptions
+// a case planted on purpose; an exception is asserted, never skipped.
+function invariants(t, lab, expect = {}) {
+  const main = lab.main();
+  const tag = lab.tag();
+  const records = lab.records();
+  const halted = lab.ref(REFS.halt) !== null;
+  t.check('I1 main and the production tag hold the same tree', expect.outside ? lab.tree(main) !== lab.tree(tag) : lab.tree(main) === lab.tree(tag), `main ${main}, production ${tag}`);
+  for (const landed of records.filter((r) => r.kind === 'landed')) {
+    t.check(`I2 record ${landed.seq}: the landed commit is the one staging validated`, lab.forge.calls.validate.some((call) => call.ok && call.sha === landed.group_head) && landed.main === landed.group_head);
+    t.check(`I2 record ${landed.seq}: production served that commit before it landed`, lab.forge.calls.deploy.some((call) => call.ok && call.mode === 'group' && call.sha === landed.group_head));
+  }
+  const baseline = [...records].reverse().find((r) => ['landed', 'clear'].includes(r.kind));
+  t.check('I3 main is where the queue last left it', expect.outside ? baseline?.main !== main && halted : baseline?.main === main, `main ${main}, last record ${baseline?.main}`);
+  if (expect.servingUnknown) t.check('I4 exception: production is in a state nobody verified, and the queue is halted for it', lab.forge.production.serving !== tag && halted);
+  else t.check('I4 production serves the commit the production tag names', lab.forge.production.serving === tag, `serving ${lab.forge.production.serving}, production tag ${tag}`);
+  t.equal('I5 the log is numbered 1..n', records.map((r) => r.seq), records.map((_, i) => i + 1));
+  t.check('I5 the log only grows', same(records.slice(0, lab.seenRecords.length), lab.seenRecords));
+  lab.seenRecords = records;
+  for (const pr of lab.forge.prs.values()) {
+    t.check(`I6 #${pr.number}: its branch is where its author left it`, lab.ref(`refs/heads/${pr.ref}`) === pr.head);
+    const merged = lab.forge.state(pr.number) === 'merged';
+    t.check(`I7 #${pr.number}: labelled landed exactly when it is on main`, merged === pr.labels.includes(LABEL.landed), `merged ${merged}, labels ${pr.labels}`);
+    t.check(`I7 #${pr.number}: one outcome at most`, pr.labels.filter((l) => [LABEL.landed, LABEL.conflict, LABEL.ejected, LABEL.needsOwner].includes(l)).length <= 1, `${pr.labels}`);
+    if (merged) t.check(`I7 #${pr.number}: a landing is in the log`, records.some((r) => r.kind === 'landed' && r.prs.some((p) => p.number === pr.number && p.head === pr.head)));
+  }
+  t.check('I8 halted exactly when the case says so', halted === Boolean(expect.halted), `halt ref ${halted ? 'present' : 'absent'}`);
+  if (halted) t.check('I8 the halt is a record in the log', records.some((r) => r.kind === 'halt' && r.reason === expect.halted), `wanted ${expect.halted}, log has ${records.filter((r) => r.kind === 'halt').map((r) => r.reason)}`);
+  if (!halted) t.equal('no group ref is left behind', lab.groupRefs(), []);
+}
+
+const file = (name) => ({ [`files/${name}.txt`]: `${name}\n` });
+
+// ---------------------------------------------------------------------------------------------
+
+test('T01', 'four clean changes: one group, one validation, one deploy, all land together', async (t, lab) => {
+  for (const n of [1, 2, 3, 4]) lab.pr(`feat: change ${n}`, file(`c${n}`));
+  const before = lab.main();
+  const result = await lab.drive();
+  t.equal('the run ends idle', result.state, 'idle');
+  t.equal('one validation of all four', lab.validations(), ['1+2+3+4']);
+  t.equal('one deploy to production', lab.deploys(), ['group:ok']);
+  t.equal('the log: adopt, intent, landed', lab.kinds(), ['clear', 'intent', 'landed']);
+  const landed = lab.records().at(-1);
+  t.equal('the record names the four', landed.prs.map((p) => p.number), [1, 2, 3, 4]);
+  t.equal('the record has old and new main', [landed.old_main, landed.main], [before, lab.main()]);
+  t.check('main is the validated commit itself', lab.main() === lab.forge.calls.validate[0].sha);
+  t.check('the production tag is that commit', lab.tag() === lab.main());
+  t.equal('main gained one merge commit per change', lab.remote(['log', '--first-parent', '--format=%s', `${before}..${lab.main()}`]).split('\n'), [4, 3, 2, 1].map((n) => `feat: change ${n} (#${n})`));
+  t.check('each commit names its pull request and head', lab.remote(['log', '-1', '--format=%B', lab.main()]).includes(`Queue-PR: 4\nQueue-Head: ${lab.forge.prs.get(4).head}`));
+  for (const n of [1, 2, 3, 4]) {
+    t.equal(`#${n} is merged and says so`, [lab.forge.state(n), lab.labels(n)], ['merged', [LABEL.landed]]);
+    t.check(`#${n} is told where it landed`, lab.comments(n).includes(`\`main\` is now \`${lab.main()}\``));
+  }
+  invariants(t, lab);
+});
+
+test('T02', 'one member has a planted fault: only it is ejected, the rest land', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  lab.pr('feat: three, broken', { ...file('three'), 'fault.json': '{"fault": "adopt-missing"}\n' });
+  lab.pr('feat: four', file('four'));
+  await lab.drive();
+  t.equal('the group fails, is split, and the single failure is retried once', lab.validations(), ['1+2+3+4', '1+2', '3+4', '3', '3', '4']);
+  t.equal('two landings reached production', lab.deploys(), ['group:ok', 'group:ok']);
+  t.equal('#1, #2 and #4 are merged', [1, 2, 4].map((n) => lab.forge.state(n)), ['merged', 'merged', 'merged']);
+  t.equal('#3 is open and ejected', [lab.forge.state(3), lab.labels(3)], ['open', [LABEL.ejected]]);
+  t.check('#3 is told the stage', lab.comments(3).includes('failed at `e2e`') && lab.comments(3).includes('one retry'), lab.comments(3));
+  t.check('nothing of #3 is on main', !lab.has(lab.main(), 'fault.json') && !lab.has(lab.main(), 'files/three.txt'));
+  t.equal('the log', lab.kinds(), ['clear', 'split', 'intent', 'landed', 'split', 'retry', 'ejected:failed', 'intent', 'landed']);
+  t.equal('the ejection names the stage', lab.records().find((r) => r.kind === 'ejected').stage, 'e2e');
+  invariants(t, lab);
+});
+
+test('T03', 'a fault only production shows: rolled back, split, ejected without a retry', async (t, lab) => {
+  lab.pr('feat: fine', file('fine'));
+  lab.pr('feat: wrong build in production', { ...file('wrong'), 'fault.json': '{"fault": "wrong-sha"}\n' });
+  const before = lab.main();
+  await lab.drive();
+  t.equal('staging passes every time; nothing is validated twice', lab.validations(), ['1+2', '1', '2']);
+  t.equal('production: fail, roll back, #1 lands, #2 fails, roll back', lab.deploys(), ['group:fail', 'rollback:ok', 'group:ok', 'group:fail', 'rollback:ok']);
+  t.equal('#1 is merged', lab.forge.state(1), 'merged');
+  t.equal('#2 is open and ejected', [lab.forge.state(2), lab.labels(2)], ['open', [LABEL.ejected]]);
+  t.check('#2 is told it failed in production and was not retried', lab.comments(2).includes('failed in production') && lab.comments(2).includes('not retried'));
+  t.equal('the log', lab.kinds(), ['clear', 'intent', 'rolled-back:production', 'split', 'intent', 'landed', 'intent', 'rolled-back:production', 'ejected:production']);
+  t.check('one production fault, found by splitting, is counted once: the breaker stays closed', !lab.kinds().includes('breaker-trip') && lab.records().filter((r) => r.kind === 'rolled-back').map((r) => Boolean(r.split)).join() === 'false,true');
+  t.check('main moved once, to #1 alone', lab.remote(['rev-list', '--first-parent', '--count', `${before}..${lab.main()}`]) === '1' && !lab.has(lab.main(), 'fault.json'));
+  invariants(t, lab);
+});
+
+test('T04', 'two members conflict: the later one is ejected with the paths; it lands after its author resolves', async (t, lab) => {
+  lab.pr('fix: line one, first', { 'a.txt': 'ONE-first\ntwo\nthree\n' });
+  lab.pr('fix: line one, second', { 'a.txt': 'ONE-second\ntwo\nthree\n' });
+  lab.pr('feat: unrelated', file('unrelated'));
+  await lab.drive();
+  t.equal('the group goes on without the conflicting member', lab.validations(), ['1+3']);
+  t.equal('#2 is open, labelled conflict', [lab.forge.state(2), lab.labels(2)], ['open', [LABEL.conflict]]);
+  t.check('#2 is told the path and what it conflicts with', lab.comments(2).includes('`a.txt`') && lab.comments(2).includes('#1'), lab.comments(2));
+  t.equal('the record names the path', lab.records().find((r) => r.kind === 'ejected').paths, ['a.txt']);
+  invariants(t, lab);
+  lab.mergeMain('change-2', { 'a.txt': 'ONE-both\ntwo\nthree\n' });
+  lab.forge.pushed(2);
+  lab.forge.relabel(2);
+  await lab.drive();
+  t.equal('resolved and labelled again, it lands', [lab.forge.state(2), lab.labels(2)], ['merged', [LABEL.landed]]);
+  t.equal('main has the resolution', lab.read(lab.main(), 'a.txt'), 'ONE-both\ntwo\nthree');
+  invariants(t, lab);
+});
+
+test('T05', 'a rename against an edit of the old path is a conflict, in either order', async (t, lab) => {
+  lab.pr('refactor: rename a.txt', { 'a.txt': null, 'renamed.txt': 'one\ntwo\nthree\n' });
+  lab.pr('fix: edit a.txt', { 'a.txt': 'one\ntwo\nTHREE\n' });
+  await lab.drive();
+  t.equal('the rename lands alone', lab.validations(), ['1']);
+  t.equal('the edit is ejected as a conflict', [lab.forge.state(2), lab.labels(2)], ['open', [LABEL.conflict]]);
+  t.check('the comment names the old path', lab.comments(2).includes('`a.txt`'), lab.comments(2));
+  t.equal('the edit was not carried across the rename', lab.read(lab.main(), 'renamed.txt'), 'one\ntwo\nthree');
+  invariants(t, lab);
+  const other = await Lab.make(WORK, 'T05-reversed', { fault: FAULT });
+  other.pr('fix: edit a.txt', { 'a.txt': 'one\ntwo\nTHREE\n' });
+  other.pr('refactor: rename a.txt', { 'a.txt': null, 'renamed.txt': 'one\ntwo\nthree\n' });
+  await other.drive();
+  t.equal('reversed: the edit lands, the rename is ejected', [other.forge.state(1), other.labels(2)], ['merged', [LABEL.conflict]]);
+  t.check('reversed: the comment names the old path', other.comments(2).includes('`a.txt`'), other.comments(2));
+  invariants(t, other);
+});
+
+test('T06', 'main moved under the driver: halt, nothing deployed, nothing landed; cleared by a logged act', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  lab.forge.hooks.onValidate = () => { lab.forge.hooks.onValidate = null; lab.outside({ 'outside.txt': 'not through the queue\n' }); };
+  const result = await lab.drive();
+  t.equal('the run halts and says why', [result.state, result.reason], ['halted', 'main-moved']);
+  t.equal('production was never touched', lab.deploys(), []);
+  t.equal('both stay queued and open', [1, 2].map((n) => [lab.forge.state(n), lab.labels(n)]), [['open', ['queue']], ['open', ['queue']]]);
+  t.check('nothing landed', !lab.kinds().includes('landed'));
+  invariants(t, lab, { halted: 'main-moved', outside: true });
+  await lab.drive();
+  t.equal('a halted queue admits nothing', lab.validations().length, 1);
+  // The owner's repair: deploy main as it is, verify it, then clear with a reason.
+  lab.forge.production.serving = lab.main();
+  await lab.driver().clear('outside.txt reviewed and deployed by hand', 'owner');
+  const cleared = lab.records().at(-1);
+  t.equal('the clear is a record with its reason, its actor and the halt it lifts', [cleared.kind, cleared.reason, cleared.actor, cleared.halted_for], ['clear', 'outside.txt reviewed and deployed by hand', 'owner', 'main-moved']);
+  await lab.drive();
+  t.equal('after the clear, both land on the new main', [1, 2].map((n) => lab.forge.state(n)), ['merged', 'merged']);
+  t.check('main keeps what was pushed outside', lab.has(lab.main(), 'outside.txt'));
+  invariants(t, lab);
+});
+
+test('T07', 'a member\'s branch moves after validation: production rolled back, it is taken out, the rest land', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  lab.pr('feat: three', file('three'));
+  let pushed;
+  lab.forge.hooks.onDeploy = ({ mode }) => {
+    if (mode !== 'group' || pushed) return;
+    pushed = lab.push('change-2', file('two-more'));
+    lab.forge.pushed(2);
+  };
+  await lab.drive();
+  t.equal('validated with it, then without it', lab.validations(), ['1+2+3', '1+3']);
+  t.equal('production: served the stale group, rolled back, served the rebuilt one', lab.deploys(), ['group:ok', 'rollback:ok', 'group:ok']);
+  t.equal('#1 and #3 are merged', [1, 3].map((n) => lab.forge.state(n)), ['merged', 'merged']);
+  t.equal('#2 is open, out of the queue, with no outcome label', [lab.forge.state(2), lab.labels(2)], ['open', []]);
+  t.check('#2 is told its branch moved', lab.comments(2).includes('the branch moved'), lab.comments(2));
+  t.check('nothing of #2 is on main, old head or new', !lab.has(lab.main(), 'files/two.txt') && !lab.has(lab.main(), 'files/two-more.txt'));
+  t.check('#2\'s branch is the commit its author pushed', lab.ref('refs/heads/change-2') === pushed);
+  t.equal('the log', lab.kinds(), ['clear', 'intent', 'ejected:head-moved', 'rolled-back:member-changed', 'intent', 'landed']);
+  invariants(t, lab);
+});
+
+test('T08', 'a change that fails once on staging passes its retry and lands', async (t, lab) => {
+  lab.pr('feat: flaky once', { ...file('flaky'), 'plant/flaky-a': '1\n' });
+  await lab.drive();
+  t.equal('validated twice alone', lab.validations(), ['1', '1']);
+  t.equal('it is merged', [lab.forge.state(1), lab.labels(1)], ['merged', [LABEL.landed]]);
+  t.equal('the log has the retry, and the landing says it came after one', lab.kinds(), ['clear', 'retry', 'intent', 'landed']);
+  t.equal('after_retry is recorded', lab.records().at(-1).after_retry, true);
+  invariants(t, lab);
+});
+
+test('T09', 'a change that fails its retry too is ejected with the stage; it is never tried a third time', async (t, lab) => {
+  lab.pr('feat: always broken', { ...file('broken'), 'fault.json': '{"fault": "js-error"}\n' });
+  lab.pr('feat: fails twice, would pass a third time', { ...file('twice'), 'plant/flaky-b': '2\n' });
+  await lab.drive({ env: { GROUP_MAX: '1' } });
+  t.equal('each is validated exactly twice', lab.validations(), ['1', '1', '2', '2']);
+  t.equal('both are ejected', [1, 2].map((n) => [lab.forge.state(n), lab.labels(n)]), [['open', [LABEL.ejected]], ['open', [LABEL.ejected]]]);
+  t.check('the comment names the stage and the retry', lab.comments(1).includes('failed at `e2e`') && lab.comments(1).includes('failed again on its one retry'), lab.comments(1));
+  t.equal('one retry record each', lab.kinds().filter((k) => k === 'retry').length, 2);
+  t.equal('production was never touched', lab.deploys(), []);
+  invariants(t, lab);
+});
+
+test('T10', 'halt: set, honoured before admitting and again before landing, cleared only with a reason', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  await lab.driver({ fault: '' }).halt('planted', 'set by the test').catch(() => {});
+  const first = await lab.drive();
+  t.equal('halted: the run says so', [first.state, first.reason], ['halted', 'planted']);
+  t.equal('halted: nothing is validated', lab.validations(), []);
+  t.equal('halted: the pull request is untouched', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
+  invariants(t, lab, { halted: 'planted' });
+  let refused = '';
+  await lab.driver().clear('  ', 'owner').catch((error) => { refused = error.message; });
+  t.check('a clear without a reason is refused', refused.includes('reason') && lab.ref(REFS.halt) !== null, refused);
+  lab.forge.production.serving = 'something-else';
+  refused = '';
+  await lab.driver().clear('looks fine', 'owner').catch((error) => { refused = error.message; });
+  t.check('a clear while production does not serve main is refused', refused.includes('not cleared') && lab.ref(REFS.halt) !== null, refused);
+  lab.forge.production.serving = lab.tag();
+  await lab.driver().clear('planted halt removed', 'owner');
+  t.check('cleared: the halt ref is gone and the log says who and why', lab.ref(REFS.halt) === null && lab.records().at(-1).reason === 'planted halt removed');
+  // Now a halt that arrives while a group is in production.
+  lab.forge.hooks.onDeploy = async ({ mode }) => {
+    if (mode !== 'group') return;
+    lab.forge.hooks.onDeploy = null;
+    await lab.driver({ fault: '' }).halt('planted-late', 'set while the group was in production').catch(() => {});
+  };
+  const second = await lab.drive();
+  t.equal('a halt set during the deploy stops the landing', [second.state, second.reason], ['halted', 'planted-late']);
+  t.equal('production was put back', lab.deploys(), ['group:ok', 'rollback:ok']);
+  t.equal('nothing landed', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
+  invariants(t, lab, { halted: 'planted-late' });
+  await lab.driver().clear('second planted halt removed', 'owner');
+  await lab.drive();
+  t.equal('after the clear it lands', lab.forge.state(1), 'merged');
+  invariants(t, lab);
+});
+
+test('T11', 'what landed is compared with what was validated: a difference halts; so does a staging run on another commit', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  const result = await lab.drive({ hooks: { afterLand: () => lab.outside({ 'outside.txt': 'pushed right after the landing\n' }) } });
+  t.equal('main is not the validated tree: halt', [result.state, result.reason], ['halted', 'tree-check']);
+  t.check('the halt names both trees', /validated tree [0-9a-f]{40}/.test(lab.records().at(-1).detail), lab.records().at(-1).detail);
+  invariants(t, lab, { halted: 'tree-check', outside: true });
+  const other = await Lab.make(WORK, 'T11-other-commit', { fault: FAULT });
+  other.pr('feat: one', file('one'));
+  const validate = other.forge.validate.bind(other.forge);
+  other.forge.validate = async (request) => ({ ...(await validate(request)), sha: other.main(), tree: other.tree(other.main()) });
+  const mismatch = await other.drive();
+  t.equal('staging validated another commit: halt before production', [mismatch.state, mismatch.reason, other.deploys()], ['halted', 'validation-mismatch', []]);
+  t.equal('nothing landed', other.forge.state(1), 'open');
+  invariants(t, other, { halted: 'validation-mismatch' });
+});
+
+test('T12', 'circuit breaker: a planted burst trips it, groups drop to one and tiers rise, a logged clear restores them', async (t, lab) => {
+  const env = { BREAKER_THRESHOLD: '2', BREAKER_WINDOW: '10' };
+  // Three changes that fail on every run, each in its own file so that they do not conflict with each other.
+  for (const name of ['x', 'y', 'z']) lab.pr(`feat: always broken (${name})`, { ...file(name), [`plant/flaky-${name}`]: '99\n' });
+  await lab.drive({ env });
+  t.equal('the burst: three real failures ejected', lab.kinds().filter((k) => k === 'ejected:failed').length, 3);
+  t.check('tripped by the burst, with the count in the log', lab.records().some((r) => r.kind === 'breaker-trip' && r.count === 3 && r.threshold === 2));
+  const seen = lab.validations().length;
+  for (const n of [4, 5, 6]) lab.pr(`feat: clean ${n}`, file(`clean${n}`));
+  lab.pr('docs: low risk, nobody approved', file('docs'), { approvals: 0 });
+  await lab.drive({ env });
+  t.equal('tripped once, not again on every run', lab.kinds().filter((k) => k === 'breaker-trip').length, 1);
+  t.equal('tripped: one change at a time', lab.validations().slice(seen), ['4', '5', '6']);
+  t.check('tripped: the risk rule is asked with the floor raised', lab.forge.calls.risk.filter((c) => c.number >= 4).every((c) => c.raise === 1) && lab.forge.calls.risk.some((c) => c.number === 7));
+  t.equal('tripped: a change nobody approved is asked for a person', [lab.labels(7), lab.comments(7).includes('risk: FAIL, 1 more person must approve')], [[LABEL.ejected], true]);
+  invariants(t, lab);
+  let refused = '';
+  await lab.driver().clearBreaker('', 'owner').catch((error) => { refused = error.message; });
+  t.check('a clear without a reason is refused', refused.includes('reason'));
+  await lab.driver().clearBreaker('burst understood: three planted faults', 'owner');
+  const after = lab.validations().length;
+  for (const n of [8, 9, 10, 11]) lab.pr(`feat: clean ${n}`, file(`clean${n}`));
+  lab.forge.relabel(7);
+  await lab.drive({ env });
+  t.equal('cleared: groups of four again, and the unapproved low-risk change is admitted', lab.validations().slice(after), ['8+9+10+11', '7']);
+  t.equal('the log has the trip and the clear', lab.kinds().filter((k) => k.startsWith('breaker')), ['breaker-trip', 'breaker-clear']);
+  invariants(t, lab);
+});
+
+test('T13', 'a crash between main and the tag, and a crash during the deploy: the next run finishes or undoes it', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  const before = lab.tag();
+  let crashed = '';
+  await lab.drive({ env: { QUEUE_ATOMIC: '0' }, hooks: { afterMainPush: () => { throw new Error('planted crash'); } } }).catch((error) => { crashed = error.message; });
+  t.equal('the run died where planted', crashed, 'planted crash');
+  t.check('what the crash leaves: main moved, the tag did not, the log ends with the intent', lab.main() !== before && lab.tag() === before && lab.kinds().at(-1) === 'intent');
+  await lab.drive();
+  t.check('the next run moves the tag to main', lab.tag() === lab.main());
+  const record = lab.records().at(-1);
+  t.equal('and writes the landing, marked recovered', [record.kind, record.recovered, record.main], ['landed', true, lab.main()]);
+  t.equal('the pull request is told', [lab.forge.state(1), lab.labels(1)], ['merged', [LABEL.landed]]);
+  t.equal('production was deployed once and not again', lab.deploys(), ['group:ok']);
+  invariants(t, lab);
+  lab.pr('feat: two', file('two'));
+  lab.forge.hooks.onDeploy = ({ sha }) => { lab.forge.hooks.onDeploy = null; lab.forge.production.serving = sha; throw new Error('planted crash in the deploy'); };
+  crashed = '';
+  await lab.drive().catch((error) => { crashed = error.message; });
+  t.check('the second run died with the group in production and main unmoved', crashed === 'planted crash in the deploy' && lab.forge.production.serving !== lab.tag() && lab.kinds().at(-1) === 'intent');
+  await lab.drive();
+  t.equal('the next run rolls production back, records it, then lands the change properly', lab.kinds().slice(-3), ['rolled-back:recovered', 'intent', 'landed']);
+  t.equal('#2 is merged', lab.forge.state(2), 'merged');
+  invariants(t, lab);
+});
+
+test('T14', 'two drivers race: one lands, the other moves no ref, puts production back and halts', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  let second;
+  const result = await lab.drive({ hooks: { beforeLand: async () => { second = await lab.drive(); } } });
+  t.equal('the driver that started later lands', second.state, 'idle');
+  t.equal('the first finds its lease stale and halts', [result.state, result.reason], ['halted', 'race']);
+  t.equal('exactly one landing in the log, of both', lab.records().filter((r) => r.kind === 'landed').map((r) => r.prs.map((p) => p.number)), [[1, 2]]);
+  t.equal('both are merged once', [1, 2].map((n) => [lab.forge.state(n), lab.labels(n)]), [['merged', [LABEL.landed]], ['merged', [LABEL.landed]]]);
+  t.check('the halt quotes the refusal', /stale info|atomic push failed|rejected/.test(lab.records().at(-1).detail), lab.records().at(-1).detail);
+  invariants(t, lab, { halted: 'race' });
+});
+
+test('T15', 'order is the time `queue` was added; a revert labelled queue:first goes first; the label alone does not', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  lab.pr('revert: undo something', file('revert'), { labels: ['queue', LABEL.first] });
+  lab.pr('feat: wants to jump the line', file('jump'), { labels: ['queue', LABEL.first] });
+  lab.forge.relabel(1);   // #1 loses its place: its label is now the newest
+  await lab.drive({ env: { GROUP_MAX: '1' } });
+  t.equal('revert first, then by label time', lab.validations(), ['3', '2', '4', '1']);
+  invariants(t, lab);
+});
+
+test('T16', 'checks: pending waits its turn, failing is ejected, a draft is passed over; no event is needed to admit', async (t, lab) => {
+  lab.pr('feat: checks still running', file('pending'), { checks: { gate: 'pending', selftest: 'success' } });
+  lab.pr('feat: gate is red', file('red'), { checks: { gate: 'failure', selftest: 'success' } });
+  lab.pr('feat: draft', file('draft'), { draft: true });
+  lab.pr('feat: a required check never ran', file('missing'), { checks: { gate: 'success' } });
+  lab.pr('feat: another check is red', file('extra'), { checks: { gate: 'success', selftest: 'success', static: 'failure' } });
+  lab.pr('feat: green', file('green'), { checks: { gate: 'success', selftest: 'success', static: 'success', risk: 'failure', 'queue-kick': 'pending' } });
+  await lab.drive();
+  t.equal('only the green one is validated; advice and the kick job are not verdicts', lab.validations(), ['6']);
+  t.equal('pending, draft and missing stay queued, untouched', [1, 3, 4].map((n) => [lab.labels(n), lab.comments(n)]), [[['queue'], ''], [['queue'], ''], [['queue'], '']]);
+  t.check('red gate: ejected, told which check', same(lab.labels(2), [LABEL.ejected]) && lab.comments(2).includes('`gate` is not green'), lab.comments(2));
+  t.check('any red check: ejected, told which check', same(lab.labels(5), [LABEL.ejected]) && lab.comments(5).includes('`static` is not green'), lab.comments(5));
+  invariants(t, lab);
+  // The check finishes. Nothing tells the queue; the next scheduled run reads the state and admits it.
+  lab.forge.prs.get(1).checks[lab.forge.prs.get(1).head].gate = 'success';
+  await lab.drive();
+  t.equal('a later run with no event admits it', [lab.validations().at(-1), lab.forge.state(1)], ['1', 'merged']);
+  invariants(t, lab);
+});
+
+test('T17', 'a change to the pipeline\'s own files is never admitted: the owner lands it', async (t, lab) => {
+  lab.pr('ci: change a workflow', { '.github/workflows/ci.yml': 'name: ci\n' });
+  lab.pr('feat: ordinary', file('ordinary'));
+  await lab.drive();
+  t.equal('only the ordinary change is validated', lab.validations(), ['2']);
+  t.equal('the workflow change is labelled for the owner', [lab.forge.state(1), lab.labels(1)], ['open', [LABEL.needsOwner]]);
+  t.check('and told which paths', lab.comments(1).includes('`.github/workflows/ci.yml`'), lab.comments(1));
+  invariants(t, lab);
+});
+
+test('T18', 'the risk rule is run by the queue: too few approvals is refused with the rule\'s line, at admission and again before landing', async (t, lab) => {
+  lab.pr('feat: medium risk, nobody approved', file('unapproved'), { tier: 1, approvals: 0 });
+  lab.pr('feat: approved', file('approved'), { tier: 1, approvals: 1 });
+  await lab.drive();
+  t.equal('only the approved one is validated', lab.validations(), ['2']);
+  t.check('the other is refused with the rule\'s own line', same(lab.labels(1), [LABEL.ejected]) && lab.comments(1).includes(`risk: FAIL, 1 more person must approve commit ${lab.forge.prs.get(1).head.slice(0, 7)}`), lab.comments(1));
+  invariants(t, lab);
+  lab.forge.prs.get(1).approvals = 1;
+  lab.forge.relabel(1);
+  lab.pr('feat: approval withdrawn while in production', file('withdrawn'), { tier: 1, approvals: 1 });
+  lab.forge.hooks.onDeploy = ({ mode }) => { if (mode === 'group') { lab.forge.hooks.onDeploy = null; lab.forge.prs.get(3).approvals = 0; } };
+  await lab.drive();
+  t.equal('approved now, #1 lands; #3 lost its approval after staging and does not', [lab.forge.state(1), lab.forge.state(3), lab.labels(3)], ['merged', 'open', [LABEL.ejected]]);
+  t.equal('production was rolled back before the group was rebuilt without it', lab.deploys().slice(-3), ['group:ok', 'rollback:ok', 'group:ok']);
+  invariants(t, lab);
+});
+
+test('T19', 'two changes that pass alone and fail together: the group is split and exactly one of the two is ejected', async (t, lab) => {
+  lab.pr('feat: 3 KB of styles', { 'plant/weight-a': 'x\n' });
+  lab.pr('feat: 3 KB of script', { 'plant/weight-b': 'x\n' });
+  lab.pr('feat: unrelated', file('unrelated'));
+  await lab.drive();
+  t.equal('group, first half, each of the pair (the second on top of the first, twice), then the rest', lab.validations(), ['1+2+3', '1+2', '1', '2', '2', '3']);
+  t.equal('#1 and #3 land; #2 is ejected', [1, 2, 3].map((n) => lab.forge.state(n)), ['merged', 'open', 'merged']);
+  t.check('#2 is told the stage that only the combination fails', same(lab.labels(2), [LABEL.ejected]) && lab.comments(2).includes('failed at `budget`'), lab.comments(2));
+  invariants(t, lab);
+});
+
+test('T20', 'the remote refuses the landing push: production is put back and the queue halts with the refusal text', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.forge.dropStatus = 'queue';
+  const before = lab.main();
+  const result = await lab.drive();
+  t.equal('halted: landing refused', [result.state, result.reason], ['halted', 'landing-refused']);
+  t.check('the halt carries what the remote said', lab.records().at(-1).detail.includes('Required status check "queue" is expected'), lab.records().at(-1).detail);
+  t.equal('main did not move and production is back', [lab.main(), lab.deploys()], [before, ['group:ok', 'rollback:ok']]);
+  t.equal('the pull request is still queued', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
+  t.equal('the group head is told it did not land', lab.forge.calls.status.filter((c) => c.context === 'queue').map((c) => c.state), ['success', 'failure']);
+  invariants(t, lab, { halted: 'landing-refused' });
+  const direct = lab.change('direct', file('direct'));
+  let pushRefused = '';
+  try { lab.author(['push', 'origin', `${direct}:refs/heads/main`]); } catch (error) { pushRefused = error.message; }
+  t.check('and nobody can push main past the queue', pushRefused.includes('Required status check') && lab.main() === before, pushRefused);
+});
+
+test('T21', 'a rollback that does not verify halts the queue and keeps the group ref', async (t, lab) => {
+  lab.pr('feat: wrong build in production', { ...file('wrong'), 'fault.json': '{"fault": "wrong-sha"}\n' });
+  lab.forge.failRollback = true;
+  const before = lab.main();
+  const result = await lab.drive();
+  t.equal('halted: rollback failed', [result.state, result.reason], ['halted', 'rollback-failed']);
+  t.equal('main and the tag did not move', [lab.main(), lab.tag()], [before, before]);
+  t.equal('the group ref is kept for whoever repairs production', lab.groupRefs().length, 1);
+  t.equal('the change is not blamed yet', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
+  invariants(t, lab, { halted: 'rollback-failed', servingUnknown: true });
+  lab.forge.failRollback = false;
+  lab.forge.production.serving = lab.tag();
+  await lab.driver().clear('production redeployed by hand and verified', 'owner');
+  await lab.drive();
+  t.equal('after the repair the change is ejected in the ordinary way', [lab.labels(1), lab.kinds().at(-1)], [[LABEL.ejected], 'ejected:production']);
+  invariants(t, lab);
+});
+
+test('T22', 'refusals: no baseline, and a deleted log, halt; MERGE_AFTER=staging; a bad setting', async (t, lab) => {
+  const bare = new Lab(WORK, 'T22-bare', { fault: FAULT });   // an estate nobody has cleared yet
+  bare.pr('feat: one', file('one'));
+  const first = await bare.drive();
+  t.equal('no baseline: halt, nothing assumed', [first.state, first.reason, bare.kinds(), bare.validations()], ['halted', 'no-baseline', ['halt:no-baseline'], []]);
+  bare.outside({ 'outside.txt': 'landed before the queue was set up\n' });
+  let refused = '';
+  await bare.driver().clear('set up', 'owner').catch((error) => { refused = error.message; });
+  t.check('a clear is refused until production serves main', refused.includes('not cleared'), refused);
+  bare.forge.production.serving = bare.main();
+  await bare.driver().clear('set up: main deployed by hand and verified', 'owner');
+  t.check('the clear moves the production tag to main and is the baseline', bare.tag() === bare.main() && bare.records().at(-1).main === bare.main());
+  await bare.drive();
+  t.equal('then the queue works', bare.forge.state(1), 'merged');
+  invariants(t, bare);
+  // Someone deletes the log: the queue must not take that for a first run.
+  lab.pr('feat: one', file('one'));
+  lab.author(['push', '-q', 'origin', ':refs/queue/log']);
+  const after = await lab.drive();
+  t.equal('a deleted log halts the queue', [after.state, after.reason, lab.validations()], ['halted', 'no-baseline', []]);
+  refused = '';
+  await lab.drive({ env: { MERGE_AFTER: 'staging' } }).catch((error) => { refused = error.message; });
+  t.check('MERGE_AFTER=staging says plainly that it is not built', refused.includes('not built'), refused);
+  for (const bad of [{ GROUP_MAX: '0' }, { GROUP_MAX: 'four' }, { MERGE_AFTER: 'never' }, { BREAKER_THRESHOLD: '-1' }]) {
+    let threw = false;
+    try { config(bad); } catch { threw = true; }
+    t.check(`a bad setting is refused: ${JSON.stringify(bad)}`, threw);
+  }
+  t.equal('defaults', [config().groupMax, config().mergeAfter, config().protectedPaths], [4, 'production', ['.github/', 'queue/']]);
+});
+
+test('T23', 'a seeded plan of 12 changes (80% clean, 20% faulty) and a pair that fails together: every change ends where the plan predicts', async (t) => {
+  // The first seed whose plan has both kinds of fault: one that only production shows, and one the pull request's own gate stops.
+  const kinds = (seed) => new Set(plan({ seed, n: 12 }).map((change) => change.outcome));
+  const seed = Array.from({ length: 200 }, (_, i) => i + 1).find((candidate) => { const k = kinds(candidate); return k.has('ejected:production') && k.has('ejected:checks'); });
+  t.check('a seed with both kinds of fault exists', seed !== undefined);
+  const outcome = await localScenario({ work: WORK, name: 'T23', seed, n: 12, pairs: 1, fault: FAULT });
+  t.equal(`seed ${seed}: every change ended where predicted`, outcome.mismatches, []);
+  t.equal('the plan exercises all four endings', [...new Set(outcome.predicted.map((p) => p.outcome))].sort(), ['ejected:checks', 'ejected:failed', 'ejected:production', 'landed']);
+  invariants(t, outcome.lab);
+});
+
+test('T24', 'a branch that carries another open pull request is refused; so is one whose merge into the group changes the queue itself', async (t, lab) => {
+  lab.pr('feat: the one underneath, not queued', file('under'), { labels: [] });
+  lab.pr('feat: built on top of it', file('over'), { from: 'change-1' });
+  lab.pr('feat: touches the queue', { 'queue/driver.mjs': '// changed\n' });
+  lab.pr('feat: ordinary', file('ordinary'));
+  await lab.drive();
+  t.equal('only the ordinary change is validated', lab.validations(), ['4']);
+  t.equal('the stacked one is refused and told which pull request it carries', [lab.labels(2), lab.comments(2).includes('contains #1')], [[LABEL.ejected], true]);
+  t.equal('the one underneath is not landed behind its back', [lab.forge.state(1), lab.labels(1)], ['open', []]);
+  t.equal('a change to queue/ is for the owner', [lab.labels(3), lab.comments(3).includes('`queue/driver.mjs`')], [[LABEL.needsOwner], true]);
+  invariants(t, lab);
+});
+
+// ---------------------------------------------------------------------------------------------
+
+// One case runs in this process. Several run as child processes, a few at a time, because
+// every case is hundreds of short git commands and the cases share nothing.
+const wanted = cases.filter(({ id }) => !only.length || only.includes(id));
+const unknown = only.filter((id) => !cases.some((c) => c.id === id));
+if (unknown.length) { console.error(`no such case: ${unknown.join(', ')}`); process.exit(2); }
+let bad = 0;
+if (wanted.length === 1) {
+  const [{ id, title, run }] = wanted;
+  const t = new Checks();
+  try { await run(t, await Lab.make(WORK, id, { fault: FAULT })); } catch (error) { t.failures.push(`threw: ${error.stack || error.message}`); }
+  if (t.failures.length) { bad++; console.log(`FAIL ${id} ${title}`); for (const failure of t.failures) console.log(`       ${failure}`); }
+  else console.log(`ok   ${id} ${title} (${t.count} checks)`);
+  if (process.env.QUEUE_TEST_CHILD) process.exit(bad ? 1 : 0);
+} else {
+  const jobs = Math.max(1, Number(process.env.JOBS) || Math.min(4, Math.floor(os.availableParallelism() / 2)));
+  const results = new Map();
+  let next = 0;
+  const worker = async () => {
+    while (next < wanted.length) {
+      const { id } = wanted[next++];
+      results.set(id, await new Promise((resolve) => {
+        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), id], { env: { ...process.env, WORK, QUEUE_TEST_CHILD: '1' } });
+        let out = '';
+        child.stdout.on('data', (chunk) => { out += chunk; });
+        child.stderr.on('data', (chunk) => { out += chunk; });
+        child.on('close', (status) => resolve({ status, out: out.trim() }));
+      }));
+    }
+  };
+  await Promise.all(Array.from({ length: jobs }, worker));
+  for (const { id, title } of wanted) {
+    const result = results.get(id);
+    if (result.status !== 0) bad++;
+    console.log(result.out || `FAIL ${id} ${title}\n       no output, exit ${result.status}`);
+  }
+}
+console.log(bad ? `queue test: ${bad} case(s) did not behave as stated${FAULT ? ` (driver fault planted: ${FAULT})` : ''}` : `queue test: every case behaved as stated${FAULT ? ` (driver fault planted: ${FAULT})` : ''}`);
+process.exit(bad ? 1 : 0);

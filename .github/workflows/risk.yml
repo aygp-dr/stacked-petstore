@@ -10,11 +10,15 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
+  actions: write   # only to re-run this workflow's own earlier run when a review arrives
 concurrency:
-  group: risk-${{ github.event.pull_request.number }}
+  group: risk-${{ github.event.pull_request.number }}-${{ github.event_name }}
   cancel-in-progress: true
 jobs:
   risk:
+    # One check named "risk" per commit. A review does not start a second one (GitHub would keep both, and the
+    # older, red one would never go away): the job below re-runs this one instead.
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -36,3 +40,21 @@ jobs:
             export RISK_ENFORCE=0
           fi
           node gates/risk.mjs --pr "$PR" --label
+  recheck:
+    # A review was submitted or dismissed: count people again by re-running the risk run for this head commit.
+    if: github.event_name == 'pull_request_review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: re-run the risk check for this commit
+        run: |
+          run=$(gh run list --repo "$REPO" --workflow risk.yml --event pull_request --commit "$HEAD" --limit 1 --json databaseId,status -q '.[0] | "\(.databaseId) \(.status)"')
+          if [ -z "$run" ]; then echo "no risk run for $HEAD yet; the next push starts one"; exit 0; fi
+          id=${run%% *}; status=${run##* }
+          if [ "$status" != completed ]; then echo "risk run $id is still $status; it will read this review"; exit 0; fi
+          gh run rerun "$id" --repo "$REPO"
+          echo "re-ran risk run $id for $HEAD"

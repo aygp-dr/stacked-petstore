@@ -1,0 +1,13 @@
+# Bad on purpose: a second workflow that can set the `queue` status.
+name: another-writer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  attest:
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - run: echo "could mark any commit as validated"

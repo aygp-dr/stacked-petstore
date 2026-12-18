@@ -1,0 +1,12 @@
+# Bad on purpose: pull_request_target runs with the base repository's token on an event a pull request controls.
+name: target
+on:
+  pull_request_target:
+    types: [labeled]
+permissions:
+  contents: read
+jobs:
+  anything:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "not used here"

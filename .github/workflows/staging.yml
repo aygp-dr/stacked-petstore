@@ -1,0 +1,44 @@
+# Staging: validates one group commit, one at a time. There is one staging environment
+# and this is the only workflow that uses it.
+#
+# Two triggers, one pipeline:
+#   merge_group         GitHub's merge queue, where a repository has one
+#   workflow_dispatch   the mock queue driver (queue/driver.mjs), on the group ref it pushed
+# The steps are .github/actions/validate-group for both. The jobs are named as the ruleset
+# names its required checks, because the commit validated here is the commit that lands
+# on main: `gate` and `selftest` must be on it, from this run.
+name: staging
+run-name: staging ${{ github.sha }} ${{ inputs.nonce }}
+on:
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        description: set by the queue driver so it can find this run
+        required: false
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: staging
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/validate-group
+  selftest:
+    # The gate can only vouch for a group if it still catches its planted faults in that group.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: every planted fault is caught by the stage that should catch it
+        run: node selftest.mjs

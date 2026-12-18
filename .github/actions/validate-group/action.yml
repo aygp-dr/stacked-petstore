@@ -1,0 +1,57 @@
+# The steps that validate one group commit on staging. They live here and nowhere else.
+# staging.yml runs them for two triggers: GitHub's merge queue (`merge_group`) and the
+# mock queue driver (`workflow_dispatch` on the group ref). Moving from one to the other
+# changes the trigger, not these steps.
+#
+# The caller checks the group commit out first. "Staging" for this static site is the
+# built site served on loopback inside the runner; the caller's concurrency group makes
+# it one environment: one validation at a time.
+name: validate-group
+description: Run the gate on the checked-out group commit, and report what was validated.
+inputs:
+  base:
+    description: path the site is served under
+    default: /stacked-petstore/
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+    - run: npm ci
+      shell: bash
+    - run: npx playwright install --with-deps chromium
+      shell: bash
+    - name: the gate, on exactly this commit
+      shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+      run: |
+        set +e   # a failing gate is a verdict to record, not a reason to stop before recording it
+        export BUILD_SHA=$(git rev-parse HEAD)
+        node gate.mjs 2>&1 | tee gate.log
+        status=${PIPESTATUS[0]}
+        node queue/verdict.mjs gate.log > verdict.json
+        cat verdict.json
+        {
+          echo '### staging'
+          echo '```json'
+          cat verdict.json
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit "$status"
+    - name: the verdict, for whoever started this run
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: verdict
+        path: verdict.json
+        if-no-files-found: ignore
+    - name: the build that passed, to be deployed as it is
+      uses: actions/upload-artifact@v4
+      with:
+        name: site
+        path: dist
+        include-hidden-files: true
+        if-no-files-found: error
