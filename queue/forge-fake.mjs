@@ -19,8 +19,11 @@ export const STAGE_OF = {
 };
 
 // The ruleset on main, as an update hook: no deletion, fast-forward only, and the
-// required statuses must be on the commit being pushed. FAKE_ADMIN_BYPASS is the
-// owner's bypass.
+// required status must be on the commit being pushed. Only `queue` is required: on
+// GitHub a check run from a workflow_dispatch run does not count toward a required
+// check on a push, so staging's `gate` and `selftest` cannot be required there, and
+// the stand-in must not accept what GitHub refuses. FAKE_ADMIN_BYPASS is the owner's
+// bypass.
 const RULESET_HOOK = `#!/bin/sh
 ref=$1 old=$2 new=$3
 zero=0000000000000000000000000000000000000000
@@ -30,7 +33,7 @@ zero=0000000000000000000000000000000000000000
 if [ "$old" != "$zero" ] && ! git merge-base --is-ancestor "$old" "$new"; then
   echo "GH013: Repository rule violations found: cannot force-push main" >&2; exit 1
 fi
-for context in gate selftest queue; do
+for context in queue; do
   [ -f "$GIT_DIR/fake-status/$new/$context" ] || { echo "GH013: Repository rule violations found: Required status check \\"$context\\" is expected." >&2; exit 1; }
 done
 exit 0
