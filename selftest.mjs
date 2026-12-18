@@ -14,7 +14,7 @@ const only = process.argv[2];
 let bad = 0;
 for (const [i, c] of cases.entries()) {
   if (only && c.fault !== only) continue;
-  const env = { ...process.env, FAULT: c.fault, OUT: `.selftest/${c.fault}${c.deploy ? '-deploy' : ''}`, PORT: String(4180 + i), BUILD_SHA: 'selftest', DEPLOY: c.deploy ? '1' : '' };
+  const env = { ...process.env, FAULT: c.fault, OUT: `.selftest/${c.fault}${c.deploy ? '-deploy' : ''}`, PORT: String(Number(process.env.SELFTEST_PORT_BASE || 4180) + i), BUILD_SHA: 'selftest', DEPLOY: c.deploy ? '1' : '' };
   const out = spawnSync('node', ['gate.mjs'], { env, encoding: 'utf8' });
   const last = (out.stdout.match(/gate: (PASS|FAIL at (\S+))/) || [])[0] || '(no verdict)';
   const got = last.startsWith('gate: PASS') ? 'PASS' : (last.match(/FAIL at (\S+)/) || [])[1] || last;

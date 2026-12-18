@@ -1,0 +1,26 @@
+{
+ "expect": {
+  "tier": "high",
+  "required": 2,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [],
+ "files": [
+  {
+   "path": "site/app.js",
+   "status": "modified",
+   "additions": 350,
+   "deletions": 80
+  }
+ ],
+ "commits": [
+  {
+   "message": "A: change\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
+  }
+ ],
+ "reviews": []
+}

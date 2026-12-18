@@ -1,0 +1,32 @@
+{
+ "expect": {
+  "tier": "high",
+  "required": 2,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [],
+ "files": [
+  {
+   "path": "site/app.js",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2
+  },
+  {
+   "path": "test/pets.test.mjs",
+   "status": "removed",
+   "additions": 0,
+   "deletions": 60
+  }
+ ],
+ "commits": [
+  {
+   "message": "A: change\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
+  }
+ ],
+ "reviews": []
+}

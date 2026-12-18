@@ -1,0 +1,41 @@
+{
+ "expect": {
+  "tier": "medium",
+  "required": 1,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [],
+ "files": [
+  {
+   "path": "site/app.js",
+   "status": "modified",
+   "additions": 10,
+   "deletions": 2
+  }
+ ],
+ "commits": [
+  {
+   "message": "typed by a person"
+  }
+ ],
+ "reviews": [
+  {
+   "user": "reviewer",
+   "bot": false,
+   "state": "APPROVED",
+   "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "submitted_at": "2026-12-18T10:00:00Z"
+  },
+  {
+   "user": "reviewer",
+   "bot": false,
+   "state": "CHANGES_REQUESTED",
+   "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "submitted_at": "2026-12-18T11:00:00Z"
+  }
+ ]
+}

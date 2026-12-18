@@ -1,0 +1,9 @@
+{
+  "raise": 0,
+  "max_lines": 400,
+  "max_files": 20,
+  "low": ["**/*.md", "docs/**", "LICENSE"],
+  "high": [".github/**", "gate.mjs", "selftest.mjs", "faults.mjs", "fault-plan.mjs", "gates/**", "lib/risk.mjs", "lib/secrets.mjs", "scripts/**", "risk.json", "contract.json", "budget.json", "package.json", "package-lock.json", "REVIEW.md", "AGENTS.md", "CODEOWNERS", "queue/**", "stamp.mjs", "docs/queue-model.md"],
+  "tests": ["test/**", "e2e/**"],
+  "agents": ["claude", "copilot", "codex", "gemini", "\\[bot\\]"]
+}
