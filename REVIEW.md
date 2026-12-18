@@ -6,7 +6,7 @@ A change's risk tier is computed from its diff. The tier sets how many people mu
 |---|---|---|
 | `risk:low` | **every** changed file is documentation (`**/*.md`, `docs/**`) | 0, once the checks are green |
 | `risk:medium` | everything else: the site, its data, its tests | 1 |
-| `risk:high` | **any** changed file is part of the pipeline or its rules: `.github/**`, `gate.mjs`, `selftest.mjs`, `faults.mjs`, `gates/**`, `scripts/**`, `risk.json`, `contract.json`, `budget.json`, `package.json`, the lock, `REVIEW.md`, `AGENTS.md`, `CODEOWNERS` | 2 |
+| `risk:high` | **any** changed file is part of the pipeline or its rules: `.github/**`, `gate.mjs`, `selftest.mjs`, `faults.mjs`, `gates/**`, `scripts/**`, `queue/**`, `stamp.mjs`, `docs/queue-model.md`, `risk.json`, `contract.json`, `budget.json`, `package.json`, the lock, `REVIEW.md`, `AGENTS.md`, `CODEOWNERS` | 2 |
 
 The lists are in [`risk.json`](risk.json); the rule is [`lib/risk.mjs`](lib/risk.mjs), about seventy lines.
 

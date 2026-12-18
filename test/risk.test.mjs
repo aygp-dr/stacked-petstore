@@ -12,6 +12,9 @@ test('path patterns match what they say', () => {
   assert.ok(!matches('site/app.js', config.low));
   assert.ok(matches('.github/workflows/ci.yml', config.high) && matches('gates/risk.mjs', config.high) && matches('REVIEW.md', config.high));
   assert.ok(!matches('lib/pets.mjs', config.high) && !matches('gate.mjs.bak', config.high));
+  assert.ok(matches('queue/driver.mjs', config.high) && matches('stamp.mjs', config.high) && matches('docs/queue-model.md', config.high));
+  assert.ok(matches('docs/queue-model.md', config.low), 'a rule file that is also documentation must still come out high');
+  assert.equal(TIERS[floor([file('docs/queue-model.md')], config).tier], 'high');
 });
 
 for (const name of fs.readdirSync(directory).filter((f) => f.endsWith('.json')).sort()) {
