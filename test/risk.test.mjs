@@ -69,3 +69,16 @@ test('an approval that does not count never turns a failing change into a passin
   for (const review of bad) assert.equal(decide({ ...input, reviews: [review] }, config).pass, false);
   assert.equal(decide({ ...input, reviews: bad }, config).pass, false);
 });
+
+test('--raise on the command line only ever raises, and refuses anything else', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, ['gates/risk.mjs', '--fixture', 'fixtures/risk/docs-by-a-person.json', ...args], { cwd: root, encoding: 'utf8' });
+  assert.match(run().stdout, /^risk: low/);
+  assert.equal(run().status, 0);
+  assert.match(run('--raise', '1').stdout, /^risk: medium/);
+  assert.equal(run('--raise', '1').status, 1);
+  assert.match(run('--raise', '5').stdout, /^risk: high/);
+  for (const bad of ['-1', '0.5', 'x']) assert.equal(run('--raise', bad).status, 2);
+});

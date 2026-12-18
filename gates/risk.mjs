@@ -1,5 +1,6 @@
 // node gates/risk.mjs --pr N [--label]     the tier of a pull request, and whether enough people have approved its head commit
 // node gates/risk.mjs --fixture FILE       the same, from a recorded pull request (for tests and examples)
+// --raise N adds N steps to the floor for this run without editing risk.json: how a caller applies a tripped circuit breaker.
 // Exit 0 when enough people approved, 1 when not. RISK_ENFORCE=0 reports and exits 0 (observe only).
 // Runs from whatever checkout calls it. The run that BINDS is the queue's, from main; a run on the pull request's own copy is advice.
 import fs from 'node:fs';
@@ -9,6 +10,11 @@ import { decide, TIERS } from '../lib/risk.mjs';
 const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const config = JSON.parse(fs.readFileSync('risk.json', 'utf8'));
+if (option('--raise') !== null) {
+  const extra = Number(option('--raise'));
+  if (!Number.isInteger(extra) || extra < 0) { console.error('--raise takes a whole number, 0 or more: it can only raise'); process.exit(2); }
+  config.raise += extra;
+}
 const gh = (...call) => {
   const out = spawnSync('gh', call, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (out.status !== 0) { console.error(out.stderr.trim()); process.exit(2); }
@@ -21,7 +27,7 @@ if (option('--fixture')) {
   input = JSON.parse(fs.readFileSync(option('--fixture'), 'utf8'));
 } else {
   const number = option('--pr');
-  if (!number) { console.error('usage: node gates/risk.mjs --pr N [--label] | --fixture FILE'); process.exit(2); }
+  if (!number) { console.error('usage: node gates/risk.mjs (--pr N [--label] | --fixture FILE) [--raise N]'); process.exit(2); }
   const repo = option('--repo') || process.env.GITHUB_REPOSITORY || JSON.parse(gh('repo', 'view', '--json', 'nameWithOwner')).nameWithOwner;
   const pr = JSON.parse(gh('api', `repos/${repo}/pulls/${number}`));
   input = {
