@@ -4,9 +4,12 @@
 # Two triggers, one pipeline:
 #   merge_group         GitHub's merge queue, where a repository has one
 #   workflow_dispatch   the mock queue driver (queue/driver.mjs), on the group ref it pushed
-# The steps are .github/actions/validate-group for both. The jobs are named as the ruleset
-# names its required checks, because the commit validated here is the commit that lands
-# on main: `gate` and `selftest` must be on it, from this run.
+# The steps are .github/actions/validate-group for both. The jobs are named `gate` and
+# `selftest` because GitHub's merge queue needs the required checks reported on the
+# merge_group commit under those names. For the mock they are read by the driver, not by
+# the ruleset: a check run from a workflow_dispatch run does not count toward a required
+# check on a push to main, so the driver reads this run's verdict and says so in the one
+# status that does count, `queue`.
 name: staging
 run-name: staging ${{ github.sha }} ${{ inputs.nonce }}
 on:

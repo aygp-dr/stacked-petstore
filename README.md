@@ -119,7 +119,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 
 | | rule | tested by |
 |---|---|---|
-| 1 | `main` moves only when the queue lands a group. Nothing else can write it: the ruleset takes only a fast-forward to a commit carrying `gate`, `selftest` and `queue`, and the queue halts if it finds `main` anywhere but where it left it. | T06, T14, T20, T22; the scenario |
+| 1 | `main` moves only when the queue lands a group. Nothing else can write it: the ruleset takes only a fast-forward to a commit carrying the status `queue`, which the queue sets after staging and production passed on that commit, and the queue halts if it finds `main` anywhere but where it left it. | T06, T14, T20, T22; the scenario |
 | 2 | Every commit on `main` was the head of a group validated on staging, in exactly that form: the commit staging reports is compared with the commit built, and with the commit on `main` after landing. | T01, T11 |
 | 3 | Production takes a group only as the build its staging run made (by run id and digest), and goes backwards only by the queue's rollback to the `production` tag. | T03, T13, T21; `deploy.yml` refuses anything else |
 | 4 | After every run, `main` and the `production` tag hold the same tree. They move in one push. | every case; the scenario |
@@ -176,7 +176,7 @@ gh workflow run queue.yml --ref main -f action=clear -f reason="queue installed;
 sh queue/owner-setup.sh ruleset
 ```
 
-The first makes the labels. The second deploys `main` as it is and verifies it. The third makes the queue take that `main` as its baseline and moves the `production` tag to it; until it has run, the queue halts with `no-baseline` rather than assume anything. The fourth replaces the ruleset's rules with [`queue/ruleset.json`](queue/ruleset.json): no deletion, no force push, and the statuses `gate`, `selftest` and `queue` from GitHub Actions on any commit pushed to `main`. It has no pull request rule (the queue lands by pushing) and must not gain a linear-history rule (the queue lands merge commits). The previous ruleset is saved first and `owner-setup.sh restore` puts it back.
+The first makes the labels. The second deploys `main` as it is and verifies it. The third makes the queue take that `main` as its baseline and moves the `production` tag to it; until it has run, the queue halts with `no-baseline` rather than assume anything. The fourth replaces the ruleset's rules with [`queue/ruleset.json`](queue/ruleset.json): no deletion, no force push, and the status `queue` from GitHub Actions on any commit pushed to `main`. (Staging's `gate` and `selftest` cannot be required there: GitHub does not count a check from a dispatched run toward a push. See `docs/queue-model.md`, section 6.) It has no pull request rule (the queue lands by pushing) and must not gain a linear-history rule (the queue lands merge commits). The previous ruleset is saved first and `owner-setup.sh restore` puts it back.
 
 A change under `.github/` or `queue/` (the pipeline and the queue itself) is never landed by the queue. The owner lands it by hand, and then repeats the second and third commands: the queue halts when it finds `main` moved, and the clear, with its reason, is the record of who moved it and why.
 
