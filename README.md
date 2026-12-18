@@ -35,7 +35,7 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 
 Some changes pass every gate by themselves and fail only in combination. That is what a queue is for: each has its approvals and its green checks, and the group still has to be refused.
 
-- **Weight.** Scripts and styles may total 8,000 bytes; they are 2,643 today. Two pull requests that each add a 3,000-byte file under `site/` fit alone (5,643) and not together (8,643): `budget` fails on the group.
+- **Weight.** Scripts and styles may total 8,000 bytes; they are 2,643 today. Two pull requests that each add 3,000 bytes to `site/app.js`, one at the top and one at the bottom so that they merge cleanly, fit alone (5,643) and not together (8,643): `budget` fails on the group. (A new file under `site/` would not do it: the build copies only `app.js` and `style.css`.)
 - **A route and a link.** One pull request removes the FAQ page, its nav link and its line in `contract.json`. Another adds a link to the FAQ from the contact page. Each passes; together `lint-dist` finds a broken link.
 - **A function and a caller.** One renames a helper in `lib/pets.mjs` and updates its callers; another adds a new caller of the old name. Together `unit` or `build` fails.
 
