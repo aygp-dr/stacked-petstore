@@ -4,7 +4,8 @@
 //
 //   node queue/scenario.mjs --seed 7 --n 10 --pairs 1 --local     against the fake forge, in a scratch directory
 //   node queue/scenario.mjs --seed 7 --n 10 --pairs 1 --dry-run   the plan, the predictions and the commits; pushes nothing
-//   node queue/scenario.mjs --seed 7 --n 10 --pairs 1             on GitHub: opens pull requests, labels them, waits, asserts
+//   node queue/scenario.mjs --seed 7 --n 10 --pairs 1             on GitHub: opens pull requests, labels them, waits, asserts,
+//                                                                 then reverts what landed through the queue (--no-revert to skip)
 //
 // The prediction is a rule about the plan, written here without reference to the driver:
 //   no fault                      landed
@@ -47,7 +48,7 @@ export function predict(change) {
 // ---- local: the same plan against the fake forge
 
 export async function localScenario({ work, name, seed, n, pairs = 0, fault = '', env = {} }) {
-  const lab = new Lab(work, name, { fault });
+  const lab = await Lab.make(work, name, { fault });
   const predicted = plan({ seed, n, pairs });
   for (const change of predicted) {
     const files = { [`scenario/${change.id}.md`]: `${change.id}\n` };
@@ -104,11 +105,12 @@ function commitFor(change, { seed, base, coAuthor }) {
   return { title, commit: git(['commit-tree', tree, '-p', base, '-F', '-'], { input: message }) };
 }
 
-async function onGitHub({ seed, n, pairs, dryRun, keep, coAuthor, timeoutMinutes }) {
+async function onGitHub({ seed, n, pairs, dryRun, keep, revert, coAuthor, timeoutMinutes }) {
   const repo = process.env.GITHUB_REPOSITORY || sh('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']);
   const url = process.env.PRODUCTION_URL || `https://${repo.split('/')[0]}.github.io/${repo.split('/')[1]}/`;
   git(['fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main']);
   const base = git(['rev-parse', 'origin/main']);
+  if (pairs > 0 && !fs.existsSync(path.join(ROOT, 'budget.json'))) throw new Error('--pairs needs the budget gate (budget.json), which this checkout does not have: run with --pairs 0');
   const changes = plan({ seed, n, pairs });
   console.log(`scenario: seed ${seed}, ${changes.length} changes on ${repo} main ${base.slice(0, 7)}`);
   for (const change of changes) {
@@ -119,6 +121,7 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, coAuthor, timeoutMinutes
     console.log('scenario: dry run. The commits above exist in this clone only; nothing was pushed and no pull request was opened.');
     console.log('  would run, per change: git push origin <commit>:refs/heads/<branch>; gh pr create; wait for its checks; gh pr edit --add-label queue');
     console.log('  then wait for every pull request to be merged or labelled, and assert the predictions and the estate');
+    console.log('  then open one more pull request that reverts what landed, label it queue and queue:first, and assert main holds its old tree');
     return 0;
   }
 
@@ -171,7 +174,8 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, coAuthor, timeoutMinutes
       if (change.done) continue;
       const pr = JSON.parse(api([`repos/${repo}/pulls/${change.number}`]));
       const labels = pr.labels.map((label) => label.name);
-      if (pr.merged || labels.some((label) => outcomes.includes(label))) { change.done = { merged: pr.merged, labels, head: pr.head.sha }; console.log(`scenario: #${change.number} ${change.id}: ${pr.merged ? 'merged' : labels.filter((l) => outcomes.includes(l)).join(',')}`); } else open++;
+      // `queue:landed` can show a moment before GitHub marks the pull request merged: wait for both.
+      if (pr.merged || labels.some((label) => outcomes.includes(label) && label !== LABEL.landed)) { change.done = { merged: pr.merged, labels, head: pr.head.sha }; console.log(`scenario: #${change.number} ${change.id}: ${pr.merged ? 'merged' : labels.filter((l) => outcomes.includes(l)).join(',')}`); } else open++;
     }
     if (!open) break;
     if (git(['ls-remote', 'origin', REFS.halt])) { failures.push('the queue halted during the run'); break; }
@@ -208,7 +212,7 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, coAuthor, timeoutMinutes
   const main = git(['rev-parse', 'origin/main']);
   const production = git(['rev-parse', 'refs/scenario/production']);
   expect('main and the production tag hold the same tree', git(['rev-parse', `${main}^{tree}`]) === git(['rev-parse', `${production}^{tree}`]), `main ${main}, production ${production}`);
-  const baseline = [...records].reverse().find((r) => ['landed', 'clear', 'adopt'].includes(r.kind));
+  const baseline = [...records].reverse().find((r) => ['landed', 'clear'].includes(r.kind));
   expect('main is where the queue last left it', baseline?.main === main, `main ${main}, last record ${baseline?.main}`);
   let serving = '';
   for (let tries = 0; tries < 18 && serving !== production; tries++) {
@@ -218,6 +222,37 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, coAuthor, timeoutMinutes
   expect(`${url} serves the production tag`, serving === production, `serves ${serving}, tag ${production}`);
   expect('the queue is not halted', !git(['ls-remote', 'origin', REFS.halt]));
   expect('the log is numbered 1..n', records.every((r, i) => r.seq === i + 1));
+
+  // Put main back the way it was: one pull request that reverts everything the scenario landed,
+  // through the same queue, first in line. Without it a second run would start from a heavier site.
+  if (revert && main !== base && !failures.length) {
+    const title = `revert: scenario ${seed}, everything it landed`;
+    const commit = git(['commit-tree', `${base}^{tree}`, '-p', main, '-F', '-'], { input: `${title}\n\nRestores the tree of ${base}.\n${coAuthor ? `\nCo-Authored-By: ${coAuthor}\n` : ''}` });
+    const branch = `scenario/s${seed}-revert`;
+    git(['push', '-q', 'origin', `${commit}:refs/heads/${branch}`]);
+    const number = JSON.parse(api(['-X', 'POST', `repos/${repo}/pulls`, '-f', `title=${title}`, '-f', `head=${branch}`, '-f', 'base=main',
+      '-f', `body=Restores \`main\` to the tree it had before queue scenario ${seed} (\`${base}\`). Opened by \`queue/scenario.mjs\`; labelled \`queue:first\` because a revert goes first in line.`])).number;
+    console.log(`scenario: opened #${number} to revert what landed`);
+    const until = Date.now() + 60 * 60000;
+    for (;;) {
+      const runs = checksOf(commit).filter((run) => ['gate', 'selftest'].includes(run.name));
+      if ((runs.length >= 2 && runs.every((run) => run.status === 'completed')) || Date.now() > until) break;
+      await sleep(20000);
+    }
+    api(['-X', 'POST', `repos/${repo}/issues/${number}/labels`, '-f', `labels[]=${LABEL.queue}`, '-f', `labels[]=${LABEL.first}`]);
+    let merged = false;
+    for (;;) {
+      const pr = JSON.parse(api([`repos/${repo}/pulls/${number}`]));
+      merged = pr.merged;
+      if (merged || pr.labels.some((label) => outcomes.includes(label.name)) || Date.now() > until) break;
+      await sleep(30000);
+    }
+    git(['fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main', `+${REFS.production}:refs/scenario/production`]);
+    expect(`#${number}: the revert landed through the queue`, merged);
+    expect('main holds the tree it had before the scenario', git(['rev-parse', 'origin/main^{tree}']) === git(['rev-parse', `${base}^{tree}`]));
+    expect('and so does the production tag', git(['rev-parse', 'refs/scenario/production^{tree}']) === git(['rev-parse', `${base}^{tree}`]));
+    if (merged && !keep) git(['push', '-q', 'origin', `:refs/heads/${branch}`], { ok: [0, 1] });
+  }
 
   if (!keep) {
     for (const change of changes) {
@@ -233,7 +268,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const args = process.argv.slice(2);
   const option = (name, fallback) => (args.includes(name) ? args[args.indexOf(name) + 1] : fallback);
   const settings = { seed: Number(option('--seed', 7)), n: Number(option('--n', 10)), pairs: Number(option('--pairs', 1)) };
-  if (![settings.seed, settings.n, settings.pairs].every(Number.isInteger) || settings.n < 1) { console.error('usage: node queue/scenario.mjs --seed S --n N [--pairs P] [--local | --dry-run] [--keep] [--co-author "Name <email>"] [--timeout MINUTES]'); process.exit(2); }
+  if (![settings.seed, settings.n, settings.pairs].every(Number.isInteger) || settings.n < 1) { console.error('usage: node queue/scenario.mjs --seed S --n N [--pairs P] [--local | --dry-run] [--keep] [--no-revert] [--co-author "Name <email>"] [--timeout MINUTES]'); process.exit(2); }
   if (args.includes('--local')) {
     const outcome = await localScenario({ work: workDir(), name: `scenario-${settings.seed}`, ...settings });
     for (const change of outcome.predicted) console.log(`  #${String(change.number).padEnd(3)} ${change.id.padEnd(5)} ${(change.fault || (change.pair ? `pair ${change.pair}` : 'clean')).padEnd(20)} ${change.outcome}`);
@@ -241,5 +276,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(outcome.mismatches.length ? 'scenario (local): not as planned' : `scenario (local): all ${outcome.predicted.length} changes ended as planned`);
     process.exit(outcome.mismatches.length ? 1 : 0);
   }
-  process.exit(await onGitHub({ ...settings, dryRun: args.includes('--dry-run'), keep: args.includes('--keep'), coAuthor: option('--co-author', process.env.SCENARIO_CO_AUTHOR || ''), timeoutMinutes: Number(option('--timeout', 180)) }));
+  process.exit(await onGitHub({ ...settings, dryRun: args.includes('--dry-run'), keep: args.includes('--keep'), revert: !args.includes('--no-revert'), coAuthor: option('--co-author', process.env.SCENARIO_CO_AUTHOR || ''), timeoutMinutes: Number(option('--timeout', 180)) }));
 }

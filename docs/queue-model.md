@@ -17,8 +17,8 @@ stateDiagram-v2
   [*] --> Open
   Open --> Queued: C1 a collaborator adds the queue label
   Queued --> Queued: C2 not ready (draft, or a check still running)
-  Queued --> Ejected: C3 a check is red, or the risk rule says no
-  Queued --> NeedsOwner: C4 it changes .github/
+  Queued --> Ejected: C3 a check is red, the risk rule says no, or it carries another open pull request
+  Queued --> NeedsOwner: C4 it changes .github/ or queue/
   Queued --> Grouped: C5 admitted, oldest first
   Grouped --> Conflict: C6 does not merge onto the group
   Grouped --> Grouped: C7 group failed and was split, or its one retry
@@ -27,8 +27,10 @@ stateDiagram-v2
   InProduction --> Grouped: C10 group failed in production, rolled back, split
   InProduction --> Ejected: C11 failed alone in production (no retry)
   InProduction --> Landed: C12 production verified, group landed
-  Grouped --> Open: C13 withdrawn (branch moved, label removed, approval lost)
+  Grouped --> Open: C13 withdrawn (branch moved, label removed, closed)
   InProduction --> Open: C13 withdrawn, production rolled back
+  Grouped --> Ejected: C15 a check or an approval is lost while queued
+  InProduction --> Ejected: C15 the same, production rolled back
   Ejected --> Queued: C14 fixed, checks green, queue label added again
   Conflict --> Queued: C14
   Landed --> [*]
@@ -38,7 +40,7 @@ stateDiagram-v2
 |---|---|
 | Queued, Grouped, InProduction | open, label `queue` |
 | Landed | merged (by GitHub, because its head is now on `main`), label `queue:landed`, a comment naming the commit |
-| Ejected | open, label `queue:ejected`, a comment naming the check, the stage, production, or the risk rule's line |
+| Ejected | open, label `queue:ejected`, a comment naming the check, the stage, production, the risk rule's line, or the pull request it carries |
 | Conflict | open, label `queue:conflict`, a comment naming the paths and what it conflicts with |
 | NeedsOwner | open, label `queue:needs-owner`, a comment naming the paths |
 | Open after C13 | open, no queue label, a comment saying why it was taken out |
@@ -120,15 +122,15 @@ Each is checked after every local test case (`invariants()` in `queue/test.mjs`)
 | | invariant | where it is made true | tested by | a planted fault that must be caught |
 |---|---|---|---|---|
 | I1 | After every run, `main` and the `production` tag hold the same tree. | M17: one push moves both. M13 and Q14 put production back before anything else happens. | every case; T03, T07, T13 for the failure paths | `forget-tag`, `no-rollback` |
-| I2 | A commit the queue lands is the commit staging validated and production served, unchanged. | Q9 compares the verdict's commit and tree (M8) with the group head; M12 deploys by run id and digest; M17 pushes that same commit; M18 reads it back. | T01, T11 | `land-without-validating`, `skip-production`, `skip-tree-check` |
-| I3 | `main` moves only when the queue lands a group. | The ruleset: `main` takes only a fast-forward to a commit carrying `gate`, `selftest` and `queue`. The driver: M1 compares `main` with the last `landed`, `clear` or `adopt` record and halts on a difference (Q16). | T06, T14, T20, T22 | `ignore-main-move`, `no-log` |
+| I2 | A commit the queue lands is the commit staging validated and production served, unchanged. | Q9 compares the commit GitHub records for the staging run, and the run's own report (M8), with the group head; M12 deploys by run id and digest, and `deploy.yml` refuses a group unless that run is green on that commit and the queue's log ends with the intent to deploy it; M17 pushes that same commit; M18 reads it back. | T01, T11 | `land-without-validating`, `skip-production`, `skip-tree-check` |
+| I3 | `main` moves only when the queue lands a group. | The ruleset: `main` takes only a fast-forward to a commit carrying `gate`, `selftest` and `queue`. The driver: M1 compares `main` with the last `landed` or `clear` record and halts on a difference, or on finding no such record (Q16). | T06, T14, T20, T22 (a deleted log) | `ignore-main-move`, `no-log` |
 | I4 | Production serves the commit the `production` tag names, unless the queue is halted for a rollback that did not verify. | M2 before admitting; M13 after any production failure; Q15 otherwise. | T03, T10, T13, T21 | `no-rollback`, `retry-production` |
 | I5 | The update log only grows, and its records are numbered 1..n. | Every append is a compare-and-swap on `refs/queue/log` with the previous record as parent. | every case | `no-log` |
 | I6 | The queue never rewrites a pull request's branch. | The driver only reads heads (M3, M10, M15); a group is built from objects, never by pushing to a branch it does not own. | every case; T07 | `ignore-head-move` |
-| I7 | A pull request is labelled landed exactly when its head is on `main`; it has at most one outcome; every landing is in the log. | C12 and M19; C3, C6, C8, C11. | every case; T02, T04, T19 | `eject-group`, `no-retry`, `retry-twice`, `follow-renames` |
+| I7 | A pull request is labelled landed exactly when its head is on `main`; it has at most one outcome; every landing is in the log. | C12 and M19; C3, C6, C8, C11. | every case; T02, T04, T19, T24 | `eject-group`, `no-retry`, `retry-twice`, `follow-renames`, `admit-stacked` |
 | I8 | A halt is a recorded state. While halted nothing is admitted and nothing lands. It is cleared only by a logged act that gives a reason, and only when production serves `main`. | M1 on every run, again before M11 and before M17; Q20. | T06, T10, T11, T20, T21 | `ignore-halt` |
 
-Rules about admission are not invariants of the estate, but they are tested the same way: order (T15, `order-by-number`), checks (T16, `ignore-checks`), the pipeline's own files (T17, `admit-workflow-changes`), the risk rule (T18, `ignore-risk`), the circuit breaker (T12, `breaker-off`), recovery after a crash (T13, `no-recovery`).
+Rules about admission are not invariants of the estate, but they are tested the same way: order (T15, `order-by-number`), checks (T16, `ignore-checks`), the pipeline's own files (T17 and T24, `admit-workflow-changes`), the risk rule (T18, `ignore-risk`), the circuit breaker (T12, `breaker-off`), recovery after a crash (T13, `no-recovery`).
 
 ## 5. The update log
 
@@ -136,27 +138,28 @@ Rules about admission are not invariants of the estate, but they are tested the 
 
 | kind | written when | fields beyond `seq`, `at` |
 |---|---|---|
-| `adopt` | the first run, if `main` and the production tag hold the same tree | `main`, `production` |
 | `intent` | before a group is deployed to production (M11) | `prs`, `base`, `group_head`, `production`, `staging_run`, `digest` |
 | `landed` | in the landing push (M17) | `prs`, `old_main`, `main`, `group_head`, `production_old`, `production`, `staging_run`, `deploy_run`, `digest`, `after_retry`, `recovered` |
-| `rolled-back` | production was put back on the tag (M14) | `reason`, `prs`, `group_head`, `to`, `deploy_run` |
+| `rolled-back` | production was put back on the tag (M14) | `reason`, `prs`, `group_head`, `to`, `deploy_run`, `split` |
 | `split`, `retry` | a failed group was split; a single change got its one retry | `prs`, `stage`, `run` |
-| `ejected` | a pull request left the queue | `reason` (`checks`, `risk`, `conflict`, `failed`, `production`, `needs-owner`, `head-moved`, `label-removed`, `closed`), `prs`, `stage`, `paths`, `against` |
+| `ejected` | a pull request left the queue | `reason` (`checks`, `risk`, `stacked`, `conflict`, `failed`, `production`, `needs-owner`, `head-moved`, `label-removed`, `closed`), `prs`, `stage`, `paths`, `against` |
 | `halt` | with the halt ref, in one push | `reason`, `detail`, `main`, `production` |
-| `clear` | a halt was cleared, or a hand-landed `main` was adopted | `reason`, `actor`, `main`, `production`, `halted_for` |
+| `clear` | the queue was given its first baseline, a halt was cleared, or a hand-landed `main` was adopted | `reason`, `actor`, `main`, `production`, `halted_for` |
 | `breaker-trip`, `breaker-clear` | the circuit breaker | `count`, `threshold`, `window`; `reason`, `actor` |
 
-**Order of the landing, and a crash in it.** The landing is one push of three refs: `main`, the `production` tag and the log. GitHub applies it as one transaction (experiment 011 in the plan this lab serves: all three move, or none). Where a remote cannot do that, the driver pushes them in this order: `main`, then the tag, then the record. `main` goes first because it is the step that can be refused (a stale lease, the ruleset), and until it has succeeded the tag must keep naming the commit to roll back to. A crash after `main` and before the tag leaves `main` ahead of the tag while production already serves `main`'s tree, and the log ending in the `intent` record. The next run reads that record (Q1): `main` equals the intent's group head, so it moves the tag and writes the `landed` record, marked `recovered`. A crash before `main` moved leaves the same `intent` with `main` unchanged; the next run puts production back on the tag and writes `rolled-back`. T13 plants both.
+**Order of the landing, and a crash in it.** The landing is one push of three refs: `main`, the `production` tag and the log. GitHub applies it as one transaction (experiment 011 in the plan this lab serves: all three move, or none). Where a remote cannot do that, the driver pushes them in this order: `main`, then the tag, then the record. `main` goes first because it is the step that can be refused (a stale lease, the ruleset), and until it has succeeded the tag must keep naming the commit to roll back to. A crash after `main` and before the tag leaves `main` ahead of the tag while production already serves `main`'s tree, and the log ending in the `intent` record. The next run reads that record (Q1): `main` equals the intent's group head, so it moves the tag and writes the `landed` record, marked `recovered`. A crash before `main` moved leaves the same `intent` with `main` unchanged; the next run redeploys the tag and writes `rolled-back`. It redeploys even if the public URL still shows the tag, because the dead run's deploy may be in flight, and the rollback queues behind it. T13 plants both.
 
-**Halt reasons.** `main-moved` (something other than the queue moved `main`), `production-differs` (`main` and the tag hold different trees), `production-drift` (the public URL serves something else), `validation-mismatch` (staging validated another commit), `rollback-failed`, `landing-refused` (the remote refused the push; its words are in the record), `race` (another driver landed first), `tree-check` (what is on `main` after landing is not what was validated).
+**Halt reasons.** `no-baseline` (the log has no record of where the queue left `main`: a new estate, or a deleted log), `main-moved` (something other than the queue moved `main`), `production-differs` (`main` and the tag hold different trees), `production-drift` (the public URL serves something else), `validation-mismatch` (staging validated another commit), `rollback-failed`, `landing-refused` (the remote refused the push; its words are in the record), `race` (another driver landed first), `tree-check` (what is on `main` after landing is not what was validated).
 
 ## 6. What the mock cannot guarantee
 
 - **The `queue` status is self-attested.** `main` accepts a commit that carries it, and any workflow in this repository that holds `statuses: write` could set it. The ruleset pins the status to GitHub Actions, which keeps people and other apps out; it does not keep another workflow in the same repository out. So: only `queue.yml` holds `statuses: write` or `contents: write`, `queue/lint-workflows.mjs` fails the build if that changes, and changes under `.github/` are never admitted by the queue. A collaborator who can push a branch can still run their own copy of a workflow from that branch. GitHub's merge queue closes this; a mock cannot.
 - **Trusted and untrusted runs.** A run started by hand on `main` or by the schedule executes `main`'s copy of the driver: trusted. `queue-kick.yml` runs on a pull request event, which executes the pull request's copy of that file: untrusted, and given only the permission to start a workflow.
-- **The group's own gates.** Staging runs the group commit's gate, which includes the members' changes to the gate. The queue cannot close that; review does: the risk rule makes any pipeline path high risk ([`REVIEW.md`](../REVIEW.md)), and the queue runs that rule itself from `main`.
+- **The group's own gates.** Staging runs the group commit's gate, which includes the members' changes to the gate. The queue cannot close that; review does: the risk rule makes any pipeline path high risk ([`REVIEW.md`](../REVIEW.md)), and the queue runs that rule itself from `main`. What the queue does close: changes under `.github/` and `queue/` are never admitted, and which commit a staging run was on is taken from GitHub's record of the run, not from the run's own report.
+- **The platform failing is not a change failing, mostly.** A staging run that never starts or runs out of time fails that run of the queue and blames nothing. A run that ends before the gate gives a verdict is charged to the group, because a change that breaks the install looks the same; the one retry absorbs the rest.
+- **One long job.** A group that keeps splitting is worked through inside one run of the driver, which GitHub ends after six hours. The next run recovers from the log.
 - **Owners, not just people.** The mock counts approvals; it does not check that one of them is a code owner. That check is a parameter of a ruleset's pull request rule, and `main` here has no pull request rule, because the queue lands by pushing.
-- **The tag and the queue's refs** are not protected by a ruleset. Moving them by hand is detected (leases fail, the checks before admitting halt), not prevented.
+- **The tag and the queue's refs** are not protected by a ruleset. Moving them by hand is detected (leases fail, the checks before admitting halt, a deleted log halts as `no-baseline`), not prevented. A log rewritten to a consistent lie would not be detected.
 - **First live landing.** The landing push was proved in a private repository on a paid plan; this one is public on a free plan. If the push is refused here the queue rolls production back and halts with the refusal text.
 
 ## 7. What is different from GitHub's merge queue, and moving to it

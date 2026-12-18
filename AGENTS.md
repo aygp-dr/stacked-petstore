@@ -15,14 +15,14 @@ flowchart LR
   O -->|fix, push, label again| C
 ```
 
-1. **Branch** from `main`: `agent/<task>`. One task, one branch, one pull request.
+1. **Branch** from `main`: `agent/<task>`. One task, one branch, one pull request. Not from another open pull request: the queue refuses a branch that carries one.
 2. **Run locally** what the checks run:
 
    ```sh
    npm ci
    gmake gate         # every stage; stops at the first that fails and names it
    gmake selftest     # every planted fault is still caught by its stage
-   gmake queue-test   # only if you touched queue/ or the workflows
+   gmake queue-test   # only if you touched queue/ or the workflows (the owner lands those)
    ```
 
    The browser stages are heavy: one worker, and `CHROME_PATH=/path/to/chrome-headless-shell` to use a browser you already have. Servers bind to 127.0.0.1.
@@ -46,7 +46,8 @@ flowchart LR
 | `queue:ejected`, comment "failed in production" | it passed staging and did not verify in production; production was rolled back | find what differs in production (the deploy run is linked), fix, push, add `queue` again |
 | `queue:conflict`, comment naming paths and `main` | it does not merge onto `main` | merge `main` into your branch, resolve, push, add `queue` again |
 | `queue:conflict`, comment naming paths and another pull request | it does not merge onto a change ahead of it in the group | wait for that pull request's outcome; if it landed, merge `main` and resolve; either way add `queue` again |
-| `queue:needs-owner` | it changes `.github/`; the queue never lands those | tell the owner; they land it by hand |
+| `queue:needs-owner` | it changes `.github/` or `queue/`; the queue never lands those | tell the owner; they land it by hand |
+| `queue:ejected`, comment "contains #N" | your branch carries another open pull request's commits; landing yours would land that one unseen | land that one first, or take its commits out; then add `queue` again |
 | open, no queue label, comment "the branch moved" | you (or someone) pushed while it was queued | wait for green, get approvals on the new head, add `queue` again |
 
 A rename counts as deleting the old path: if you rename a file that another queued change edits, one of you gets `queue:conflict`.
