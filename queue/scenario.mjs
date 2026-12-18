@@ -73,10 +73,22 @@ export async function localScenario({ work, name, seed, n, pairs = 0, fault = ''
 
 // ---- GitHub
 
+// A dropped connection is the network failing, not the queue: the first run on GitHub that got past
+// landing died on `git push` with "RPC failed; curl 92 ... CANCEL" and left three pull requests open.
+// Only these messages are retried; a refusal (a rule, a 4xx) is an answer and is not.
+const TRANSIENT = /RPC failed|unexpected disconnect|remote end hung up|Could not resolve host|Connection (reset|refused|timed out)|Operation timed out|TLS|HTTP 50[234]|\b50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)|EOF$/m;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const sh = (command, args, { ok = [0], input, env } = {}) => {
-  const result = spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', input, env: env || process.env, maxBuffer: 64 * 1024 * 1024 });
-  if (!ok.includes(result.status)) throw new Error(`${command} ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
-  return result.stdout.trim();
+  for (let attempt = 1; ; attempt++) {
+    const result = spawnSync(command, args, { cwd: ROOT, encoding: 'utf8', input, env: env || process.env, maxBuffer: 64 * 1024 * 1024 });
+    if (ok.includes(result.status)) return result.stdout.trim();
+    if (attempt < 4 && TRANSIENT.test(result.stderr || '')) {
+      console.log(`scenario: ${command} ${args[0]} failed on the network (attempt ${attempt} of 4); trying again`);
+      pause(attempt * 5000);
+      continue;
+    }
+    throw new Error(`${command} ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
+  }
 };
 const git = (args, options) => sh('git', args, options);
 const api = (args, options) => sh('gh', ['api', ...args], options);
@@ -128,6 +140,16 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, revert, coAuthor, timeou
   const failures = [];
   const expect = (label, condition, detail = '') => { if (!condition) { failures.push(`${label}${detail ? `: ${detail}` : ''}`); console.log(`FAIL ${label}${detail ? `: ${detail}` : ''}`); } else console.log(`ok   ${label}`); };
   if (git(['ls-remote', 'origin', REFS.halt])) throw new Error('the queue is halted; a scenario cannot run. See `node queue/driver.mjs status`.');
+
+  // What an earlier run of this seed left behind when it died: close and delete it, so this run starts clean.
+  const leftovers = JSON.parse(api([`repos/${repo}/pulls?state=open&per_page=100`])).filter((pr) => pr.head.ref.startsWith(`scenario/s${seed}-`));
+  for (const pr of leftovers) {
+    api(['-X', 'PATCH', `repos/${repo}/pulls/${pr.number}`, '-f', 'state=closed']);
+    console.log(`scenario: closed #${pr.number}, left open by an earlier run`);
+  }
+  for (const line of git(['ls-remote', 'origin', `refs/heads/scenario/s${seed}-*`]).split('\n').filter(Boolean)) {
+    git(['push', '-q', 'origin', `:${line.split('\t')[1]}`], { ok: [0, 1] });
+  }
 
   for (const change of changes) {
     git(['push', '-q', 'origin', `${change.commit}:refs/heads/${change.branch}`]);
