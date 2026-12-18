@@ -1,0 +1,585 @@
+// The mock merge queue. One driver runs at a time and drains the queue:
+//
+//   admit      the oldest pull requests labelled `queue` whose checks are green
+//   build      a group commit on top of main: one merge commit per pull request
+//   validate   the group head on staging (the gate, on exactly that commit)
+//   deploy     that same build to production, and verify it there
+//   land       fast-forward main to the group head, with the production tag and
+//              the update log, in one push
+//
+// A group that fails is split in two; a pull request that fails alone on staging
+// is retried once and then ejected; a production verdict is never retried.
+// docs/queue-model.md has the states, the messages and the invariants (I1 to I8)
+// this file is tested against. Faults planted in this file (QUEUE_FAULT) exist so
+// queue/selftest.mjs can prove the tests notice each one.
+import { pathToFileURL } from 'node:url';
+import { Git, REFS, ZERO } from './git.mjs';
+import { UpdateLog } from './log.mjs';
+
+export const LABEL = {
+  queue: 'queue',
+  first: 'queue:first',
+  landed: 'queue:landed',
+  conflict: 'queue:conflict',
+  ejected: 'queue:ejected',
+  needsOwner: 'queue:needs-owner',
+};
+const OUTCOME_LABELS = [LABEL.landed, LABEL.conflict, LABEL.ejected, LABEL.needsOwner];
+
+// Mutations of the driver that queue/selftest.mjs plants, each with the test case that must catch it.
+export const DRIVER_FAULTS = {
+  'land-without-validating': { caughtBy: 'T02', what: 'skips staging and treats the group as valid' },
+  'skip-production': { caughtBy: 'T03', what: 'lands after staging without deploying the group to production' },
+  'no-rollback': { caughtBy: 'T03', what: 'leaves production on a group that failed there' },
+  'retry-production': { caughtBy: 'T03', what: 'retries a production verdict' },
+  'eject-group': { caughtBy: 'T02', what: 'ejects every member of a failed group instead of splitting it' },
+  'no-retry': { caughtBy: 'T08', what: 'ejects a single change on its first staging failure' },
+  'retry-twice': { caughtBy: 'T09', what: 'retries a single change a second time' },
+  'follow-renames': { caughtBy: 'T05', what: 'lets git move an edit across a rename instead of calling it a conflict' },
+  'ignore-main-move': { caughtBy: 'T06', what: 'does not compare main with what the queue last left there' },
+  'ignore-head-move': { caughtBy: 'T07', what: 'lands a member whose branch moved after validation' },
+  'ignore-halt': { caughtBy: 'T10', what: 'admits and lands while the queue is halted' },
+  'skip-tree-check': { caughtBy: 'T11', what: 'does not compare what landed with what was validated' },
+  'breaker-off': { caughtBy: 'T12', what: 'never trips the circuit breaker' },
+  'no-log': { caughtBy: 'T01', what: 'lands without writing the update log' },
+  'forget-tag': { caughtBy: 'T01', what: 'lands without moving the production tag' },
+  'no-recovery': { caughtBy: 'T13', what: 'ignores a group that an earlier run left unfinished' },
+  'order-by-number': { caughtBy: 'T15', what: 'takes pull requests by number instead of by the time `queue` was added' },
+  'ignore-checks': { caughtBy: 'T16', what: 'admits a pull request whose checks are not green' },
+  'admit-workflow-changes': { caughtBy: 'T17', what: 'admits a pull request that changes the pipeline\'s own files' },
+  'ignore-risk': { caughtBy: 'T18', what: 'admits a pull request that too few people have approved' },
+};
+
+const list = (text, fallback) => (text === undefined || text === '' ? fallback : text.split(',').map((item) => item.trim()).filter(Boolean));
+const positive = (name, text, fallback) => {
+  if (text === undefined || text === '') return fallback;
+  const value = Number(text);
+  if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer, got ${JSON.stringify(text)}`);
+  return value;
+};
+
+// Configuration, from repository variables passed in as environment. Nothing here is a secret.
+export function config(env = {}) {
+  const mergeAfter = env.MERGE_AFTER || 'production';
+  if (!['production', 'staging'].includes(mergeAfter)) throw new Error(`MERGE_AFTER must be production or staging, got ${JSON.stringify(mergeAfter)}`);
+  return {
+    groupMax: positive('GROUP_MAX', env.GROUP_MAX, 4),
+    mergeAfter,
+    breakerWindow: positive('BREAKER_WINDOW', env.BREAKER_WINDOW, 10),
+    breakerThreshold: positive('BREAKER_THRESHOLD', env.BREAKER_THRESHOLD, 3),
+    // Checks that must be green on a pull request's head before it is admitted.
+    // Every other check on the head must be green too; these must also be present.
+    requiredChecks: list(env.REQUIRED_CHECKS, ['gate', 'selftest']),
+    // Checks that are not a verdict on the change: the job that starts the queue, and the
+    // pull request's own run of the risk rule, which is advice (the queue runs the rule itself).
+    ignoredChecks: list(env.IGNORED_CHECKS, ['queue-kick', 'risk']),
+    // Changes under these paths are the pipeline itself. The workflow token may not push
+    // workflow files, and a person lands them.
+    protectedPaths: list(env.PROTECTED_PATHS, ['.github/']),
+    atomic: env.QUEUE_ATOMIC !== '0',
+    budgetMinutes: positive('DRAIN_BUDGET_MINUTES', env.DRAIN_BUDGET_MINUTES, 300),
+  };
+}
+
+// Thrown to end a run in a recorded state; not an error.
+class Stop extends Error { constructor(state) { super(state); this.state = state; } }
+
+const short = (sha) => String(sha).slice(0, 7);
+const numbers = (members) => members.map((m) => `#${m.number}`).join(', ');
+const brief = (members) => members.map((m) => ({ number: m.number, head: m.head, ...(m.commit ? { commit: m.commit } : {}) }));
+
+export class Driver {
+  // hooks are for tests only: they plant a crash or a concurrent writer at a named point.
+  constructor({ git, forge, cfg = config(), say = console.log, fault = '', hooks = {}, now }) {
+    if (fault && !DRIVER_FAULTS[fault]) throw new Error(`unknown driver fault: ${fault}`);
+    Object.assign(this, { git, forge, cfg, say, fault, hooks });
+    this.log = new UpdateLog(git, now);
+  }
+
+  // ---- the queue: idle -> admitting -> (one group) -> ... -> idle | halted
+
+  async run() {
+    if (this.cfg.mergeAfter !== 'production') {
+      throw new Error('MERGE_AFTER=staging is designed (docs/queue-model.md) and not built: the driver only lands what production has served');
+    }
+    const started = Date.now();
+    try {
+      this.git.sync();
+      if (this.halted()) throw new Stop('halted');
+      await this.recover();
+      this.sweep();
+      for (;;) {
+        await this.checkpoint();
+        const batch = await this.admit();
+        if (!batch.length) return this.report('idle');
+        await this.attempt(batch, { retries: 0 });
+        if (Date.now() - started > this.cfg.budgetMinutes * 60000) { await this.forge.continueLater(); return this.report('continued'); }
+      }
+    } catch (stop) {
+      if (!(stop instanceof Stop)) throw stop;
+      return this.report(stop.state);
+    }
+  }
+
+  report(state) {
+    const halt = this.haltRecord();
+    this.say(state === 'halted' ? `queue: HALTED (${halt?.reason || 'unknown'}): ${halt?.detail || ''}` : `queue: ${state}`);
+    return { state, reason: state === 'halted' ? halt?.reason : undefined };
+  }
+
+  halted() { return this.fault !== 'ignore-halt' && this.git.ref(REFS.halt) !== null; }
+
+  haltRecord() { return this.git.ref(REFS.halt) ? [...this.log.records()].reverse().find((r) => r.kind === 'halt') : null; }
+
+  // I8: a halt is a recorded state. It is written with its log record in one push and ends the run.
+  async halt(reason, detail) {
+    this.git.sync();
+    const prepared = this.log.prepare({ kind: 'halt', reason, detail, main: this.git.ref(REFS.main), production: this.git.ref(REFS.production) });
+    const pushed = this.git.push([this.log.update(prepared), { ref: REFS.halt, to: prepared.commit }], { atomic: true });
+    if (!pushed.ok) throw new Error(`could not record the halt (${reason}: ${detail})\n${pushed.text}`);
+    this.git.sync();
+    throw new Stop('halted');
+  }
+
+  // Before admitting and before production is touched: is the queue halted, and is the
+  // estate what the queue last left? (I1, I3, I4, I8)
+  async checkpoint() {
+    this.git.sync();
+    if (this.halted()) throw new Stop('halted');
+    const main = this.git.ref(REFS.main);
+    const production = this.git.ref(REFS.production);
+    if (!main) throw new Error('the remote has no main');
+    const baseline = [...this.log.records()].reverse().find((r) => ['landed', 'clear', 'adopt'].includes(r.kind));
+    const sameTree = production && this.git.tree(main) === this.git.tree(production);
+    if (!baseline) {
+      if (!sameTree) await this.halt('production-differs', `no baseline yet, and main (${main}) and the production tag (${production}) hold different trees`);
+      this.log.append({ kind: 'adopt', reason: 'first run: main and the production tag hold the same tree', main, production });
+      return;
+    }
+    if (this.fault !== 'ignore-main-move' && main !== baseline.main) {
+      await this.halt('main-moved', `main is ${main}; the queue last left it at ${baseline.main} (record ${baseline.seq}). Something else moved it.`);
+    }
+    if (!sameTree) await this.halt('production-differs', `main (${main}) and the production tag (${production}) hold different trees`);
+    const serving = await this.forge.productionServing();
+    if (!serving) throw new Error('could not read what production serves; nothing was admitted');
+    if (serving !== production) await this.halt('production-drift', `production serves ${serving}; the production tag is ${production}`);
+  }
+
+  // A run that died between writing its intent and its outcome left production in doubt.
+  // The intent record says what it was doing; the refs say how far it got.
+  async recover() {
+    const last = this.log.records().at(-1);
+    if (!last || last.kind !== 'intent' || this.fault === 'no-recovery') return;
+    const main = this.git.ref(REFS.main);
+    const production = this.git.ref(REFS.production);
+    const members = last.prs;
+    if (main === last.group_head) {
+      // main moved and the run died before the tag or the record: finish the landing.
+      this.say(`queue: recovering group ${short(last.group_head)}: main has it; completing the tag and the record`);
+      const prepared = this.log.prepare({
+        kind: 'landed', recovered: true, prs: members, old_main: last.base, main, group_head: last.group_head,
+        production_old: last.production, production: main, staging_run: last.staging_run, digest: last.digest,
+      });
+      const updates = [this.log.update(prepared)];
+      if (production !== main) updates.unshift({ ref: REFS.production, to: main, expect: production || ZERO });
+      const pushed = this.git.push(updates, { atomic: true });
+      if (!pushed.ok) throw new Error(`recovery could not complete the landing of ${last.group_head}\n${pushed.text}`);
+      this.git.sync();
+      await this.announce(members, main);
+    } else if (main === last.base && production === last.production) {
+      this.say(`queue: recovering group ${short(last.group_head)}: it never landed; putting production back on ${short(production)}`);
+      const serving = await this.forge.productionServing();
+      if (serving === production) this.log.append({ kind: 'rolled-back', reason: 'recovered', prs: members, group_head: last.group_head, to: production, redeployed: false });
+      else await this.rollback({ head: last.group_head, members }, 'recovered');
+    } else {
+      await this.halt('main-moved', `an unfinished group (record ${last.seq}) expected main at ${last.base} or ${last.group_head} and the production tag at ${last.production}; found ${main} and ${production}`);
+    }
+  }
+
+  // Group refs left by a run that died. Only one driver runs, so any that exist are stale.
+  sweep() {
+    const stale = this.git.remoteGroupRefs();
+    if (stale.length) this.git.push(stale.map((ref) => ({ ref, to: null })));
+  }
+
+  // ---- admission
+
+  breakerTripped(records) {
+    const lastIndex = (kind) => records.map((r) => r.kind).lastIndexOf(kind);
+    const cleared = lastIndex('breaker-clear');
+    if (lastIndex('breaker-trip') > cleared) return true;
+    let from = 0;
+    let landings = 0;
+    for (let i = records.length - 1; i >= 0; i--) {
+      if (records[i].kind === 'landed' && ++landings === this.cfg.breakerWindow) { from = i; break; }
+    }
+    const window = records.slice(Math.max(from, cleared + 1));
+    const count = window.filter((r) => (r.kind === 'ejected' && ['failed', 'production'].includes(r.reason)) || (r.kind === 'rolled-back' && r.reason === 'production')).length;
+    if (count <= this.cfg.breakerThreshold || this.fault === 'breaker-off') return false;
+    this.log.append({ kind: 'breaker-trip', count, threshold: this.cfg.breakerThreshold, window: this.cfg.breakerWindow });
+    this.say(`queue: circuit breaker tripped: ${count} real failures and production rollbacks within the last ${this.cfg.breakerWindow} landings (threshold ${this.cfg.breakerThreshold}); groups of one until it is cleared`);
+    return true;
+  }
+
+  checkState(checks) {
+    const names = Object.keys(checks).filter((name) => !this.cfg.ignoredChecks.includes(name));
+    const failed = names.filter((name) => checks[name] === 'failure');
+    if (failed.length) return { state: 'failed', failed };
+    const missing = this.cfg.requiredChecks.filter((name) => checks[name] !== 'success');
+    if (missing.length || names.some((name) => checks[name] !== 'success')) return { state: 'pending', missing };
+    return { state: 'green' };
+  }
+
+  // Up to GROUP_MAX of the oldest labelled pull requests that are ready. One that is
+  // not ready yet (a draft, a check still running) keeps its place and is passed over.
+  async admit() {
+    const tripped = this.breakerTripped(this.log.records());
+    const max = tripped ? 1 : this.cfg.groupMax;
+    // A tripped breaker also raises every change's risk tier one step. The state lives in
+    // the queue's log, and is handed to the rule; the rule's own file is not edited.
+    const raise = tripped ? 1 : 0;
+    const main = this.git.ref(REFS.main);
+    const isRevert = (pr) => pr.labels.includes(LABEL.first) && /^revert\b/i.test(pr.title);
+    const queued = (await this.forge.queued()).filter((pr) => pr.base === 'main');
+    if (this.fault === 'order-by-number') queued.sort((a, b) => a.number - b.number);
+    else queued.sort((a, b) => isRevert(b) - isRevert(a) || a.labeledAt - b.labeledAt || a.number - b.number);
+    const batch = [];
+    for (const pr of queued) {
+      if (batch.length === max) break;
+      if (pr.draft) continue;
+      const checks = this.checkState(await this.forge.checks(pr.head));
+      if (this.fault !== 'ignore-checks') {
+        if (checks.state === 'pending') continue;
+        if (checks.state === 'failed') { await this.eject(pr, 'checks', { checks: checks.failed }); continue; }
+      }
+      // The risk rule is run here, from main's copy of it. The pull request's own run is advice.
+      const risk = this.fault === 'ignore-risk' ? { ok: true } : await this.forge.risk(pr.number, { raise });
+      if (!risk.ok) { await this.eject(pr, 'risk', { text: risk.text }); continue; }
+      if (this.git.fetchHead(pr.fetchRef) !== pr.head) continue;
+      if (this.git.isAncestor(pr.head, main)) { await this.forge.label(pr.number, { remove: [LABEL.queue] }); continue; }
+      const paths = this.git.changedPaths(main, pr.head);
+      const guarded = paths.filter((path) => this.cfg.protectedPaths.some((prefix) => path.startsWith(prefix)));
+      if (guarded.length && this.fault !== 'admit-workflow-changes') { await this.eject(pr, 'needs-owner', { paths: guarded }); continue; }
+      const stale = pr.labels.filter((label) => OUTCOME_LABELS.includes(label));
+      if (stale.length) await this.forge.label(pr.number, { remove: stale });
+      batch.push({ number: pr.number, title: pr.title, head: pr.head, paths, raise });
+    }
+    if (batch.length) this.say(`queue: admitted ${numbers(batch)} (group of ${batch.length}, limit ${max})`);
+    return batch;
+  }
+
+  // Members that are no longer what was admitted: closed, label removed, branch moved,
+  // or a check no longer green. Each is taken out with a comment; none is blamed.
+  async withdrawn(members) {
+    if (this.fault === 'ignore-head-move') return [];
+    const gone = [];
+    for (const member of members) {
+      const now = await this.forge.pr(member.number);
+      let why = '';
+      if (now.state !== 'open') why = 'closed';
+      else if (now.head !== member.head) why = 'head-moved';
+      else if (!now.labels.includes(LABEL.queue)) why = 'label-removed';
+      else if (this.checkState(await this.forge.checks(member.head)).state !== 'green') why = 'checks';
+      const risk = why || this.fault === 'ignore-risk' ? { ok: true } : await this.forge.risk(member.number, { raise: member.raise || 0 });
+      if (!risk.ok) why = 'risk';
+      if (!why) continue;
+      gone.push(member);
+      await this.eject(member, why, { now: now.head, text: risk.text });
+    }
+    return gone;
+  }
+
+  // ---- one group
+
+  async attempt(members, { retries }) {
+    await this.checkpoint();
+    const gone = await this.withdrawn(members);
+    const present = members.filter((m) => !gone.includes(m));
+    if (!present.length) return;
+    const base = this.git.ref(REFS.main);
+    const { head, included } = await this.build(base, present);
+    if (!included.length) return;
+    const groupRef = `${REFS.groupPrefix}${head.slice(0, 12)}`;
+    const created = this.git.push([{ ref: groupRef, to: head }]);
+    if (!created.ok) throw new Error(`could not push the group ref ${groupRef}\n${created.text}`);
+    let outcome;
+    try {
+      outcome = await this.carry({ base, head, included, groupRef, retries });
+    } catch (error) {
+      // A halted queue keeps the group ref for whoever repairs it; the next run sweeps it.
+      if (!(error instanceof Stop)) this.git.push([{ ref: groupRef, to: null }]);
+      throw error;
+    }
+    this.git.push([{ ref: groupRef, to: null }]);
+    if (outcome.kind === 'failed') await this.failed(included, { ...outcome, retries });
+    if (outcome.kind === 'changed') await this.attempt(outcome.rest, { retries });
+  }
+
+  // The group commit: on top of main, one merge commit per member, in queue order. The
+  // member's head is the second parent, so landing the group lands the pull request as
+  // its author pushed it. A member that does not merge cleanly is ejected and the group
+  // goes on without it.
+  async build(base, members) {
+    let tip = base;
+    const included = [];
+    for (const member of members) {
+      const merged = this.git.mergeTree(tip, member.head, { renames: this.fault === 'follow-renames' });
+      if (merged.tree) {
+        const message = `${member.title} (#${member.number})\n\nQueue-PR: ${member.number}\nQueue-Head: ${member.head}\nQueue-Base: ${base}\n`;
+        tip = this.git.commitTree(merged.tree, [tip, member.head], message);
+        included.push({ ...member, commit: tip });
+        continue;
+      }
+      const withMain = this.git.mergeTree(base, member.head).conflicts.length > 0;
+      const siblings = included.filter((other) => other.paths.some((path) => merged.conflicts.some((c) => c === path || c.startsWith(`${path}/`) || path.startsWith(`${c}/`))));
+      await this.eject(member, 'conflict', { paths: merged.conflicts, against: withMain ? 'main' : numbers(siblings) || 'an earlier member of the group' });
+    }
+    return { head: tip, included };
+  }
+
+  // validate -> deploy -> land, for one built group. Returns what happened to it.
+  async carry({ base, head, included, groupRef, retries }) {
+    const tree = this.git.tree(head);
+    this.say(`queue: group ${short(head)} = ${numbers(included)} on ${short(base)}: validating on staging`);
+    const verdict = this.fault === 'land-without-validating'
+      ? { ok: true, sha: head, tree, run: null, digest: null }
+      : await this.forge.validate({ ref: groupRef, sha: head, prs: included.map((m) => m.number) });
+    if (!verdict.ok) return { kind: 'failed', where: 'staging', stage: verdict.stage || 'unknown', run: verdict.run };
+    // I2: what staging says it validated must be this commit, not merely a green run.
+    if (verdict.sha !== head || verdict.tree !== tree) {
+      await this.halt('validation-mismatch', `staging reported commit ${verdict.sha} (tree ${verdict.tree}); the group head is ${head} (tree ${tree})`);
+    }
+
+    // Second look, before production is touched.
+    await this.checkpoint();
+    let gone = await this.withdrawn(included);
+    if (gone.length) return { kind: 'changed', rest: included.filter((m) => !gone.includes(m)) };
+    const production = this.git.ref(REFS.production);
+    // Write-ahead: from here until the outcome is recorded, production is in doubt.
+    this.log.append({ kind: 'intent', prs: brief(included), base, group_head: head, production, staging_run: verdict.run, digest: verdict.digest });
+
+    let deployed = { ok: true, run: null };
+    if (this.fault !== 'skip-production') {
+      this.say(`queue: group ${short(head)}: staging passed; deploying that build to production`);
+      deployed = await this.forge.deploy({ sha: head, mode: 'group', run: verdict.run, digest: verdict.digest });
+      if (!deployed.ok) {
+        await this.rollback({ head, members: included }, 'production');
+        return { kind: 'failed', where: 'production', stage: 'production', run: deployed.run };
+      }
+    }
+
+    // Third look, before main moves.
+    this.git.sync();
+    if (this.halted()) { await this.rollback({ head, members: included }, 'halted'); throw new Stop('halted'); }
+    gone = await this.withdrawn(included);
+    if (gone.length) {
+      await this.rollback({ head, members: included }, 'member-changed');
+      return { kind: 'changed', rest: included.filter((m) => !gone.includes(m)) };
+    }
+    await this.land({ base, head, tree: verdict.tree, included, production, verdict, deployed, retries });
+    return { kind: 'landed' };
+  }
+
+  // I1, I2, I3: main, the production tag and the log record move together, to the commit
+  // staging validated and production served. Where the remote cannot take the three as
+  // one transaction the order is main, tag, record; recover() finishes what a crash leaves.
+  async land({ base, head, tree, included, production, verdict, deployed, retries }) {
+    await this.forge.setStatus(head, 'queue', 'success', `validated on staging and verified in production: ${numbers(included)}`);
+    const prepared = this.log.prepare({
+      kind: 'landed', prs: brief(included), old_main: base, main: head, group_head: head, production_old: production, production: head,
+      staging_run: verdict.run, deploy_run: deployed.run, digest: verdict.digest, ...(retries ? { after_retry: true } : {}),
+    });
+    const updates = [
+      { ref: REFS.main, to: head, expect: base },
+      ...(this.fault === 'forget-tag' ? [] : [{ ref: REFS.production, to: head, expect: production }]),
+      ...(this.fault === 'no-log' ? [] : [this.log.update(prepared)]),
+    ];
+    await this.hooks.beforeLand?.();
+    let pushed = { ok: false, text: '' };
+    for (let tries = 1; tries <= 4 && !pushed.ok; tries++) {
+      pushed = this.cfg.atomic ? this.git.push(updates, { atomic: true }) : await this.pushInOrder(updates);
+      if (!pushed.ok && this.cfg.atomic && /does not support --atomic/.test(pushed.text)) pushed = await this.pushInOrder(updates);
+      // A status just written may not be visible to the push yet; only that refusal is retried.
+      if (pushed.ok || !/Required status check/i.test(pushed.text)) break;
+      await this.forge.wait(5000);
+    }
+    if (!pushed.ok) {
+      // Fail closed: production goes back to what main describes, and a person looks.
+      this.git.sync();
+      await this.rollback({ head, members: included }, 'landing-refused');
+      const main = this.git.ref(REFS.main);
+      // The group head must not stay acceptable to the ruleset: withdraw the status that says it may land.
+      if (main !== head) await this.forge.setStatus(head, 'queue', 'failure', 'not landed: the push to main was refused');
+      const byQueue = this.log.records().some((r) => r.kind === 'landed' && r.main === main && r.seq >= prepared.record.seq);
+      const reason = main === base ? 'landing-refused' : byQueue ? 'race' : 'main-moved';
+      await this.halt(reason, `the push of ${head} to main was refused${main === base ? '' : `; main is now ${main}`}: ${pushed.text.split('\n').filter(Boolean).slice(-6).join(' | ')}`);
+    }
+    await this.hooks.afterLand?.();
+    this.git.sync();
+    // The landing is a fact from here on: the members are told before anything else can stop the run.
+    this.say(`queue: LANDED ${numbers(included)}: main ${short(base)} -> ${short(head)}, record ${prepared.record.seq}`);
+    await this.announce(included, head, prepared.record.seq);
+    if (this.fault !== 'skip-tree-check') {
+      const main = this.git.ref(REFS.main);
+      if (main !== head || this.git.tree(main) !== tree) {
+        await this.halt('tree-check', `main is ${main} (tree ${main ? this.git.tree(main) : 'none'}) after landing ${head} (validated tree ${tree})`);
+      }
+    }
+  }
+
+  // The fallback for a remote without atomic pushes, and where tests plant a crash.
+  async pushInOrder(updates) {
+    const [main, ...rest] = updates;
+    let pushed = this.git.push([main]);
+    if (!pushed.ok) return pushed;
+    await this.hooks.afterMainPush?.();
+    for (const update of rest) {
+      pushed = this.git.push([update]);
+      if (!pushed.ok) throw new Error(`main moved to ${main.to} and ${update.ref} did not follow; the next run completes it from the intent record\n${pushed.text}`);
+      if (update.ref === REFS.production) await this.hooks.afterTagPush?.();
+    }
+    return pushed;
+  }
+
+  // I4: put production back on the commit the production tag names. A rollback that does
+  // not verify halts the queue: production is then in a state nobody has checked.
+  async rollback({ head, members }, reason) {
+    if (this.fault === 'no-rollback') return;
+    this.git.sync();
+    const to = this.git.ref(REFS.production);
+    const source = [...this.log.records()].reverse().find((r) => r.kind === 'landed' && r.main === to);
+    this.say(`queue: group ${short(head)}: rolling production back to ${short(to)} (${reason})`);
+    const result = await this.forge.deploy({ sha: to, mode: 'rollback', run: source?.staging_run || null, digest: source?.digest || null });
+    if (!result.ok) await this.halt('rollback-failed', `production was to go back to ${to} after group ${head} (${reason}); the rollback did not verify (run ${result.run})`);
+    this.log.append({ kind: 'rolled-back', reason, prs: brief(members), group_head: head, to, deploy_run: result.run });
+  }
+
+  // A failed group is split in two and each half goes through the whole path again, the
+  // second on top of whatever the first landed. A single change gets one retry on staging.
+  async failed(included, { where, stage, run, retries }) {
+    this.say(`queue: ${numbers(included)} failed at ${stage} (${where})`);
+    if (included.length > 1) {
+      if (this.fault === 'eject-group') { for (const m of included) await this.eject(m, 'failed', { stage, run }); return; }
+      this.log.append({ kind: 'split', prs: brief(included), where, stage, run });
+      const middle = Math.ceil(included.length / 2);
+      await this.attempt(included.slice(0, middle), { retries: 0 });
+      await this.attempt(included.slice(middle), { retries: 0 });
+      return;
+    }
+    const [member] = included;
+    const allowed = this.fault === 'no-retry' ? 0 : this.fault === 'retry-twice' ? 2 : 1;
+    if ((where === 'staging' || this.fault === 'retry-production') && retries < allowed) {
+      this.log.append({ kind: 'retry', prs: brief([member]), stage, run });
+      await this.attempt([member], { retries: retries + 1 });
+      return;
+    }
+    await this.eject(member, where === 'production' ? 'production' : 'failed', { stage, run, retried: retries > 0 });
+  }
+
+  // ---- telling the pull request
+
+  async eject(member, reason, details = {}) {
+    const code = (text) => `\`${text}\``;
+    const pathList = (details.paths || []).map(code).join(', ');
+    const text = {
+      conflict: `**Out of the queue: conflict.** This does not merge cleanly onto ${details.against === 'main' ? '`main`' : `${details.against}, ahead of it in the same group`}. Paths: ${pathList}.\n\n${details.against === 'main' ? 'Merge `main` into the branch, resolve, push, and add `queue` again when the checks are green.' : 'If that pull request lands, merge `main` into this branch and resolve; if it does not, this one is fine as it is. Either way, add `queue` again.'}`,
+      failed: `**Out of the queue: failed at ${code(details.stage)}.** Validated alone on top of \`main\`, it failed at ${code(details.stage)}${details.retried ? ', and failed again on its one retry' : ''}${details.run ? ` (run ${details.run})` : ''}. Nothing landed and production did not change. Fix it on the branch, push, and add \`queue\` again when the checks are green.`,
+      production: `**Out of the queue: failed in production.** It passed staging and did not verify in production${details.run ? ` (run ${details.run})` : ''}. Production was rolled back to the \`production\` tag and nothing landed. A production verdict is not retried. Fix it on the branch, push, and add \`queue\` again.`,
+      checks: `**Out of the queue: ${(details.checks || []).map(code).join(', ') || 'a check'} is not green on ${code(short(member.head))}.** The queue only takes a head whose checks all pass. Fix it, push, and add \`queue\` again.`,
+      risk: `**Out of the queue: not enough people have approved ${code(short(member.head))}.**\n\n\`\`\`\n${details.text || 'risk: FAIL'}\n\`\`\`\n\nThe queue runs the risk rule itself, from \`main\`. An approval counts for one commit: get the approvals on this head, then add \`queue\` again.`,
+      'needs-owner': `**Out of the queue: needs the owner.** It changes the pipeline's own files (${pathList}). The queue does not land those; the owner does, by hand.`,
+      'head-moved': `**Out of the queue: the branch moved.** The queue admitted ${code(short(member.head))}; the branch is now at ${code(short(details.now))}. What was validated is not what the branch holds, so nothing from it landed. Add \`queue\` again when the checks are green on the new head.`,
+      'label-removed': 'Taken out of the queue: the `queue` label was removed.',
+      closed: 'Taken out of the queue: the pull request is no longer open.',
+    }[reason];
+    const add = { conflict: [LABEL.conflict], failed: [LABEL.ejected], production: [LABEL.ejected], checks: [LABEL.ejected], risk: [LABEL.ejected], 'needs-owner': [LABEL.needsOwner] }[reason] || [];
+    await this.forge.label(member.number, { add, remove: [LABEL.queue] });
+    await this.forge.comment(member.number, text);
+    this.log.append({ kind: 'ejected', reason, prs: brief([member]), ...(details.stage ? { stage: details.stage } : {}), ...(details.paths ? { paths: details.paths } : {}), ...(details.against ? { against: details.against } : {}), ...(details.run ? { run: details.run } : {}) });
+    this.say(`queue: ejected #${member.number} (${reason}${details.stage ? ` at ${details.stage}` : ''})`);
+  }
+
+  async announce(members, main, seq) {
+    for (const member of members) {
+      await this.forge.label(member.number, { add: [LABEL.landed], remove: [LABEL.queue] });
+      await this.forge.comment(member.number, `**Landed.** \`main\` is now \`${main}\`${seq ? ` (queue record ${seq})` : ''}, and production served that commit before it landed. This pull request is \`${member.commit || member.head}\` in it.`);
+    }
+  }
+
+  // ---- deliberate, logged acts (queue.yml, action input)
+
+  // Clear a halt, or adopt a main the owner landed by hand. Refused unless production
+  // serves main's head: clearing says "the estate is whole again", so it has to be.
+  async clear(reason, actor) {
+    if (!reason || !reason.trim()) throw new Error('a reason is required');
+    this.git.sync();
+    const main = this.git.ref(REFS.main);
+    const production = this.git.ref(REFS.production);
+    const serving = await this.forge.productionServing();
+    if (serving !== main) throw new Error(`not cleared: production serves ${serving} and main is ${main}. Deploy main first (deploy.yml, mode sync), then clear.`);
+    const halt = this.haltRecord();
+    const prepared = this.log.prepare({ kind: 'clear', reason, actor, main, production: main, production_old: production, ...(halt ? { halt: halt.seq, halted_for: halt.reason } : {}) });
+    const updates = [this.log.update(prepared)];
+    if (production !== main) updates.push({ ref: REFS.production, to: main, expect: production || ZERO });
+    if (this.git.ref(REFS.halt)) updates.push({ ref: REFS.halt, to: null, expect: this.git.ref(REFS.halt) });
+    const pushed = this.git.push(updates, { atomic: true });
+    if (!pushed.ok) throw new Error(`not cleared: the push was refused\n${pushed.text}`);
+    this.git.sync();
+    this.say(`queue: cleared by ${actor}: ${reason} (record ${prepared.record.seq}; baseline main ${short(main)})`);
+    return prepared.record;
+  }
+
+  async clearBreaker(reason, actor) {
+    if (!reason || !reason.trim()) throw new Error('a reason is required');
+    this.git.sync();
+    const record = this.log.append({ kind: 'breaker-clear', reason, actor });
+    this.say(`queue: circuit breaker cleared by ${actor}: ${reason} (record ${record.seq})`);
+    return record;
+  }
+
+  async status() {
+    this.git.sync();
+    const records = this.log.records();
+    const halt = this.haltRecord();
+    const lastIndex = (kind) => records.map((r) => r.kind).lastIndexOf(kind);
+    const lines = [
+      `main        ${this.git.ref(REFS.main)}`,
+      `production  ${this.git.ref(REFS.production)}`,
+      `halted      ${halt ? `yes: ${halt.reason}: ${halt.detail}` : 'no'}`,
+      `breaker     ${lastIndex('breaker-trip') > lastIndex('breaker-clear') ? 'tripped: groups of one' : 'closed'}`,
+      `records     ${records.length}`,
+      ...records.slice(-10).map((r) => `  ${r.seq} ${r.at} ${r.kind}${r.reason ? ` (${r.reason})` : ''} ${(r.prs || []).map((pr) => `#${pr.number}`).join(' ')}`),
+    ];
+    for (const line of lines) this.say(line);
+    return { halted: Boolean(halt), records };
+  }
+}
+
+// node queue/driver.mjs run | status | clear REASON | clear-breaker REASON
+// Inside queue.yml: the working directory is a full clone of main and GH_TOKEN is the workflow token.
+async function main() {
+  const [action = 'run', ...rest] = process.argv.slice(2);
+  // Everything but `status` writes, and is only ever done by queue.yml running from main.
+  const trusted = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REF === 'refs/heads/main';
+  if (['run', 'clear', 'clear-breaker'].includes(action) && !trusted) {
+    console.error(`queue: \`${action}\` runs only in queue.yml, on main: gh workflow run queue.yml --ref main${action === 'run' ? '' : ` -f action=${action} -f reason='...'`}`);
+    process.exit(2);
+  }
+  const { GitHubForge } = await import('./forge-github.mjs');
+  const forge = new GitHubForge(process.env);
+  const driver = new Driver({ git: new Git(process.cwd()), forge, cfg: config(process.env), fault: process.env.QUEUE_FAULT || '' });
+  const reason = rest.join(' ') || process.env.REASON || '';
+  if (action === 'run') { const result = await driver.run(); process.exit(result.state === 'halted' ? 3 : 0); }
+  if (action === 'status') { await driver.status(); return; }
+  if (action === 'clear' || action === 'clear-breaker') {
+    await forge.requireMayClear();
+    await (action === 'clear' ? driver.clear(reason, forge.actor()) : driver.clearBreaker(reason, forge.actor()));
+    return;
+  }
+  console.error('usage: node queue/driver.mjs run | status | clear REASON | clear-breaker REASON');
+  process.exit(2);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => { console.error(`queue: ${error.message}`); process.exit(1); });
+}

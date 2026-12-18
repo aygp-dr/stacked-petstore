@@ -1,0 +1,103 @@
+// Git plumbing for the queue driver. Everything is done on objects and refs:
+// the driver never checks a tree out, so it can run inside any clone, including
+// the one that holds its own source.
+import { spawnSync } from 'node:child_process';
+
+export const REFS = {
+  main: 'refs/heads/main',
+  production: 'refs/tags/production',
+  log: 'refs/queue/log',
+  halt: 'refs/queue/halt',
+  groupPrefix: 'refs/heads/queue/group-',
+};
+export const ZERO = '0000000000000000000000000000000000000000';
+const seen = (name) => `refs/seen/${name.slice('refs/'.length)}`;
+
+const IDENTITY = {
+  GIT_AUTHOR_NAME: 'petstore-queue',
+  GIT_AUTHOR_EMAIL: 'petstore-queue@users.noreply.github.com',
+  GIT_COMMITTER_NAME: 'petstore-queue',
+  GIT_COMMITTER_EMAIL: 'petstore-queue@users.noreply.github.com',
+};
+
+export class Git {
+  // dir: a clone whose `origin` is the repository the queue serves.
+  constructor(dir, env = process.env) { this.dir = dir; this.env = { ...env, ...IDENTITY }; }
+
+  // run(args, { input, ok }): ok lists the exit codes that are answers, not errors.
+  run(args, { input, ok = [0] } = {}) {
+    const result = spawnSync('git', args, { cwd: this.dir, env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (result.error) throw result.error;
+    if (!ok.includes(result.status)) throw new Error(`git ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
+    return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
+  }
+
+  out(args, options) { return this.run(args, options).out; }
+
+  // The copy of a remote ref taken by the last sync(), or null. Copies live under
+  // refs/seen/ so that fetching never touches a branch that is checked out.
+  ref(name) { if (!this.seen) this.sync(); return this.seen.get(name) || null; }
+
+  tree(commit) { return this.out(['rev-parse', `${commit}^{tree}`]); }
+
+  isAncestor(older, newer) { return this.run(['merge-base', '--is-ancestor', older, newer], { ok: [0, 1] }).status === 0; }
+
+  // What the remote holds right now, without touching local refs.
+  remote(name) { const line = this.out(['ls-remote', 'origin', name]).split('\n').find((l) => l.endsWith(`\t${name}`)); return line ? line.split('\t')[0] : null; }
+
+  remoteGroupRefs() { return this.out(['ls-remote', 'origin', `${REFS.groupPrefix}*`]).split('\n').filter(Boolean).map((l) => l.split('\t')[1]); }
+
+  // Copy main, the production tag and the queue's own refs from the remote. A ref
+  // deleted there is deleted here too, which is how a cleared halt is seen.
+  sync() {
+    const specs = [REFS.main, REFS.production, 'refs/queue/*'].map((name) => `+${name}:${seen(name)}`);
+    const fetched = this.run(['fetch', '-q', '--prune', '--no-tags', 'origin', ...specs], { ok: [0, 1, 128] });
+    if (fetched.status !== 0) {
+      // A named ref that does not exist yet (the production tag, before the first deploy) fails the whole fetch.
+      const there = this.out(['ls-remote', 'origin', REFS.main, REFS.production, 'refs/queue/*']).split('\n').filter(Boolean).map((line) => line.split('\t')[1]).filter((name) => !name.endsWith('^{}'));
+      if (there.length) this.run(['fetch', '-q', '--no-tags', 'origin', ...there.map((name) => `+${name}:${seen(name)}`)]);
+      for (const local of this.out(['for-each-ref', '--format=%(refname)', 'refs/seen/']).split('\n').filter(Boolean)) {
+        if (!there.includes(`refs/${local.slice('refs/seen/'.length)}`)) this.run(['update-ref', '-d', local]);
+      }
+    }
+    this.seen = new Map(this.out(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/seen/']).split('\n').filter(Boolean)
+      .map((line) => line.split(' ')).map(([sha, local]) => [`refs/${local.slice('refs/seen/'.length)}`, sha]));
+  }
+
+  // Fetch one pull request head by the ref the forge names; returns the commit fetched.
+  fetchHead(remoteRef) { this.run(['fetch', '-q', '--no-tags', 'origin', remoteRef]); return this.out(['rev-parse', 'FETCH_HEAD^{commit}']); }
+
+  // Three-way merge of `theirs` into `ours` without a working tree. Renames are
+  // not followed: a rename counts as deleting the old path and adding the new one,
+  // so an edit of the old path conflicts instead of being moved by a heuristic.
+  mergeTree(ours, theirs, { renames = false } = {}) {
+    const args = ['merge-tree', '--write-tree', '--name-only', '--no-messages', ...(renames ? [] : ['-X', 'no-renames']), ours, theirs];
+    const r = this.run(args, { ok: [0, 1] });
+    const [tree, ...paths] = r.out.split('\n');
+    return r.status === 0 ? { tree, conflicts: [] } : { tree: null, conflicts: [...new Set(paths.filter(Boolean))].sort() };
+  }
+
+  commitTree(tree, parents, message) { return this.out(['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-F', '-'], { input: message }); }
+
+  emptyTree() { this.empty ||= this.out(['mktree'], { input: '' }); return this.empty; }
+
+  changedPaths(base, head) { return this.out(['diff', '--no-renames', '--name-only', `${base}...${head}`]).split('\n').filter(Boolean); }
+
+  // push(updates, { atomic }): updates are { ref, to, expect }. `to: null` deletes.
+  // `expect` is a lease: the remote ref must still hold that commit (ZERO: must not exist).
+  // Returns { ok, text }; a refusal is an answer, not an exception.
+  push(updates, { atomic = false } = {}) {
+    const args = ['push', '--porcelain', ...(atomic ? ['--atomic'] : [])];
+    for (const u of updates) if (u.expect !== undefined) args.push(`--force-with-lease=${u.ref}:${u.expect === ZERO ? '' : u.expect}`);
+    args.push('origin', ...updates.map((u) => `${u.to || ''}:${u.ref}`));
+    const result = spawnSync('git', args, { cwd: this.dir, env: this.env, encoding: 'utf8' });
+    const ok = result.status === 0;
+    // What was just pushed is what the remote holds: keep the copies in step without another fetch.
+    const tracked = updates.filter((u) => u.ref === REFS.main || u.ref === REFS.production || u.ref.startsWith('refs/queue/'));
+    if (ok && tracked.length) {
+      this.run(['update-ref', '--stdin'], { input: tracked.map((u) => (u.to ? `update ${seen(u.ref)} ${u.to}` : `delete ${seen(u.ref)}`)).join('\n') + '\n' });
+      if (this.seen) for (const u of tracked) { if (u.to) this.seen.set(u.ref, u.to); else this.seen.delete(u.ref); }
+    }
+    return { ok, text: `${result.stdout}\n${result.stderr}`.trim() };
+  }
+}
