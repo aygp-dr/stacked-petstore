@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +22,7 @@ jobs:
           BUILD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE: /stacked-petstore/
   selftest:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
