@@ -34,3 +34,19 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: every planted fault is caught by the stage that should catch it
         run: node selftest.mjs
+  queue-test:
+    # The queue driver against scratch repositories and a fake forge; then each fault planted
+    # in the driver must be caught by its test case; then only the queue may hold write permissions.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: only queue.yml may write contents or statuses
+        run: node queue/lint-workflows.mjs
+      - name: every case behaves as stated
+        run: node queue/test.mjs
+      - name: every fault planted in the driver is caught
+        run: node queue/selftest.mjs

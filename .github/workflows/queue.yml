@@ -1,0 +1,72 @@
+# The mock merge queue: the single path to main and to production.
+#
+# It runs only from main, started by hand or by the clock. Those are the runs to trust:
+# both execute main's copy of this file and of queue/driver.mjs. The driver takes nothing
+# from whatever started it; it reads labels, checks, approvals and refs itself.
+# (queue-kick.yml asks for a run when `queue` is added to a pull request. It is a
+# convenience: if it never fires, the schedule below admits the change.)
+#
+# This is the only workflow with write permission on the repository
+# (queue/lint-workflows.mjs fails the build if another one gains it).
+name: queue
+run-name: queue ${{ inputs.action || 'run' }}
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: run the queue, show its state, clear a halt, or clear the circuit breaker
+        type: choice
+        options: [run, status, clear, clear-breaker]
+        default: run
+      reason:
+        description: why (required for clear and clear-breaker; it goes in the update log)
+        required: false
+permissions: {}
+concurrency:
+  group: queue
+  cancel-in-progress: false
+jobs:
+  queue-drain:
+    # A run dispatched on another branch would execute that branch's copy of the driver.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write        # group refs, the landing push, the production tag, refs/queue/*
+      statuses: write        # the `queue` status on a group head that staging and production have passed
+      actions: write         # start staging.yml and deploy.yml; read their runs and artifacts
+      pull-requests: write   # outcome labels and comments
+      checks: read           # each pull request's checks
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: the driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ inputs.action || 'run' }}
+          REASON: ${{ inputs.reason }}
+          GROUP_MAX: ${{ vars.GROUP_MAX }}
+          MERGE_AFTER: ${{ vars.MERGE_AFTER }}
+          BREAKER_WINDOW: ${{ vars.BREAKER_WINDOW }}
+          BREAKER_THRESHOLD: ${{ vars.BREAKER_THRESHOLD }}
+          REQUIRED_CHECKS: ${{ vars.REQUIRED_CHECKS }}
+          QUEUE_CLEAR_PERMISSION: ${{ vars.QUEUE_CLEAR_PERMISSION }}
+        run: |
+          set +e   # exit 3 means "halted", which is a state to report, not a crash
+          node queue/driver.mjs "$ACTION"
+          status=$?
+          {
+            echo '### queue'
+            echo '```'
+            node queue/driver.mjs status
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" 2>&1
+          if [ "$status" = 3 ]; then echo "::error::the queue is halted; see the summary and docs/queue-model.md"; fi
+          exit "$status"

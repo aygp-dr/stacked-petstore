@@ -1,44 +1,117 @@
-# main -> Pages. A merged change is gated again, deployed, then checked on the
-# public URL. Healthy: the `production` tag moves to it. Unhealthy: the last
-# `production` commit is redeployed. If that redeploy is unhealthy too, stop.
+# Production, on GitHub Pages. This workflow is the only thing that deploys, and it is
+# started on purpose, never by a push: a commit reaches main only after it has been
+# deployed here and verified (the queue lands it afterwards).
+#
+#   mode group     the queue's: deploy a group head that is not on main yet, using the
+#                  build its staging run validated, and verify it. Nothing is promoted
+#                  here; the queue moves main and the production tag together if this
+#                  passes, and rolls back if it fails.
+#   mode rollback  the queue's: put production back on the commit the production tag names.
+#   mode sync      the owner's: deploy main's head after something landed outside the
+#                  queue (the first setup, or a change the owner landed by hand). The
+#                  owner then clears the queue, which moves the production tag.
+#
+# Each mode refuses any commit other than the one it is for. This workflow holds no
+# write permission on the repository: the production tag is moved by the queue alone.
 name: deploy
+run-name: deploy ${{ inputs.mode }} ${{ inputs.sha }} ${{ inputs.nonce }}
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       sha:
-        description: commit to redeploy (rollback)
+        description: the commit to deploy
         required: true
+      mode:
+        description: group (a validated group head), rollback (the production tag), or sync (main's head)
+        required: true
+        type: choice
+        options: [group, rollback, sync]
+      artifact_run:
+        description: id of the staging run whose build is deployed (required for group)
+        required: false
+      digest:
+        description: digest of that build, as the staging run reported it
+        required: false
+      nonce:
+        description: set by the queue driver so it can find this run
+        required: false
 permissions:
   contents: read
 concurrency:
-  group: pages
+  group: production
   cancel-in-progress: false
 env:
-  SHA: ${{ inputs.sha || github.sha }}
+  SHA: ${{ inputs.sha }}
+  MODE: ${{ inputs.mode }}
+  ARTIFACT_RUN: ${{ inputs.artifact_run }}
+  DIGEST: ${{ inputs.digest }}
   BASE: /stacked-petstore/
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SHA }}
+          ref: ${{ inputs.sha }}
+      - name: this commit is what the mode is for
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          remote() { git ls-remote origin "$1" | cut -f1; }
+          case "$MODE" in
+            group)
+              # Only a commit the queue has put up as a group, with a green staging run on exactly it.
+              git ls-remote origin 'refs/heads/queue/group-*' | cut -f1 | grep -qx "$SHA" \
+                || { echo "::error::$SHA is not the head of a queue group ref"; exit 1; }
+              [ -n "$ARTIFACT_RUN" ] && [ -n "$DIGEST" ] || { echo "::error::mode group needs artifact_run and digest"; exit 1; }
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN" -q '[.path, .head_sha, .conclusion] | join(" ")')
+              [ "$run" = ".github/workflows/staging.yml $SHA success" ] \
+                || { echo "::error::run $ARTIFACT_RUN is not a green staging run on $SHA (it is: $run)"; exit 1; }
+              ;;
+            rollback)
+              [ "$(remote refs/tags/production)" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($(remote refs/tags/production)), not $SHA"; exit 1; }
+              ;;
+            sync)
+              [ "$(remote refs/heads/main)" = "$SHA" ] || { echo "::error::sync deploys main's head ($(remote refs/heads/main)), not $SHA"; exit 1; }
+              ;;
+            *) echo "::error::unknown mode $MODE"; exit 1 ;;
+          esac
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: node gate.mjs
+      - name: the build staging validated
+        id: stored
+        if: inputs.artifact_run != ''
+        # A rollback may find its build expired; it rebuilds below and the digest still has to match.
+        continue-on-error: ${{ inputs.mode != 'group' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: dist
+          run-id: ${{ inputs.artifact_run }}
+          github-token: ${{ github.token }}
+      - name: no stored build, so build this commit through the gate (rollback and sync only)
+        if: steps.stored.outcome != 'success'
+        run: |
+          [ "$MODE" != group ] || { echo "::error::a group is deployed from its validated build, never rebuilt"; exit 1; }
+          rm -rf dist
+          npm ci
+          npx playwright install --with-deps chromium
+          node gate.mjs
         env:
-          BUILD_SHA: ${{ env.SHA }}
-      - name: deploy build
-        run: node build.mjs
+          BUILD_SHA: ${{ inputs.sha }}
+      - name: it is the build that was validated
+        if: inputs.digest != ''
+        run: node queue/digest.mjs dist "$DIGEST"
+      - name: the production stamp
+        run: node stamp.mjs
         env:
-          BUILD_SHA: ${{ env.SHA }}
+          BUILD_SHA: ${{ inputs.sha }}
           DEPLOY: "1"
       - uses: actions/upload-pages-artifact@v3
         with:
@@ -64,7 +137,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.SHA }}
+          ref: ${{ inputs.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -77,47 +150,30 @@ jobs:
         run: npx playwright test
         env:
           E2E_URL: ${{ needs.deploy.outputs.url }}
-          BUILD_SHA: ${{ env.SHA }}
-  promote:
-    needs: verify
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.SHA }}
-      - name: move the production tag
+          BUILD_SHA: ${{ inputs.sha }}
+      - name: what this run proves
         run: |
-          git tag -f production "$SHA"
-          git push -f origin refs/tags/production
-          echo "production = \`$SHA\`" >> "$GITHUB_STEP_SUMMARY"
-  rollback:
+          case "$MODE" in
+            group) echo "production serves \`$SHA\`, verified. It is not on main yet: the queue lands it, and moves the production tag with it." ;;
+            rollback) echo "production is back on \`$SHA\`, the production tag, verified." ;;
+            sync) echo "production serves main's head \`$SHA\`, verified. Clear the queue to move the production tag: \`gh workflow run queue.yml --ref main -f action=clear -f reason=...\`" ;;
+          esac >> "$GITHUB_STEP_SUMMARY"
+  undo-sync:
+    # The queue rolls its own groups back. A sync is started by a person, so it undoes itself.
     needs: [deploy, verify]
-    if: failure() && needs.deploy.result == 'success'
+    if: failure() && inputs.mode == 'sync' && needs.deploy.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: redeploy the last healthy commit, or halt
+      - name: main's head did not verify in production; redeploy the production tag
         env:
           GH_TOKEN: ${{ github.token }}
-          ROLLING_BACK: ${{ inputs.sha }}
         run: |
-          if [ -n "$ROLLING_BACK" ]; then
-            echo "::error::rollback to $SHA failed verification. Halted: a person must repair production."
-            exit 1
-          fi
-          good=$(git rev-parse -q --verify 'refs/tags/production^{commit}') || {
-            echo "::error::no production tag to roll back to. Halted."; exit 1; }
-          gh workflow run deploy.yml --ref main -f sha="$good"
-          {
-            echo "rolled back: redeploying \`$good\` (the production tag)."
-            echo "main still contains \`$SHA\`, which failed in production: revert it."
-          } >> "$GITHUB_STEP_SUMMARY"
+          good=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/tags/production | cut -f1)
+          [ -n "$good" ] || { echo "::error::no production tag to go back to. A person must repair production."; exit 1; }
+          gh workflow run deploy.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$good" -f mode=rollback
+          echo "main's head \`$SHA\` failed in production; redeploying \`$good\` (the production tag). main still holds \`$SHA\`: revert it." >> "$GITHUB_STEP_SUMMARY"
           echo "::error::$SHA failed in production; rolling back to $good"
           exit 1
