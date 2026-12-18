@@ -76,7 +76,7 @@ export async function localScenario({ work, name, seed, n, pairs = 0, fault = ''
 // A dropped connection is the network failing, not the queue: the first run on GitHub that got past
 // landing died on `git push` with "RPC failed; curl 92 ... CANCEL" and left three pull requests open.
 // Only these messages are retried; a refusal (a rule, a 4xx) is an answer and is not.
-const TRANSIENT = /RPC failed|unexpected disconnect|remote end hung up|Could not resolve host|Connection (reset|refused|timed out)|Operation timed out|TLS|HTTP 50[234]|\b50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)|EOF$/m;
+const TRANSIENT = /RPC failed|unexpected disconnect|remote end hung up|Could not resolve host|Failed to connect to |Couldn't connect to server|Connection (reset|refused|timed out)|Operation timed out|HTTP 50[234]|returned error: 50[0234]|\b50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)|EOF$/m;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const sh = (command, args, { ok = [0], input, env } = {}) => {
   for (let attempt = 1; ; attempt++) {
