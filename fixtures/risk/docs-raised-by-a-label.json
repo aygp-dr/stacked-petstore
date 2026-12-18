@@ -1,0 +1,34 @@
+{
+ "expect": {
+  "tier": "high",
+  "required": 2,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [
+  "risk:high"
+ ],
+ "files": [
+  {
+   "path": "README.md",
+   "status": "modified",
+   "additions": 5,
+   "deletions": 1
+  },
+  {
+   "path": "docs/x.md",
+   "status": "added",
+   "additions": 20,
+   "deletions": 0
+  }
+ ],
+ "commits": [
+  {
+   "message": "A: change\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
+  }
+ ],
+ "reviews": []
+}

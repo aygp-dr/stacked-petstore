@@ -2,7 +2,7 @@
 // node gate.mjs [--through STAGE]
 import { spawn, spawnSync } from 'node:child_process';
 
-const STAGES = ['lint-src', 'build', 'lint-dist', 'e2e', 'smoke'];
+const STAGES = ['lint-src', 'deps', 'unit', 'build', 'secrets', 'check-js', 'lint-dist', 'a11y', 'contract', 'budget', 'e2e', 'smoke'];
 const through = process.argv.includes('--through') ? process.argv[process.argv.indexOf('--through') + 1] : 'smoke';
 const env = { ...process.env };
 const BASE = env.BASE || '/';
@@ -17,8 +17,15 @@ async function smokeLocal() {
 
 const steps = {
   'lint-src': () => run('node', ['lint.mjs', 'src']),
+  deps: () => run('node', ['gates/deps.mjs']),
+  unit: () => run('node', ['--test', '--test-reporter=dot', 'test/*.test.mjs']),
   build: () => run('node', ['build.mjs']),
+  secrets: () => run('node', ['gates/secrets.mjs']),
+  'check-js': () => run('node', ['gates/checkjs.mjs']),
   'lint-dist': () => run('node', ['lint.mjs', 'dist']),
+  a11y: () => run('node', ['gates/a11y.mjs']),
+  contract: () => run('node', ['gates/contract.mjs']),
+  budget: () => run('node', ['gates/budget.mjs']),
   e2e: () => run('npx', ['playwright', 'test']),
   smoke: () => { env.TRIES = env.TRIES || '1'; return smokeLocal(); },
 };

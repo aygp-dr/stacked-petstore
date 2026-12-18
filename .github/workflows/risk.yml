@@ -1,0 +1,38 @@
+# The risk tier of a pull request, and whether enough people have approved its head commit.
+# This run is ADVICE: a pull request runs its own copy of this file. The run that binds is the queue's, from main.
+name: risk
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, dismissed]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+concurrency:
+  group: risk-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  risk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: the rules as they are on main, not as this pull request would have them
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: tier, label, and people required
+        run: |
+          if [ ! -f gates/risk.mjs ]; then
+            echo "main has no risk rules yet: observing with this pull request's copy"
+            git fetch -q origin "pull/$PR/head" && git checkout -q FETCH_HEAD -- gates lib risk.json faults.mjs
+            export RISK_ENFORCE=0
+          fi
+          node gates/risk.mjs --pr "$PR" --label

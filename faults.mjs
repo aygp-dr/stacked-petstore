@@ -4,12 +4,20 @@
 import fs from 'node:fs';
 
 export const FAULTS = {
-  'bad-data':      { caughtBy: 'lint-src',  what: 'two pets share an id' },
-  'build-crash':   { caughtBy: 'build',     what: 'the build exits non-zero' },
-  'broken-link':   { caughtBy: 'lint-dist', what: 'the nav links to a page that does not exist' },
-  'adopt-missing': { caughtBy: 'e2e',       what: 'pet pages render without the adopt button' },
-  'js-error':      { caughtBy: 'e2e',       what: 'app.js throws on load; every page still returns 200' },
-  'wrong-sha':     { caughtBy: 'smoke',     what: 'production serves a different build than the one deployed (deploy builds only)' },
+  'bad-data':            { caughtBy: 'lint-src',  what: 'two pets share an id' },
+  'unpinned-dependency': { caughtBy: 'deps',      what: 'a dependency is given as a range instead of an exact version' },
+  'age-plural':          { caughtBy: 'unit',      what: 'a one-year-old pet is described as "1 years": a logic error no page check looks for' },
+  'build-crash':         { caughtBy: 'build',     what: 'the build exits non-zero' },
+  'leaked-key':          { caughtBy: 'secrets',   what: 'a built page carries something shaped like a cloud access key' },
+  'js-syntax':           { caughtBy: 'check-js',  what: 'the served script does not parse' },
+  'broken-link':         { caughtBy: 'lint-dist', what: 'the nav links to a page that does not exist' },
+  'unlabelled-input':    { caughtBy: 'a11y',      what: 'the adoption form field has no label' },
+  'field-renamed':       { caughtBy: 'contract',  what: 'health.json renames status to state: a breaking change for whoever reads it' },
+  'route-removed':       { caughtBy: 'contract',  what: 'the contact page and every link to it are gone, so no link is broken' },
+  'bloat':               { caughtBy: 'budget',    what: 'the served script grows by 20 KB' },
+  'adopt-missing':       { caughtBy: 'e2e',       what: 'pet pages render without the adopt button' },
+  'js-error':            { caughtBy: 'e2e',       what: 'app.js throws on load; every page still returns 200' },
+  'wrong-sha':           { caughtBy: 'smoke',     what: 'production serves a different build than the one deployed (deploy builds only)' },
 };
 
 export function fault() {
