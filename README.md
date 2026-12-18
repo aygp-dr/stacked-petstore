@@ -12,15 +12,15 @@ flowchart LR
   B --> C[lint-dist: titles, build stamp, links, no external URLs]
   C --> D[e2e: Playwright drives the pages]
   D --> E[smoke: version.json serves this sha]
-  E --> M[merge to main]
-  M --> P[deploy to Pages]
-  P --> V{smoke and e2e on the public URL}
-  V -->|healthy| T[move the production tag]
-  V -->|unhealthy| R[redeploy the production tag]
+  E --> Q[label queue: the queue takes it from here]
+  Q --> S[staging: the gate again, on the group commit]
+  S --> P[production: deploy that build, smoke and e2e on the public URL]
+  P -->|healthy| T[land: main and the production tag move together]
+  P -->|unhealthy| R[redeploy the production tag]
   R -->|unhealthy again| H[halt: a person repairs]
 ```
 
-Every pull request runs `gate` (the first five stages) and `selftest`; both are required to merge. After the merge, `deploy` gates the commit again, deploys it, checks the public URL and moves the `production` tag, or redeploys the last `production` commit.
+Every pull request runs `gate` (the first five stages) and `selftest`; both must be green before the queue will take it. Nothing merges by hand: the label `queue` hands a pull request to [the queue](#the-queue-one-path-to-main-and-to-production), which runs the gate again on the group it is landed with, deploys that build, checks the public URL, and only then moves `main` and the `production` tag, or redeploys the last `production` commit and lands nothing.
 
 ## Routes
 
@@ -52,11 +52,108 @@ Plant one in a pull request with a `fault.json`:
 {"fault": "adopt-missing"}
 ```
 
-That PR fails at its stage and cannot merge. `wrong-sha` is the only fault that passes the PR gate, so it is the one that exercises deploy, verify and rollback.
+That PR fails at its stage and the queue will not take it. `wrong-sha` is the only fault that passes the PR gate and staging, so it is the one that exercises deploy, verify and rollback: it reaches production, fails there, and never reaches `main`.
 
 ## 80% pass, 20% fail
 
-`node fault-plan.mjs SEED N` says which of N test changes carry a fault: 80% none, 20% one fault chosen evenly, the same plan for the same seed. A run opens one PR per change, with `fault.json` where the plan says. It passes only if every change ended where the plan predicted: merged and promoted, stopped at the named stage, or rolled back.
+`node fault-plan.mjs SEED N` says which of N test changes carry a fault: 80% none, 20% one fault chosen evenly, the same plan for the same seed. A run opens one PR per change, with `fault.json` where the plan says. It passes only if every change ended where the plan predicted: landed, stopped at the named stage, or rolled back. `queue/scenario.mjs` is that run ([Trying it](#trying-it)).
+
+## The queue: one path to `main` and to production
+
+This repository is a lab: it shows a set of invariants for landing changes and the procedure that tests them, on a site small enough to break on purpose. The queue is the centre of it. A pull request does not merge; it is labelled `queue`, and the queue does the rest. A change is on `main` only after production has served it.
+
+```mermaid
+flowchart TD
+  PR[pull request: checks green, approvals as REVIEW.md asks] -->|label: queue| A[admit: oldest label first, up to GROUP_MAX]
+  A --> B[build the group commit on main: one merge commit per pull request]
+  B -->|a member conflicts| XC[queue:conflict, paths named]
+  B --> S[staging: the gate on the group commit]
+  S -->|fails| SP{more than one member?}
+  SP -->|yes| H2[split in two, each half in turn]
+  SP -->|no| RT{retried already?}
+  RT -->|no| S
+  RT -->|yes| XE[queue:ejected, stage named]
+  H2 --> B
+  S -->|passes| P[production: deploy that build, verify on the public URL]
+  P -->|fails| RB[roll back to the production tag]
+  RB -->|verified| SP2{more than one member?}
+  SP2 -->|yes| H2
+  SP2 -->|no| XP[queue:ejected, no retry]
+  RB -->|not verified| HALT[halt: a person repairs]
+  P -->|verified| L[land: main, production tag and log record in one push]
+  L -->|refused, or not what was validated| HALT
+  L --> D[queue:landed, pull request merged]
+```
+
+The model behind the picture, with every state, message and invariant numbered, is [`docs/queue-model.md`](docs/queue-model.md). [`AGENTS.md`](AGENTS.md) is the short version for whoever has a change to land.
+
+### The rules, stated so they can be tested
+
+| | rule | tested by |
+|---|---|---|
+| 1 | `main` moves only when the queue lands a group. Nothing else can write it: the ruleset takes only a fast-forward to a commit carrying `gate`, `selftest` and `queue`, and the queue halts if it finds `main` anywhere but where it left it. | T06, T14, T20, T22; the scenario |
+| 2 | Every commit on `main` was the head of a group validated on staging, in exactly that form: the commit staging reports is compared with the commit built, and with the commit on `main` after landing. | T01, T11 |
+| 3 | Production takes a group only as the build its staging run made (by run id and digest), and goes backwards only by the queue's rollback to the `production` tag. | T03, T13, T21; `deploy.yml` refuses anything else |
+| 4 | After every run, `main` and the `production` tag hold the same tree. They move in one push. | every case; the scenario |
+| 5 | A revert takes the same path, first in line (`queue:first`, title `revert: ...`). | T15 |
+| 6 | One staging environment, one group at a time: the workflows `staging`, `deploy` and `queue` each run alone. | by construction; T14 plants two drivers |
+| 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
+| 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
+
+`gmake queue-test` runs the cases (T01 to T23) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-selftest` plants twenty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+
+### What a failure costs
+
+- **A conflict** while the group is built costs that pull request: it is ejected with the paths, and the group goes on. Renames are not followed: a rename against an edit of the old path is a conflict.
+- **A group that fails on staging** is split in two and each half goes through again, the second on top of whatever the first landed. A single change that fails alone is retried once, then ejected with the stage the gate named. This is how two changes that pass alone and fail together are told apart: the first lands, the second fails on top of it.
+- **A group that fails in production** is rolled back first, then split. A single change that fails in production is ejected without a retry.
+- **Anything the queue cannot explain** halts it: `main` moved by something else, production serving something other than the tag, a rollback that does not verify, a landing push refused. `gmake queue-status` shows the reason.
+
+### Settings
+
+Repository variables, all optional.
+
+| variable | default | |
+|---|---|---|
+| `GROUP_MAX` | 4 | most pull requests in one group |
+| `MERGE_AFTER` | `production` | `staging` (land when staging passes, deploy afterwards) is designed in the model and not built: the driver refuses to start with it |
+| `BREAKER_WINDOW`, `BREAKER_THRESHOLD` | 10, 3 | the circuit breaker: when real failures ejected plus production rollbacks within the last 10 landings exceed 3, groups drop to one change and the risk rule is asked for one tier higher, until someone clears it with a reason |
+| `REQUIRED_CHECKS` | `gate,selftest` | checks that must be present and green on a head; every other check on it must be green too |
+| `QUEUE_CLEAR_PERMISSION` | `admin` | the role needed to clear a halt or the breaker |
+
+### Decided, and what is not here
+
+- **Flat.** Nothing long-lived sits between a pull request and `main`. An intermediate branch (`stable`, `devel`) as the head of the deploy stack was considered and set aside; the group ref that exists for one run plays that part. [`docs/queue-model.md`](docs/queue-model.md) describes what adding it would take, as the worked example of its "Adding an option" procedure.
+- **Merge only after production.** The alternative, merging after staging and deploying afterwards, is designed there too and not built.
+- **A mock.** GitHub's merge queue is not available to this repository, so `queue/driver.mjs` stands in for it. The validation steps live in one place (`.github/actions/validate-group`, run by `staging.yml`) and are used both by the mock and by the `merge_group` trigger, so moving to the real queue changes the trigger and the ruleset, not the pipeline. The model lists what the mock does differently, what it cannot guarantee (above all: the `queue` status is set by a workflow, so the path is only as closed as the set of workflows that may write statuses, which `queue/lint-workflows.mjs` keeps at one), and what has to be checked on the real queue.
+
+### Setting the queue up (the owner)
+
+In this order, as an admin of the repository:
+
+```sh
+sh queue/owner-setup.sh labels
+gh workflow run deploy.yml --ref main -f mode=sync -f sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+# when that run is green:
+gh workflow run queue.yml --ref main -f action=clear -f reason="queue installed; main deployed and verified"
+sh queue/owner-setup.sh ruleset
+```
+
+The first makes the labels. The second deploys `main` as it is and verifies it. The third makes the queue take that `main` as its baseline and moves the `production` tag to it. The fourth replaces the ruleset's rules with [`queue/ruleset.json`](queue/ruleset.json): no deletion, no force push, and the statuses `gate`, `selftest` and `queue` from GitHub Actions on any commit pushed to `main`. It has no pull request rule (the queue lands by pushing) and must not gain a linear-history rule (the queue lands merge commits). The previous ruleset is saved first and `owner-setup.sh restore` puts it back.
+
+A change under `.github/` is never landed by the queue. The owner lands it by hand, and then repeats the second and third commands: the queue halts when it finds `main` moved, and the clear, with its reason, is the record of who moved it and why.
+
+### Trying it
+
+```sh
+gmake queue-test                      # the cases, locally
+gmake queue-selftest                  # the faults planted in the driver
+gmake scenario-local seed=7 n=12      # a seeded plan against the stand-in
+node queue/scenario.mjs --seed 7 --n 10 --pairs 1 --dry-run   # the same plan for GitHub: prints it, pushes nothing
+node queue/scenario.mjs --seed 7 --n 10 --pairs 1             # on GitHub: opens the pull requests, labels them, waits, asserts
+```
+
+The scenario on GitHub opens one pull request per change in the plan (and, with `--pairs`, two changes that pass alone and fail together), waits for their checks, labels them `queue` in order, and passes only if every one ended where the plan predicted, `main` and the `production` tag hold the same tree, the public URL serves that commit, and no pull request branch was rewritten. A change other than documentation needs an approver ([`REVIEW.md`](REVIEW.md)); an agent running the scenario passes `--co-author "Name <email>"`, its own trailer, and the person directing it counts as one.
 
 ## Locally
 
@@ -67,6 +164,7 @@ npm ci
 gmake gate                 # all five stages
 gmake selftest             # every fault, caught where it should be
 gmake serve                # http://127.0.0.1:4173/
+gmake queue-test           # the queue driver, against scratch repositories
 FAULT=js-error gmake gate  # see one fault fail
 ```
 
