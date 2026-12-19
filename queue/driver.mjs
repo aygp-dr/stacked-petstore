@@ -46,6 +46,9 @@ export const DRIVER_FAULTS = {
   'no-recovery': { caughtBy: 'T13', what: 'ignores a group that an earlier run left unfinished' },
   'order-by-number': { caughtBy: 'T15', what: 'takes pull requests by number instead of by the time `queue` was added' },
   'ignore-checks': { caughtBy: 'T16', what: 'admits a pull request whose checks are not green' },
+  // Named for the exercises in SICP 3.3.4 that they are the pipeline's form of: docs/sicp-framing.md.
+  'exercise-3.31': { caughtBy: 'T25', what: 'takes a required check that has never run on a head as passed (a gate added later is not evaluated on what was already open)' },
+  'exercise-3.32': { caughtBy: 'T26', what: 'takes the result that finished last as the verdict, whichever commit it was computed for' },
   'admit-workflow-changes': { caughtBy: 'T17', what: 'admits a pull request that changes the pipeline\'s own files' },
   'ignore-risk': { caughtBy: 'T18', what: 'admits a pull request that too few people have approved' },
   'admit-stacked': { caughtBy: 'T24', what: 'admits a branch that carries another open pull request, landing that one unseen' },
@@ -222,11 +225,18 @@ export class Driver {
     return true;
   }
 
+  // Results are asked for by commit, never by pull request: a slow result for an older head can finish
+  // after the newer head's, and it is not about this head. (Exercise 3.32: an action that carries an old
+  // value, run last, leaves the output wrong.)
+  checksOf({ number, head }) { return this.fault === 'exercise-3.32' ? this.forge.lastReported(number) : this.forge.checks(head); }
+
   checkState(checks) {
     const names = Object.keys(checks).filter((name) => !this.cfg.ignoredChecks.includes(name));
     const failed = names.filter((name) => checks[name] === 'failure');
     if (failed.length) return { state: 'failed', failed };
-    const missing = this.cfg.requiredChecks.filter((name) => checks[name] !== 'success');
+    // A required check that is absent has not passed: it has not run. (Exercise 3.31: a gate added to a
+    // wire must be run on the wire's present value, or its output is whatever it started as.)
+    const missing = this.fault === 'exercise-3.31' ? [] : this.cfg.requiredChecks.filter((name) => checks[name] !== 'success');
     if (missing.length || names.some((name) => checks[name] !== 'success')) return { state: 'pending', missing };
     return { state: 'green' };
   }
@@ -249,7 +259,7 @@ export class Driver {
     for (const pr of queued) {
       if (batch.length === max) break;
       if (pr.draft) continue;
-      const checks = this.checkState(await this.forge.checks(pr.head));
+      const checks = this.checkState(await this.checksOf(pr));
       if (this.fault !== 'ignore-checks') {
         if (checks.state === 'pending') continue;
         if (checks.state === 'failed') { await this.eject(pr, 'checks', { checks: checks.failed }); continue; }
@@ -285,7 +295,7 @@ export class Driver {
       if (now.state !== 'open') why = 'closed';
       else if (now.head !== member.head) why = 'head-moved';
       else if (!now.labels.includes(LABEL.queue)) why = 'label-removed';
-      else if (this.checkState(await this.forge.checks(member.head)).state !== 'green') why = 'checks';
+      else if (this.checkState(await this.checksOf(member)).state !== 'green') why = 'checks';
       const risk = why || this.fault === 'ignore-risk' ? { ok: true } : await this.forge.risk(member.number, { raise: member.raise || 0 });
       if (!risk.ok) why = 'risk';
       if (!why) continue;

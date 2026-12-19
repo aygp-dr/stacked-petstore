@@ -85,7 +85,16 @@ export class FakeForge {
     const pr = this.prs.get(number);
     pr.head = readRef(this.origin, `refs/heads/${pr.ref}`);
     pr.checks[pr.head] = { ...checks };
+    pr.reportedLast = pr.head;
     return pr.head;
+  }
+
+  // A check finishes on some commit of the pull request, which need not be its head: a slow run for a
+  // commit that has since been pushed over still reports, and it reports last.
+  reported(number, sha, checks) {
+    const pr = this.prs.get(number);
+    pr.checks[sha] = { ...(pr.checks[sha] || {}), ...checks };
+    pr.reportedLast = sha;
   }
 
   relabel(number, checks = { gate: 'success', selftest: 'success' }) {
@@ -120,6 +129,9 @@ export class FakeForge {
   async pr(number) { const pr = this.prs.get(number); return { number, state: this.state(number), head: pr.head, labels: [...pr.labels] }; }
 
   async checks(sha) { for (const pr of this.prs.values()) if (pr.checks[sha]) return { ...pr.checks[sha] }; return {}; }
+  // What a reader that asks by pull request, not by commit, would see: whatever was reported last.
+  // Only the planted fault `exercise-3.32` asks this way.
+  async lastReported(number) { const pr = this.prs.get(number); return { ...(pr.checks[pr.reportedLast || pr.head] || {}) }; }
 
   async risk(number, { raise = 0 } = {}) {
     const pr = this.prs.get(number);
