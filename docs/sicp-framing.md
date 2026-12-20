@@ -10,7 +10,7 @@ Two models from *Structure and Interpretation of Computer Programs*, second edit
 | **gate**: reads its input wires and sets its output after a delay | a job. `gate`, `selftest`, `static` and `queue-test` in `ci.yml`; `risk` in `risk.yml`; the group's `gate` and `selftest` in `staging.yml`; build, deploy and verify in `deploy.yml`. The delay is the run time: about three minutes for staging and two for production here |
 | **and-gate** | admission: every required check green on the head, and every other check on it green too |
 | **or-gate** | the risk tier: the higher of the floor computed from the diff and the label a reviewer set. Either can raise it; neither can lower the other |
-| **agenda**: what is to happen, in time order, first in first out within a time | the queue: pull requests in the order `queue` was added, a revert first; the driver's runs, every fifteen minutes or when asked, one at a time |
+| **agenda**: what is to happen, in time order, first in first out within a time | the queue: pull requests in the order `queue` was added, a revert first; the driver's runs, when a label asks for one and on a schedule besides, one at a time |
 | **probe**: prints a wire's value when it changes | what can be read from outside: the checks and the `queue` status on a commit, the labels and the comment on a pull request, the update log, and what the site itself says it is (`/version.json`, `/health.json`, the `x-build` tag in every page) |
 | `queue-kick.yml` | not a gate: it adds an entry to the agenda and decides nothing |
 
