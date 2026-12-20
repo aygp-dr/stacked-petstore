@@ -497,6 +497,49 @@ test('T24', 'a branch that carries another open pull request is refused; so is o
   invariants(t, lab);
 });
 
+test('T25', 'a check is made required after a pull request was opened: its old green does not stand, and it is admitted once the check has run on it', async (t, lab) => {
+  const before = lab.pr('feat: opened before the new gate', file('before'));   // gate and selftest green: all that was required then
+  const after = lab.pr('feat: opened after it', file('after'), { checks: { gate: 'success', selftest: 'success', contract: 'success' } });
+  const env = { REQUIRED_CHECKS: 'gate,selftest,contract' };
+  await lab.drive({ env });
+  t.equal('only the one the new gate has run on is validated', lab.validations(), [String(after)]);
+  t.equal('the older one waits, untouched: not landed, not blamed', [lab.forge.state(before), lab.labels(before), lab.comments(before)], ['open', ['queue'], '']);
+  invariants(t, lab);
+  // The new gate runs on the older head and fails it: the gate decides, not the date the pull request was opened.
+  lab.forge.reported(before, lab.forge.prs.get(before).head, { contract: 'failure' });
+  await lab.drive({ env });
+  t.check('evaluated and refused, told which check', same(lab.labels(before), [LABEL.ejected]) && lab.comments(before).includes('`contract` is not green'), lab.comments(before));
+  // And passes it after a fix.
+  lab.push(lab.forge.prs.get(before).ref, file('before-fixed'));
+  lab.forge.pushed(before);
+  lab.forge.relabel(before, { gate: 'success', selftest: 'success', contract: 'success' });
+  await lab.drive({ env });
+  t.equal('admitted once the gate has run green on its head', [lab.validations().at(-1), lab.forge.state(before)], [String(before), 'merged']);
+  invariants(t, lab);
+});
+
+test('T26', 'a slow result for an older commit finishes after the newer commit\'s: it is not the verdict on the head', async (t, lab) => {
+  const number = lab.pr('feat: pushed twice', file('first'), { checks: { gate: 'pending', selftest: 'success' } });
+  const pr = lab.forge.prs.get(number);
+  const older = pr.head;
+  lab.push(pr.ref, file('second'));
+  const newer = lab.forge.pushed(number, { gate: 'pending', selftest: 'pending' });
+  lab.forge.relabel(number, { gate: 'pending', selftest: 'pending' });
+  // The older commit's run finishes now, green, after the newer commit's runs began.
+  lab.forge.reported(number, older, { gate: 'success', selftest: 'success' });
+  await lab.drive();
+  t.equal('nothing is validated on a result that is about another commit', lab.validations(), []);
+  t.equal('the pull request waits for its head\'s own checks', [lab.forge.state(number), lab.labels(number), lab.comments(number)], ['open', ['queue'], '']);
+  invariants(t, lab);
+  // The newer commit's run fails. The older green, reported earlier or later, changes nothing.
+  lab.forge.reported(number, newer, { gate: 'failure', selftest: 'success' });
+  lab.forge.reported(number, older, { gate: 'success', selftest: 'success' });
+  await lab.drive();
+  t.check('ejected on its head\'s verdict', same(lab.labels(number), [LABEL.ejected]) && lab.comments(number).includes(newer.slice(0, 7)), lab.comments(number));
+  t.equal('and never validated', lab.validations(), []);
+  invariants(t, lab);
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because

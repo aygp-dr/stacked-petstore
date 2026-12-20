@@ -130,7 +130,7 @@ Each is checked after every local test case (`invariants()` in `queue/test.mjs`)
 | I7 | A pull request is labelled landed exactly when its head is on `main`; it has at most one outcome; every landing is in the log. | C12 and M19; C3, C6, C8, C11. | every case; T02, T04, T19, T24 | `eject-group`, `no-retry`, `retry-twice`, `follow-renames`, `admit-stacked` |
 | I8 | A halt is a recorded state. While halted nothing is admitted and nothing lands. It is cleared only by a logged act that gives a reason, and only when production serves `main`. | M1 on every run, again before M11 and before M17; Q20. | T06, T10, T11, T20, T21 | `ignore-halt` |
 
-Rules about admission are not invariants of the estate, but they are tested the same way: order (T15, `order-by-number`), checks (T16, `ignore-checks`), the pipeline's own files (T17 and T24, `admit-workflow-changes`), the risk rule (T18, `ignore-risk`), the circuit breaker (T12, `breaker-off`), recovery after a crash (T13, `no-recovery`).
+Rules about admission are not invariants of the estate, but they are tested the same way: order (T15, `order-by-number`), checks (T16, `ignore-checks`; a check made required later, T25, `exercise-3.31`; a late result for an older commit, T26, `exercise-3.32`: see [`sicp-framing.md`](sicp-framing.md)), the pipeline's own files (T17 and T24, `admit-workflow-changes`), the risk rule (T18, `ignore-risk`), the circuit breaker (T12, `breaker-off`), recovery after a crash (T13, `no-recovery`).
 
 ## 5. The update log
 

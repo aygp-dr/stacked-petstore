@@ -113,7 +113,7 @@ flowchart TD
   L --> D[queue:landed, pull request merged]
 ```
 
-The model behind the picture, with every state, message and invariant numbered, is [`docs/queue-model.md`](docs/queue-model.md). [`AGENTS.md`](AGENTS.md) is the short version for whoever has a change to land.
+The model behind the picture, with every state, message and invariant numbered, is [`docs/queue-model.md`](docs/queue-model.md). A second reading of it, as the circuit simulator and the constraint propagator of SICP 3.3.4 and 3.3.5, is [`docs/sicp-framing.md`](docs/sicp-framing.md). [`AGENTS.md`](AGENTS.md) is the short version for whoever has a change to land.
 
 ### The rules, stated so they can be tested
 
@@ -128,7 +128,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 | 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
 | 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
 
-`gmake queue-test` runs the cases (T01 to T24) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-selftest` plants twenty-one faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+`gmake queue-test` runs the cases (T01 to T26) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-selftest` plants twenty-three faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
 
 ### What a failure costs
 
