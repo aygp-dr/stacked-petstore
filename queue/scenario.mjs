@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Lab, workDir } from './lab.mjs';
 import { LABEL } from './driver.mjs';
 import { REFS } from './git.mjs';
+import { CHECKS } from './names.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PAD = 3000;   // bytes each member of a pair adds to the served script: one fits the budget, two do not
@@ -177,8 +178,8 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, revert, coAuthor, timeou
   const deadline = Date.now() + timeoutMinutes * 60000;
   for (const change of changes) {
     for (;;) {
-      const runs = checksOf(change.commit).filter((run) => ['gate', 'selftest'].includes(run.name));
-      if (runs.length >= 2 && runs.every((run) => run.status === 'completed')) break;
+      const runs = checksOf(change.commit).filter((run) => CHECKS.required.includes(run.name));
+      if (runs.length >= CHECKS.required.length && runs.every((run) => run.status === 'completed')) break;
       if (Date.now() > deadline) throw new Error(`timed out waiting for the checks of #${change.number}`);
       await sleep(20000);
     }
@@ -224,7 +225,7 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, revert, coAuthor, timeou
     if (change.outcome === 'ejected:production') expect(`#${change.number}: told it failed in production`, comments.includes('failed in production'));
     if (change.outcome === 'ejected:failed') expect(`#${change.number}: told the stage, ${change.stage}`, comments.includes(`failed at \`${change.stage}\``), ejected?.stage);
     if (change.outcome === 'ejected:checks') {
-      const gate = checksOf(change.commit).find((run) => run.name === 'gate');
+      const gate = checksOf(change.commit).find((run) => run.name === CHECKS.gate);
       const log = gate ? sh('gh', ['api', `repos/${repo}/actions/jobs/${gate.id}/logs`], { ok: [0, 1] }) : '';
       expect(`#${change.number}: its own gate failed at ${change.stage}`, gate?.conclusion === 'failure' && log.includes(`gate: FAIL at ${change.stage}`), gate?.conclusion);
     }
@@ -257,8 +258,8 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, revert, coAuthor, timeou
     console.log(`scenario: opened #${number} to revert what landed`);
     const until = Date.now() + 60 * 60000;
     for (;;) {
-      const runs = checksOf(commit).filter((run) => ['gate', 'selftest'].includes(run.name));
-      if ((runs.length >= 2 && runs.every((run) => run.status === 'completed')) || Date.now() > until) break;
+      const runs = checksOf(commit).filter((run) => CHECKS.required.includes(run.name));
+      if ((runs.length >= CHECKS.required.length && runs.every((run) => run.status === 'completed')) || Date.now() > until) break;
       await sleep(20000);
     }
     api(['-X', 'POST', `repos/${repo}/issues/${number}/labels`, '-f', `labels[]=${LABEL.queue}`, '-f', `labels[]=${LABEL.first}`]);

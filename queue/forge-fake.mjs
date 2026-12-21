@@ -181,7 +181,7 @@ export class FakeForge {
     const digest = crypto.createHash('sha256').update(tree).digest('hex');
     this.calls.validate.push({ run, sha, prs: [...prs], ok: !stage, stage });
     if (stage) return { ok: false, stage, run };
-    // staging.yml reports `gate` and `selftest` on the commit it ran on.
+    // The staging workflow reports its checks on the commit it ran on.
     await this.setStatus(sha, 'gate', 'success');
     await this.setStatus(sha, 'selftest', 'success');
     this.validated.set(run, { sha, digest });

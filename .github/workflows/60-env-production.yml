@@ -1,4 +1,4 @@
-# Production, on GitHub Pages. This workflow is the only thing that deploys, and it is
+# Stage 60, production, on GitHub Pages. This workflow is the only thing that deploys, and it is
 # started on purpose, never by a push: a commit reaches main only after it has been
 # deployed here and verified (the queue lands it afterwards).
 #
@@ -13,7 +13,7 @@
 #
 # Each mode refuses any commit other than the one it is for. This workflow holds no
 # write permission on the repository: the production tag is moved by the queue alone.
-name: deploy
+name: 60 production
 run-name: deploy ${{ inputs.mode }} ${{ inputs.sha }} ${{ inputs.nonce }}
 on:
   workflow_dispatch:
@@ -48,6 +48,7 @@ env:
   BASE: /stacked-petstore/
 jobs:
   build:
+    name: production / build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -69,7 +70,7 @@ jobs:
                 || { echo "::error::$SHA is not the head of a queue group ref"; exit 1; }
               [ -n "$ARTIFACT_RUN" ] && [ -n "$DIGEST" ] || { echo "::error::mode group needs artifact_run and digest"; exit 1; }
               run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN" -q '[.path, .head_sha, .conclusion] | join(" ")')
-              [ "$run" = ".github/workflows/staging.yml $SHA success" ] \
+              [ "$run" = ".github/workflows/50-env-staging.yml $SHA success" ] \
                 || { echo "::error::run $ARTIFACT_RUN is not a green staging run on $SHA (it is: $run)"; exit 1; }
               # And only while the queue says it is taking this very commit to production: its log ends with that intent.
               git fetch -q origin refs/queue/log
@@ -121,6 +122,7 @@ jobs:
         with:
           path: dist
   deploy:
+    name: production / deploy
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -135,6 +137,7 @@ jobs:
       - id: pages
         uses: actions/deploy-pages@v4
   verify:
+    name: production / verify
     needs: deploy
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -160,9 +163,10 @@ jobs:
           case "$MODE" in
             group) echo "production serves \`$SHA\`, verified. It is not on main yet: the queue lands it, and moves the production tag with it." ;;
             rollback) echo "production is back on \`$SHA\`, the production tag, verified." ;;
-            sync) echo "production serves main's head \`$SHA\`, verified. Clear the queue to move the production tag: \`gh workflow run queue.yml --ref main -f action=clear -f reason=...\`" ;;
+            sync) echo "production serves main's head \`$SHA\`, verified. Clear the queue to move the production tag: \`gh workflow run 41-queue-drain.yml --ref main -f action=clear -f reason=...\`" ;;
           esac >> "$GITHUB_STEP_SUMMARY"
   undo-sync:
+    name: production / undo-sync
     # The queue rolls its own groups back. A sync is started by a person, so it undoes itself.
     needs: [deploy, verify]
     if: failure() && inputs.mode == 'sync' && needs.deploy.result == 'success'
@@ -177,7 +181,7 @@ jobs:
         run: |
           good=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/tags/production | cut -f1)
           [ -n "$good" ] || { echo "::error::no production tag to go back to. A person must repair production."; exit 1; }
-          gh workflow run deploy.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$good" -f mode=rollback
+          gh workflow run 60-env-production.yml --repo "$GITHUB_REPOSITORY" --ref main -f sha="$good" -f mode=rollback
           echo "main's head \`$SHA\` failed in production; redeploying \`$good\` (the production tag). main still holds \`$SHA\`: revert it." >> "$GITHUB_STEP_SUMMARY"
           echo "::error::$SHA failed in production; rolling back to $good"
           exit 1

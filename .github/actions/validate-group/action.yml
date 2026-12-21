@@ -1,5 +1,5 @@
 # The steps that validate one group commit on staging. They live here and nowhere else.
-# staging.yml runs them for two triggers: GitHub's merge queue (`merge_group`) and the
+# 50-env-staging.yml runs them for two triggers: GitHub's merge queue (`merge_group`) and the
 # mock queue driver (`workflow_dispatch` on the group ref). Moving from one to the other
 # changes the trigger, not these steps.
 #

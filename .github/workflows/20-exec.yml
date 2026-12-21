@@ -1,23 +1,17 @@
-name: ci
+# Stage 20, exec: the change is built and run. `exec / gate` is all twelve stages with a
+# browser; `exec / selftest` plants a fault per stage and requires each to be caught;
+# `exec / queue-test` does the same for the queue's own driver. The queue admits a pull
+# request only when `exec / gate` and `exec / selftest` are green on its head, and every
+# other check on it too.
+name: 20 exec
 on:
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  static:
-    # The gates that need no browser, for a fast answer: source lint, dependencies, unit tests.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: node gate.mjs --through unit
   gate:
+    name: exec / gate
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -34,6 +28,7 @@ jobs:
           BUILD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE: /stacked-petstore/
   selftest:
+    name: exec / selftest
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -47,6 +42,7 @@ jobs:
       - name: every planted fault is caught by the stage that should catch it
         run: node selftest.mjs
   queue-test:
+    name: exec / queue-test
     # The queue driver against scratch repositories and a fake forge; then each fault planted
     # in the driver must be caught by its test case; then only the queue may hold write permissions.
     runs-on: ubuntu-24.04
@@ -56,7 +52,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: only queue.yml may write contents or statuses
+      - name: only the drain may write; the names say the flow; required checks exist
         run: node queue/lint-workflows.mjs
       - name: every case behaves as stated
         run: node queue/test.mjs

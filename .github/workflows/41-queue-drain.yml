@@ -1,14 +1,15 @@
-# The mock merge queue: the single path to main and to production.
+# Stage 41, queue drain: the mock merge queue, the single path to main and to production.
 #
 # It runs only from main, started by hand or by the clock. Those are the runs to trust:
 # both execute main's copy of this file and of queue/driver.mjs. The driver takes nothing
 # from whatever started it; it reads labels, checks, approvals and refs itself.
-# (queue-kick.yml asks for a run when `queue` is added to a pull request. It is a
-# convenience: if it never fires, the schedule below admits the change.)
+# (40-queue-admit.yml asks for a run when `queue` is added to a pull request. That is what
+# makes the queue prompt. The schedule below is best effort: it asks for every fifteen
+# minutes and GitHub has run it hours apart. It is what makes the queue certain.)
 #
 # This is the only workflow with write permission on the repository
 # (queue/lint-workflows.mjs fails the build if another one gains it).
-name: queue
+name: 41 queue drain
 run-name: queue ${{ inputs.action || 'run' }}
 on:
   schedule:
@@ -32,6 +33,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   queue-drain:
+    name: queue / drain
     # A run dispatched on another branch would execute that branch's copy of the driver.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -39,7 +41,7 @@ jobs:
     permissions:
       contents: write        # group refs, the landing push, the production tag, refs/queue/*
       statuses: write        # the `queue` status on a group head that staging and production have passed
-      actions: write         # start staging.yml and deploy.yml; read their runs and artifacts
+      actions: write         # start 50-env-staging.yml and 60-env-production.yml; read their runs and artifacts
       pull-requests: write   # outcome labels and comments
       checks: read           # each pull request's checks
     steps:
@@ -60,6 +62,7 @@ jobs:
           BREAKER_WINDOW: ${{ vars.BREAKER_WINDOW }}
           BREAKER_THRESHOLD: ${{ vars.BREAKER_THRESHOLD }}
           REQUIRED_CHECKS: ${{ vars.REQUIRED_CHECKS }}
+          IGNORED_CHECKS: ${{ vars.IGNORED_CHECKS }}
           QUEUE_CLEAR_PERMISSION: ${{ vars.QUEUE_CLEAR_PERMISSION }}
         run: |
           set +e   # exit 3 means "halted", which is a state to report, not a crash

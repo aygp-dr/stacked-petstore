@@ -1,0 +1,18 @@
+# Bad on purpose: the queue waits for `exec / selftest`, and no job here reports it. The
+# required check would never be green, so nothing would ever be admitted.
+name: 20 exec
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: exec / gate
+    runs-on: ubuntu-24.04
+    steps:
+      - run: node gate.mjs
+  selftest:
+    name: selftest
+    runs-on: ubuntu-24.04
+    steps:
+      - run: node selftest.mjs

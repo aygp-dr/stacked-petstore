@@ -1,16 +1,17 @@
-# Staging: validates one group commit, one at a time. There is one staging environment
-# and this is the only workflow that uses it.
+# Stage 50, staging: validates one group commit, one at a time. There is one staging
+# environment and this is the only workflow that uses it.
 #
 # Two triggers, one pipeline:
 #   merge_group         GitHub's merge queue, where a repository has one
 #   workflow_dispatch   the mock queue driver (queue/driver.mjs), on the group ref it pushed
-# The steps are .github/actions/validate-group for both. The jobs are named `gate` and
-# `selftest` because GitHub's merge queue needs the required checks reported on the
-# merge_group commit under those names. For the mock they are read by the driver, not by
-# the ruleset: a check run from a workflow_dispatch run does not count toward a required
-# check on a push to main, so the driver reads this run's verdict and says so in the one
-# status that does count, `queue`.
-name: staging
+# The steps are .github/actions/validate-group for both. The jobs carry the same check names
+# as stage 20, `exec / gate` and `exec / selftest`, because they are the same gates run on
+# the group instead of on one change, and because GitHub's merge queue waits for the required
+# checks under the names a pull request reports them. For the mock they are read by the
+# driver, not by the ruleset: a check run from a workflow_dispatch run does not count toward
+# a required check on a push to main, so the driver reads this run's verdict and says so in
+# the one status that does count, `queue`.
+name: 50 staging
 run-name: staging ${{ github.sha }} ${{ inputs.nonce }}
 on:
   merge_group:
@@ -23,6 +24,7 @@ permissions:
   contents: read
 jobs:
   gate:
+    name: exec / gate
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     concurrency:
@@ -32,6 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/validate-group
   selftest:
+    name: exec / selftest
     # The gate can only vouch for a group if it still catches its planted faults in that group.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
