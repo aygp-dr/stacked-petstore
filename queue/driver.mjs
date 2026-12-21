@@ -14,6 +14,7 @@
 // queue/selftest.mjs can prove the tests notice each one.
 import { pathToFileURL } from 'node:url';
 import { Git, REFS, ZERO } from './git.mjs';
+import { WORKFLOWS, CHECKS } from './names.mjs';
 import { UpdateLog } from './log.mjs';
 
 export const LABEL = {
@@ -73,10 +74,10 @@ export function config(env = {}) {
     breakerThreshold: positive('BREAKER_THRESHOLD', env.BREAKER_THRESHOLD, 3),
     // Checks that must be green on a pull request's head before it is admitted.
     // Every other check on the head must be green too; these must also be present.
-    requiredChecks: list(env.REQUIRED_CHECKS, ['gate', 'selftest']),
+    requiredChecks: list(env.REQUIRED_CHECKS, CHECKS.required),
     // Checks that are not a verdict on the change: the job that starts the queue, and the
     // pull request's own run of the risk rule, which is advice (the queue runs the rule itself).
-    ignoredChecks: list(env.IGNORED_CHECKS, ['queue-kick', 'risk']),
+    ignoredChecks: list(env.IGNORED_CHECKS, CHECKS.ignored),
     // Changes under these paths are the pipeline itself: the workflows (which the workflow token
     // may not push anyway) and the queue's own code. A person lands them.
     protectedPaths: list(env.PROTECTED_PATHS, ['.github/', 'queue/']),
@@ -190,7 +191,7 @@ export class Driver {
     } else if (main === last.base && production === last.production) {
       this.say(`queue: recovering group ${short(last.group_head)}: it never landed; putting production back on ${short(production)}`);
       // Always redeploy, even if the public URL still shows the tag: the dead run's deploy may be
-      // in flight, and the rollback queues behind it in deploy.yml's concurrency group.
+      // in flight, and the rollback queues behind it in the production workflow's concurrency group.
       await this.rollback({ head: last.group_head, members }, 'recovered');
     } else {
       await this.halt('main-moved', `an unfinished group (record ${last.seq}) expected main at ${last.base} or ${last.group_head} and the production tag at ${last.production}; found ${main} and ${production}`);
@@ -527,7 +528,7 @@ export class Driver {
     }
   }
 
-  // ---- deliberate, logged acts (queue.yml, action input)
+  // ---- deliberate, logged acts (the drain workflow's action input)
 
   // Clear a halt, or adopt a main the owner landed by hand. Refused unless production
   // serves main's head: clearing says "the estate is whole again", so it has to be.
@@ -537,7 +538,7 @@ export class Driver {
     const main = this.git.ref(REFS.main);
     const production = this.git.ref(REFS.production);
     const serving = await this.forge.productionServing();
-    if (serving !== main) throw new Error(`not cleared: production serves ${serving} and main is ${main}. Deploy main first (deploy.yml, mode sync), then clear.`);
+    if (serving !== main) throw new Error(`not cleared: production serves ${serving} and main is ${main}. Deploy main first (${WORKFLOWS.production}, mode sync), then clear.`);
     const halt = this.haltRecord();
     const prepared = this.log.prepare({ kind: 'clear', reason, actor, main, production: main, production_old: production, ...(halt ? { halt: halt.seq, halted_for: halt.reason } : {}) });
     const updates = [this.log.update(prepared)];
@@ -577,13 +578,13 @@ export class Driver {
 }
 
 // node queue/driver.mjs run | status | clear REASON | clear-breaker REASON
-// Inside queue.yml: the working directory is a full clone of main and GH_TOKEN is the workflow token.
+// Inside the drain workflow: the working directory is a full clone of main and GH_TOKEN is the workflow token.
 async function main() {
   const [action = 'run', ...rest] = process.argv.slice(2);
-  // Everything but `status` writes, and is only ever done by queue.yml running from main.
+  // Everything but `status` writes, and is only ever done by the drain workflow running from main.
   const trusted = process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_REF === 'refs/heads/main';
   if (['run', 'clear', 'clear-breaker'].includes(action) && !trusted) {
-    console.error(`queue: \`${action}\` runs only in queue.yml, on main: gh workflow run queue.yml --ref main${action === 'run' ? '' : ` -f action=${action} -f reason='...'`}`);
+    console.error(`queue: \`${action}\` runs only in ${WORKFLOWS.drain}, on main: gh workflow run ${WORKFLOWS.drain} --ref main${action === 'run' ? '' : ` -f action=${action} -f reason='...'`}`);
     process.exit(2);
   }
   const { GitHubForge } = await import('./forge-github.mjs');

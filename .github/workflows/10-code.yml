@@ -1,0 +1,23 @@
+# Stage 10, code: what can be said about a change without running the site. Source lint, the
+# dependency rule and the unit tests: the first three stages of the gate, for a fast answer.
+# Its check is `code / static`. On a pull request event this is the pull request's own copy.
+name: 10 code
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static:
+    name: code / static
+    # The gates that need no browser, for a fast answer: source lint, dependencies, unit tests.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node gate.mjs --through unit

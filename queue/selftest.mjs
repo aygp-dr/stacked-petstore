@@ -11,7 +11,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DRIVER_FAULTS } from './driver.mjs';
-import { lint } from './lint-workflows.mjs';
+import { lint, structure } from './lint-workflows.mjs';
 import { workDir } from './lab.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +59,20 @@ if (!names.length) {
     console.log(`${refused ? 'ok  ' : 'FAIL'} workflow lint refuses ${file}`);
   }
   if (!files.length) { bad++; console.log('FAIL no bad workflow fixtures found'); }
+  // The names: each planted mistake must be named, and the real directory must have none.
+  const misnamed = structure(path.join(here, 'fixtures', 'workflows-misnamed')).findings;
+  for (const [what, pattern] of [
+    ['a required check that no pull request workflow reports', /^required check "exec \/ selftest": no workflow/],
+    ['a file with no stage in its name', /^ci\.yml: the file name does not start with a two-digit stage/],
+    ['a name that does not carry its file\'s stage', /^30-policy-risk\.yml: its name is "risk"/],
+    ['a workflow the queue knows by name that is missing', /^41-queue-drain\.yml: named in queue\/names\.mjs/],
+  ]) {
+    const refused = misnamed.some((finding) => pattern.test(finding));
+    if (!refused) bad++;
+    console.log(`${refused ? 'ok  ' : 'FAIL'} workflow names: refuses ${what}`);
+  }
+  const real = structure(path.join(here, '..', '.github', 'workflows')).findings;
+  if (real.length) { bad++; console.log(`FAIL workflow names: the real directory has findings: ${real.join('; ')}`); }
 }
 console.log(bad ? `queue selftest: ${bad} planted fault(s) survived` : 'queue selftest: every planted fault is caught by the case that should catch it');
 process.exit(bad ? 1 : 0);

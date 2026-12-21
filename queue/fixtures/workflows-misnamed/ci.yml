@@ -1,0 +1,12 @@
+# Bad on purpose: a workflow whose name does not say where in the flow it sits.
+name: ci
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  static:
+    name: code / static
+    runs-on: ubuntu-24.04
+    steps:
+      - run: node gate.mjs --through unit

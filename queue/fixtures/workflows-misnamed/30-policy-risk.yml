@@ -1,0 +1,12 @@
+# Bad on purpose: the file says stage 30 and the name shown in the Actions list does not.
+name: risk
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  risk:
+    name: policy / risk
+    runs-on: ubuntu-24.04
+    steps:
+      - run: node gates/risk.mjs

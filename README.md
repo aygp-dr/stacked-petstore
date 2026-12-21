@@ -51,7 +51,23 @@ flowchart LR
   R -->|unhealthy again| H[halt: a person repairs]
 ```
 
-Every pull request runs `gate` (all twelve stages) and `selftest`; both must be green before the queue will take it. Nothing merges by hand: the label `queue` hands a pull request to [the queue](#the-queue-one-path-to-main-and-to-production), which runs the gate again on the group it is landed with, deploys that build, checks the public URL, and only then moves `main` and the `production` tag, or redeploys the last `production` commit and lands nothing.
+Every pull request runs the gate (all twelve stages, the check `exec / gate`) and the selftest (`exec / selftest`); both must be green before the queue will take it. Nothing merges by hand: the label `queue` hands a pull request to [the queue](#the-queue-one-path-to-main-and-to-production), which runs the gate again on the group it is landed with, deploys that build, checks the public URL, and only then moves `main` and the `production` tag, or redeploys the last `production` commit and lands nothing.
+
+## The workflows, in flow order
+
+GitHub reads workflows only from the top of `.github/workflows`, so the structure is in the names: a two-digit stage, then what it is. The Actions list shows them in this order, and every check says its tier before its name. `queue/names.mjs` holds the names for the code, and `queue/lint-workflows.mjs` fails the build if a file, its `name:` or a check the queue waits for drifts from them.
+
+| stage | file | reports | starts on | what green means |
+|---|---|---|---|---|
+| 10 code | `10-code.yml` | `code / static` | a pull request | lint, the dependency rule and the unit tests pass on this head. Nothing was run in a browser |
+| 20 exec | `20-exec.yml` | `exec / gate`, `exec / selftest`, `exec / queue-test` | a pull request | the change, alone, builds and passes all twelve stages; every planted fault is still caught; the queue's own driver passes its cases and its faults. **The queue waits for the first two**, and for every other check on the head |
+| 30 policy | `30-policy-risk.yml` | `policy / risk` (and `policy / recheck`, which re-runs it when a review arrives) | a pull request; a review | enough people have approved this head for its tier. Advice only: it is the pull request's own copy. The queue runs the rule itself, from `main` |
+| 40 queue admit | `40-queue-admit.yml` | `queue / kick` | the label `queue` or `queue:first` | a run of the drain was asked for. Not a verdict on the change |
+| 41 queue drain | `41-queue-drain.yml` | the status `queue`, on a group commit | that ask; by hand on `main`; a schedule that is best effort (it asks for every fifteen minutes; GitHub has run it three to six hours apart) | staging validated this commit and production served it. **The only status `main` requires** |
+| 50 staging | `50-env-staging.yml` | `exec / gate`, `exec / selftest`, on the group commit | the drain (and `merge_group`, for GitHub's own queue) | the group, as one commit, passes the same gates. The driver reads it; the ruleset does not count it |
+| 60 production | `60-env-production.yml` | `production / build`, `production / deploy`, `production / verify` | the drain; the owner, for a `sync` | the build staging validated is served at the public URL, and the site says it is that commit |
+
+Stages 10 to 40 run on pull request events, so each is the pull request's own copy of the file: evidence, not authority. Stages 41 to 60 run only from `main`. A check that the queue waits for and that has never run on a head is not green ([`docs/sicp-framing.md`](docs/sicp-framing.md), exercise 3.31): when a check is renamed, pull requests opened before the rename wait until the new name has reported on them.
 
 ## Review
 
@@ -121,7 +137,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 |---|---|---|
 | 1 | `main` moves only when the queue lands a group. Nothing else can write it: the ruleset takes only a fast-forward to a commit carrying the status `queue`, which the queue sets after staging and production passed on that commit, and the queue halts if it finds `main` anywhere but where it left it. | T06, T14, T20, T22; the scenario |
 | 2 | Every commit on `main` was the head of a group validated on staging, in exactly that form: the commit staging reports is compared with the commit built, and with the commit on `main` after landing. | T01, T11 |
-| 3 | Production takes a group only as the build its staging run made (by run id and digest), and goes backwards only by the queue's rollback to the `production` tag. | T03, T13, T21; `deploy.yml` refuses anything else |
+| 3 | Production takes a group only as the build its staging run made (by run id and digest), and goes backwards only by the queue's rollback to the `production` tag. | T03, T13, T21; `60-env-production.yml` refuses anything else |
 | 4 | After every run, `main` and the `production` tag hold the same tree. They move in one push. | every case; the scenario |
 | 5 | A revert takes the same path, first in line (`queue:first`, title `revert: ...`). | T15 |
 | 6 | One staging environment, one group at a time: the workflows `staging`, `deploy` and `queue` each run alone. | by construction; T14 plants two drivers |
@@ -153,13 +169,13 @@ Repository variables, all optional.
 
 - **Flat.** Nothing long-lived sits between a pull request and `main`. An intermediate branch (`stable`, `devel`) as the head of the deploy stack was considered and set aside; the group ref that exists for one run plays that part. [`docs/queue-model.md`](docs/queue-model.md) describes what adding it would take, as the worked example of its "Adding an option" procedure.
 - **Merge only after production.** The alternative, merging after staging and deploying afterwards, is designed there too and not built.
-- **A mock.** GitHub's merge queue is not available to this repository, so `queue/driver.mjs` stands in for it. The validation steps live in one place (`.github/actions/validate-group`, run by `staging.yml`) and are used both by the mock and by the `merge_group` trigger, so moving to the real queue changes the trigger and the ruleset, not the pipeline. The model lists what the mock does differently, what it cannot guarantee (above all: the `queue` status is set by a workflow, so the path is only as closed as the set of workflows that may write statuses, which `queue/lint-workflows.mjs` keeps at one), and what has to be checked on the real queue.
+- **A mock.** GitHub's merge queue is not available to this repository, so `queue/driver.mjs` stands in for it. The validation steps live in one place (`.github/actions/validate-group`, run by `50-env-staging.yml`) and are used both by the mock and by the `merge_group` trigger, so moving to the real queue changes the trigger and the ruleset, not the pipeline. The model lists what the mock does differently, what it cannot guarantee (above all: the `queue` status is set by a workflow, so the path is only as closed as the set of workflows that may write statuses, which `queue/lint-workflows.mjs` keeps at one), and what has to be checked on the real queue.
 
 ### Which runs to trust, and what the mock cannot guarantee
 
-- **Trusted:** a run of `queue.yml` started by hand on `main`, or by its schedule. (The schedule asks for a run every fifteen minutes. GitHub ran it every three to six hours: see `docs/queue-model.md`, section 6. The label's kick is what makes the queue prompt; the schedule is what makes it certain.) Both execute `main`'s copy of the workflow and of the driver, and the driver reads every fact (labels, checks, approvals, refs) from the API itself, not from whatever started it.
-- **Not trusted:** `queue-kick.yml`. It runs on a pull request event, so it is the pull request's own copy of the file. It is given one permission, to start a workflow, and if it never fires the schedule admits the change anyway.
-- **The `queue` status is set by a workflow.** `main` accepts a commit that carries it, so the path is only as closed as the set of workflows allowed to write statuses. That set is one (`queue.yml`), `queue/lint-workflows.mjs` fails the build if it grows, and the queue never admits a change under `.github/` or `queue/`. A collaborator can still run a workflow of their own from a branch; the queue would find `main` moved and halt, which is detection, not prevention.
+- **Trusted:** a run of `41-queue-drain.yml` started by hand on `main`, or by its schedule. (The schedule asks for a run every fifteen minutes. GitHub ran it every three to six hours: see `docs/queue-model.md`, section 6. The label's kick is what makes the queue prompt; the schedule is what makes it certain.) Both execute `main`'s copy of the workflow and of the driver, and the driver reads every fact (labels, checks, approvals, refs) from the API itself, not from whatever started it.
+- **Not trusted:** `40-queue-admit.yml`. It runs on a pull request event, so it is the pull request's own copy of the file. It is given one permission, to start a workflow, and if it never fires the schedule admits the change anyway.
+- **The `queue` status is set by a workflow.** `main` accepts a commit that carries it, so the path is only as closed as the set of workflows allowed to write statuses. That set is one (`41-queue-drain.yml`), `queue/lint-workflows.mjs` fails the build if it grows, and the queue never admits a change under `.github/` or `queue/`. A collaborator can still run a workflow of their own from a branch; the queue would find `main` moved and halt, which is detection, not prevention.
 - **People, not owners.** The queue runs the risk rule from `main` and counts approvals on the head commit. It does not check that an approver is a code owner: on GitHub that is part of a ruleset's pull request rule, and `main` has no pull request rule here because the queue lands by pushing. GitHub's own merge queue can require the owner; this mock cannot.
 - **The gate that validates a group is the group's own.** A change to the gate is validated by the changed gate. Review covers that, not the queue: pipeline paths are high risk in [`REVIEW.md`](REVIEW.md).
 - **Not yet shown here:** that this repository accepts the landing push. It was proved on a private repository; the first landing here is the confirmation, and a refusal rolls production back and halts with GitHub's words in the log.
@@ -170,9 +186,9 @@ In this order, as an admin of the repository:
 
 ```sh
 sh queue/owner-setup.sh labels
-gh workflow run deploy.yml --ref main -f mode=sync -f sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+gh workflow run 60-env-production.yml --ref main -f mode=sync -f sha="$(git ls-remote origin refs/heads/main | cut -f1)"
 # when that run is green:
-gh workflow run queue.yml --ref main -f action=clear -f reason="queue installed; main deployed and verified"
+gh workflow run 41-queue-drain.yml --ref main -f action=clear -f reason="queue installed; main deployed and verified"
 sh queue/owner-setup.sh ruleset
 ```
 

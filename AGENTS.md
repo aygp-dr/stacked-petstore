@@ -28,7 +28,7 @@ flowchart LR
    The browser stages are heavy: one worker, and `CHROME_PATH=/path/to/chrome-headless-shell` to use a browser you already have. Servers bind to 127.0.0.1.
 3. **Commit** with conventional commits, staging files by name.
 4. **Open the pull request** against `main` (`gh pr create --base main`). Only collaborators can open pull requests or add labels here.
-5. **Checks.** `gate` and `selftest` must be green on your head commit, and so must every other check that runs on it. `queue-kick` and `risk` are not verdicts on your change: the first only starts the queue, the second is advice (next point).
+5. **Checks.** `exec / gate` and `exec / selftest` must be green on your head commit, and so must every other check that runs on it. `queue / kick` and `policy / risk` are not verdicts on your change: the first only starts the queue, the second is advice (next point).
 6. **Review.** How many people must approve depends on what you changed: [`REVIEW.md`](REVIEW.md) has the tiers. The queue runs that rule itself, from `main`, when it admits your pull request. An approval is for one commit: push again and you need it again.
 7. **Add the label `queue`** (`gh pr edit <n> --add-label queue`) when the checks are green. This is the only way to land. If you add it earlier, the queue passes over the pull request until the checks finish and takes it at its next run. Nothing starts a run when the checks finish, and the scheduled runs can be hours apart, so if you labelled early, take the label off and put it back once the checks are green.
 8. **Wait.** Your pull request stays open while the queue works: it is put in a group with up to three others, the group is validated on staging, deployed to production and verified there, and then lands. Expect ten to fifteen minutes for a clean group, longer when a group has to be split. Do not push to the branch while it is queued: a push takes it out.
@@ -63,7 +63,7 @@ A halt means the queue found something it cannot explain (`main` moved without i
 - Push to `main`, or merge a pull request by hand, by button or by API.
 - Set a commit status, or add a workflow that can: `main` trusts the `queue` status.
 - Create, move or delete `refs/queue/*`, `queue/group-*` branches, or the `production` tag.
-- Start `deploy.yml`, or `queue.yml` with `clear` or `clear-breaker`. Those are the owner's.
+- Start `60-env-production.yml`, or `41-queue-drain.yml` with `clear` or `clear-breaker`. Those are the owner's.
 - Add `queue:landed`, or remove an outcome label to hide an outcome.
 - Push to someone else's pull request branch, or force-push your own while it is queued.
 - Open an issue. Questions and findings go to the owner directly.
@@ -77,4 +77,4 @@ A halt means the queue found something it cannot explain (`main` moved without i
 | [`docs/queue-model.md`](docs/queue-model.md) | states, messages, invariants, the update log, what is not included and how to add an option |
 | [`REVIEW.md`](REVIEW.md) | risk tiers and who must approve |
 | `queue/driver.mjs` | the queue; `queue/test.mjs` its tests; `queue/selftest.mjs` proves the tests can fail |
-| `.github/workflows/` | `ci` (your checks), `staging` (group validation), `deploy` (production), `queue` (the driver), `queue-kick` (starts it) |
+| `.github/workflows/` | numbered in flow order: `10-code` and `20-exec` (your checks), `30-policy-risk` (advice on approvals), `40-queue-admit` (asks for the queue), `41-queue-drain` (the driver), `50-env-staging` (group validation), `60-env-production` (production). The table is in the README |

@@ -7,6 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LABEL } from './driver.mjs';
+import { WORKFLOWS } from './names.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ROLES = ['read', 'triage', 'write', 'maintain', 'admin'];
@@ -120,10 +121,10 @@ export class GitHubForge {
     return { id: run.id, conclusion: run.conclusion, head: run.head_sha };
   }
 
-  // staging.yml on the group ref: the gate (and the gate's selftest) on exactly that commit.
+  // The staging workflow on the group ref: the gate (and the gate's selftest) on exactly that commit.
   // The run reports what it checked out and the digest of what it built; the driver compares.
   async validate({ ref }) {
-    const run = await this.runWorkflow('staging.yml', ref.replace(/^refs\/heads\//, ''), {}, { minutes: 40 });
+    const run = await this.runWorkflow(WORKFLOWS.staging, ref.replace(/^refs\/heads\//, ''), {}, { minutes: 40 });
     // The platform running out of time is not a verdict on the change: fail this run of the queue instead.
     if (run.conclusion === 'timed-out') throw new Error(`staging run ${run.id} did not finish in 40 minutes and was cancelled; nothing is blamed on a change for that`);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verdict-'));
@@ -141,9 +142,9 @@ export class GitHubForge {
     return { ok: true, run: run.id, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree };
   }
 
-  // deploy.yml: `group` takes the build that staging run made; `rollback` puts the production tag's commit back.
+  // The production workflow: `group` takes the build that staging run made; `rollback` puts the production tag's commit back.
   async deploy({ sha, mode, run, digest }) {
-    const result = await this.runWorkflow('deploy.yml', 'main', { sha, mode, artifact_run: run, digest }, { minutes: 40 });
+    const result = await this.runWorkflow(WORKFLOWS.production, 'main', { sha, mode, artifact_run: run, digest }, { minutes: 40 });
     return { ok: result.conclusion === 'success', run: result.id };
   }
 
@@ -162,7 +163,7 @@ export class GitHubForge {
     return served;
   }
 
-  async continueLater() { this.gh(['workflow', 'run', 'queue.yml', '--repo', this.repo, '--ref', 'main']); }
+  async continueLater() { this.gh(['workflow', 'run', WORKFLOWS.drain, '--repo', this.repo, '--ref', 'main']); }
 
   async wait(ms) { await sleep(ms); }
 

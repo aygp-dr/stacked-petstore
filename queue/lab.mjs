@@ -23,6 +23,10 @@ export function workDir() {
   return dir;
 }
 
+// The stand-in forge reports checks under short names of its own. Which names the queue waits
+// for is configuration, and the repository's real ones (queue/names.mjs) are the driver's defaults.
+const LAB_CHECKS = { REQUIRED_CHECKS: 'gate,selftest', IGNORED_CHECKS: 'queue-kick,risk' };
+
 export class Lab {
   constructor(work, name, { fault = '' } = {}) {
     this.root = path.join(work, name);
@@ -134,7 +138,7 @@ export class Lab {
 
   driver({ env = {}, hooks = {}, fault } = {}) {
     return new Driver({
-      git: new Git(this.driverDir, GIT_ENV), forge: this.forge, cfg: config(env), hooks,
+      git: new Git(this.driverDir, GIT_ENV), forge: this.forge, cfg: config({ ...LAB_CHECKS, ...env }), hooks,
       fault: fault === undefined ? this.fault : fault, say: (line) => this.lines.push(line),
     });
   }

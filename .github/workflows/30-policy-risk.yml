@@ -1,6 +1,6 @@
 # The risk tier of a pull request, and whether enough people have approved its head commit.
 # This run is ADVICE: a pull request runs its own copy of this file. The run that binds is the queue's, from main.
-name: risk
+name: 30 policy
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   risk:
-    # One check named "risk" per commit. A review does not start a second one (GitHub would keep both, and the
+    name: policy / risk
+    # One check named "policy / risk" per commit. A review does not start a second one (GitHub would keep both, and the
     # older, red one would never go away): the job below re-runs this one instead.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -41,6 +42,7 @@ jobs:
           fi
           node gates/risk.mjs --pr "$PR" --label
   recheck:
+    name: policy / recheck
     # A review was submitted or dismissed: count people again by re-running the risk run for this head commit.
     if: github.event_name == 'pull_request_review'
     runs-on: ubuntu-24.04
@@ -52,7 +54,7 @@ jobs:
     steps:
       - name: re-run the risk check for this commit
         run: |
-          run=$(gh run list --repo "$REPO" --workflow risk.yml --event pull_request --commit "$HEAD" --limit 1 --json databaseId,status -q '.[0] | "\(.databaseId) \(.status)"')
+          run=$(gh run list --repo "$REPO" --workflow 30-policy-risk.yml --event pull_request --commit "$HEAD" --limit 1 --json databaseId,status -q '.[0] | "\(.databaseId) \(.status)"')
           if [ -z "$run" ]; then echo "no risk run for $HEAD yet; the next push starts one"; exit 0; fi
           id=${run%% *}; status=${run##* }
           if [ "$status" != completed ]; then echo "risk run $id is still $status; it will read this review"; exit 0; fi
