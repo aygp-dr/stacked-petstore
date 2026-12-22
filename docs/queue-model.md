@@ -1,6 +1,6 @@
 # The queue, as a model
 
-This repository is a lab: a small, isolated project that shows a set of invariants for getting changes to production, and the procedure that tests them. This page is the model the code is tested against: the states a change and the queue can be in, the messages of one group from start to end, the invariants, and where each invariant is enforced, tested and attacked. It ends with the options that are deliberately not included and the procedure for adding one.
+This repository is a lab: a small, isolated project that shows a set of invariants for getting changes to production, and the procedure that tests them. This page is the model the code is tested against: the states a change and the queue can be in, the messages of one group from start to end, the invariants, and where each invariant is enforced, tested and attacked. It ends with the options that are deliberately not included, the procedure for adding one, and the lab lane: a second copy of this queue, on its own branch, for exercising it without moving `main` or production (section 10).
 
 The rules it implements, as the owner set them:
 
@@ -134,7 +134,7 @@ Rules about admission are not invariants of the estate, but they are tested the 
 
 ## 5. The update log
 
-`refs/queue/log` is a chain of commits with empty trees; each commit message is one JSON record. Read it with `git fetch origin 'refs/queue/*:refs/queue/*' && git log refs/queue/log`, or `node queue/driver.mjs status`.
+`refs/queue/log` is a chain of commits with empty trees; each commit message is one JSON record. Read it with `git fetch origin 'refs/queue/*:refs/queue/*' && git log refs/queue/log`, or `node queue/driver.mjs status`. The lab lane has a log of its own, `refs/queue/lab/log` (`node queue/driver.mjs --lane lab status`); its records carry `"lane": "lab"`, and the field `main` in them is the head of `lab`.
 
 | kind | written when | fields beyond `seq`, `at` |
 |---|---|---|
@@ -145,6 +145,7 @@ Rules about admission are not invariants of the estate, but they are tested the 
 | `ejected` | a pull request left the queue | `reason` (`checks`, `risk`, `stacked`, `conflict`, `failed`, `production`, `needs-owner`, `head-moved`, `label-removed`, `closed`), `prs`, `stage`, `paths`, `against` |
 | `halt` | with the halt ref, in one push | `reason`, `detail`, `main`, `production` |
 | `clear` | the queue was given its first baseline, a halt was cleared, or a hand-landed `main` was adopted | `reason`, `actor`, `main`, `production`, `halted_for` |
+| `reset` | the lab lane was made to hold `main`'s tree again (section 10); never in the main lane | `reason`, `actor`, `source`, `old_main`, `main`, `group_head`, `production_old`, `production`, `staging_run`, `staging_attempt`, `deploy_run`, `deploy_attempt`, `digest`, `halted_for` |
 | `breaker-trip`, `breaker-clear` | the circuit breaker | `count`, `threshold`, `window`; `reason`, `actor` |
 
 **Order of the landing, and a crash in it.** The landing is one push of three refs: `main`, the `production` tag and the log. GitHub applies it as one transaction (experiment 011 in the plan this lab serves: all three move, or none). Where a remote cannot do that, the driver pushes them in this order: `main`, then the tag, then the record. `main` goes first because it is the step that can be refused (a stale lease, the ruleset), and until it has succeeded the tag must keep naming the commit to roll back to. A crash after `main` and before the tag leaves `main` ahead of the tag while production already serves `main`'s tree, and the log ending in the `intent` record. The next run reads that record (Q1): `main` equals the intent's group head, so it moves the tag and writes the `landed` record, marked `recovered`. A crash before `main` moved leaves the same `intent` with `main` unchanged; the next run redeploys the tag and writes `rolled-back`. It redeploys even if the public URL still shows the tag, because the dead run's deploy may be in flight, and the rollback queues behind it. T13 plants both.
@@ -216,3 +217,67 @@ In this order. Each step is a place where the option can be found wrong cheaply,
 7. *Ruleset:* the same three statuses on both branches, and no force push on either.
 
 What it would cost, and why it is not here: a second long-lived ref that can disagree with the first, a second set of leases, and one more place where a person can be unsure which branch describes production.
+
+## 10. Lanes: a second queue that moves nothing of the first
+
+A scenario on GitHub used to land its throwaway changes on `main`, deploy them to the public site, and revert them afterwards. A lane is how the same queue is exercised without that. A lane is one queue: the branch it lands on, the tag that names what its production serves, its log, its halt and the prefix of its group refs. There are two, and everything that differs between them is in [`queue/lanes.mjs`](../queue/lanes.mjs).
+
+| | `main` lane | `lab` lane |
+|---|---|---|
+| a pull request is in it when its base is | `main` | `lab` |
+| lands on | `refs/heads/main` | `refs/heads/lab` |
+| production tag | `refs/tags/production` | `refs/tags/lab/production` |
+| log, halt | `refs/queue/log`, `refs/queue/halt` | `refs/queue/lab/log`, `refs/queue/lab/halt` |
+| group refs | `refs/heads/queue/group-*` | `refs/heads/queue/lab/group-*` |
+| status its branch requires | `queue` | `queue-lab` |
+| staging | `50-env-staging.yml`, on the group ref | the same workflow and the same one staging environment |
+| production | `60-env-production.yml`: the public site | `61-env-lab.yml`: a mock, which deploys nowhere |
+| changes it refuses (`queue:needs-owner`) | `.github/`, `queue/` | `.github/` |
+| may be driven by the drain on | `main` | `main`, or `lab` |
+| reset | never | to `main`'s tree, by a logged act |
+| role that may clear or reset | `QUEUE_CLEAR_PERMISSION`, default `admin` | `QUEUE_LAB_CLEAR_PERMISSION`, default `write` |
+
+The main lane is the queue of sections 1 to 9, unchanged: the same refs, the same records, the same messages. The labels are shared, because a pull request has one base and so is in one lane. Records in the lab lane's log carry `"lane": "lab"`.
+
+### What keeps the lanes apart
+
+| | rule | where it is made true | tested by | a planted fault that must be caught |
+|---|---|---|---|---|
+| L1 | A run of one lane writes only that lane's refs. | No lane can name a ref another owns (`overlaps()`), and `Git.push` refuses any update outside its lane before anything is sent. | T29, T31, `test/queue-lanes.test.mjs`; after every case, in either lane, the other lane's branch, tag, log, halt, group refs and production are compared with what they were | `land-on-other-lane`, `group-in-other-namespace` |
+| L2 | A pull request belongs to the queue of its base branch and to no other. | Admission takes only pull requests whose base is the lane's branch. | T30: two pull requests, two bases, each lane's run lands its own and leaves the other untouched | `admit-other-base` |
+| L3 | A lane deploys only to its own production. | The driver names its lane in every deploy. `60-env-production.yml` reads the main lane's group refs, log and tag, so a commit of the lab lane is refused in every mode. Only that workflow may hold `pages: write` or name the `github-pages` environment (`queue/lint-workflows.mjs`). | T29; the lint's fixtures `pages-writer.yml`, `pages-environment.yml` | `deploy-to-other-production` |
+| L4 | A staging run vouches only in the lane whose group ref it ran on. | `queue/attest.mjs` takes the lane: a run on `queue/lab/group-*` is not on a group ref of the main lane, and the reverse. | `test/queue-lanes.test.mjs` | none in the driver: a fault that put a group ref in the other lane's namespace is stopped by L1 before staging is asked |
+| L5 | Landing in one lane does not make a commit acceptable to the other's branch. | Each branch requires its own status. A commit landed on `lab` carries `queue-lab`, not `queue`, so `main` does not take it. | T20 and T28, run in the lab lane | `trust-any-status` |
+
+Every case of `queue/test.mjs` runs in either lane (`QUEUE_LANE=lab`, or `gmake queue-test lane=lab`), and the build runs both. The faults about lanes are planted in each lane's driver.
+
+### Which copy of the queue runs: the rules, or the pipeline
+
+- **The rules.** A scheduled run drains the main lane, then asks for a run of the lab lane (`41-queue-drain.yml --ref main -f lane=lab`); the label's kick asks for the lane of the pull request's base. All of these execute `main`'s copy of the driver and of the workflows it starts. So a scenario in the lab lane tests the queue that `main` has: its rules, on GitHub, against real runs.
+- **The pipeline.** To test a changed driver, land the change on `lab` through the lab lane, then start the drain there: `gh workflow run 41-queue-drain.yml --ref lab -f lane=lab`. That run executes `lab`'s copy of the driver, and starts `lab`'s copy of `61-env-lab.yml`. It is accepted for the lab lane only: the workflow's condition and the driver both refuse `--ref lab` for the main lane.
+- **Workflow files** cannot go through any queue here: the workflow token may not push a change to `.github/workflows/`, whatever the branch. They reach `lab` when a person with the bypass pushes them there, or when the lane is reset after they have landed on `main`.
+
+So the lab lane comes before the hand landing of a change under `queue/`, and does not replace it. The main lane still never admits `.github/` or `queue/`; the owner still lands those on `main` by hand and adopts them with a `clear`. What changes is that a change to the driver can have been run on GitHub, against real staging runs, before that.
+
+### The mock production
+
+`61-env-lab.yml` keeps what the queue depends on in `60-env-production.yml` and drops the deploy: the three modes, each refusing any commit but its own; the validated build taken by run id and checked by digest; the attestation, for the lab lane; the stamp; and a verify step that reads commit, run and attempt back from what is served, then runs the commit's smoke test and the e2e tests. "Served" is the stamped build on loopback inside the runner. Afterwards, what the lab lane's production serves is by definition the commit of the last run of that workflow whose deploy job succeeded, and the driver reads it from GitHub's record of those runs: a run that verified, its commit; a run that deployed and did not verify, a build nobody vouches for (the queue rolls back, or halts); a run refused before deploying, no change; a run still going, in doubt, so nothing is admitted.
+
+### The life of `lab`
+
+- **Created** by the lane's first reset, at `main`'s head. Until then a drain of the lab lane finds no branch and does nothing (`absent`): not an error, not a halt.
+- **Reset** (`gh workflow run 41-queue-drain.yml --ref main -f lane=lab -f action=reset -f reason=...`) makes `lab` hold `main`'s tree again. Nothing is rewritten and nothing is deleted, so `lab` keeps the rule against force pushes. If `lab` is behind `main` it moves forward to it. If it has changes of its own, one commit is made on top of it, with `main`'s tree and both branches as parents. Either way that commit goes the way a group goes: a group ref, staging, the mock production, then one push of `lab`, the `lab/production` tag and a `reset` record. A reset that fails on staging or in the mock moves nothing. A reset can be started in any state: it ends with the branch, the tag and the production agreeing, so it also lifts a halt, and the record says which. T32.
+- **When `main` gains a change to a workflow file**, a reset has to bring that change to `lab`, and the workflow token may not push a change to a workflow file. The reset is then expected to be refused at its first push, with GitHub's words and nothing moved (expected from GitHub's rule; not yet seen here). Someone who may bypass the ruleset deletes `lab`, and the next reset creates it again at `main`'s head, which needs no such push. GitHub closes the pull requests that were open on `lab` when it is deleted. This is the one case that needs a deletion, and it is the bypass that allows it: the ruleset keeps the rule.
+- **Between scenarios** `queue/scenario.mjs` resets the lane before it opens its pull requests and again when it has finished, instead of reverting through the queue.
+- **Open pull requests** on `lab` are left alone by a reset: still open, still labelled, same head. Their base has moved to `main`'s tree. One that was cut from a `lab` that had other changes may no longer merge; the queue then says so in the ordinary way (`queue:conflict`), and its author merges `lab` in or cuts it again.
+- **Its history** is not `main`'s: it keeps every scenario and every reset. Nothing reads it but the lab lane.
+
+### Setting it up (the owner), and what the mock cannot guarantee here
+
+`sh queue/owner-setup.sh lab-ruleset` creates the ruleset in [`queue/ruleset-lab.json`](../queue/ruleset-lab.json) on `refs/heads/lab`: no deletion, no force push, and the status `queue-lab` from GitHub Actions, with whoever may bypass `main`'s ruleset copied from it. It lets the branch be created without the status, because the first reset creates it. The group refs are not in a ruleset in either lane: the driver creates and deletes them. Then the first reset creates `lab`.
+
+- **One public site.** A repository has one Pages site, and it is the main lane's production. That is why the lab lane's production is a mock: what it shows is that the validated build, stamped, serves the right commit and passes the smoke and e2e tests; it does not show a deploy, an edge, or a rollback of one.
+- **One identity.** Every workflow in a repository is the same GitHub app. The lab lane is separate by refs, by status name and by code that refuses, not by identity. A drain started on `lab` executes `lab`'s copy of the driver with the same token as `main`'s; a changed copy that dropped the refusals could set `queue` on a commit and push `main`. The main lane would find `main` moved and halt, which is detection, not prevention. Only an identity of the queue's own, or GitHub's merge queue, closes this (section 6). Until then a change to `queue/` is reviewed before it lands on `lab` too: it is high risk in either lane.
+- **One staging environment**, shared. The two lanes' validations take turns; a long scenario in the lab lane can make a group of the main lane wait for staging, never for the queue.
+- **The mock's state is a record of runs**, not something served. Anyone who can start `61-env-lab.yml` can change what the lab lane believes its production serves; the lane then halts for drift, and a reset repairs it.
+- **Not run yet on GitHub.** The lab lane is tested against the stand-in. The workflows changed for it run only from `main`, so their first run is after they land.

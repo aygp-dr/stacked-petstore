@@ -1,0 +1,241 @@
+# Stage 61, the lab lane's production: a mock of stage 60. It deploys nowhere. The public
+# site, the `github-pages` environment, `main` and the `production` tag belong to the main
+# lane, and this workflow can reach none of them: it holds no write permission and no
+# permission on Pages (queue/lint-workflows.mjs fails the build if that changes).
+#
+# What it keeps of stage 60 is everything the queue depends on: the same three modes, each
+# refusing any commit but the one it is for; the build staging validated, taken by run id and
+# checked by digest; the production stamp; a group deployed only when GitHub's own record says
+# one green staging run of the lab lane vouches for exactly that commit; and a verify step
+# that reads the commit, the run and the attempt back from what is served, then runs the
+# commit's own smoke test and the e2e tests. "Served" here is the stamped build on loopback
+# inside the runner. What the lab lane's production serves afterwards is, by definition, the
+# commit of the last run of this workflow whose deploy job succeeded: the driver reads that
+# from GitHub's record of these runs (queue/forge-github.mjs, mockServing).
+#
+#   mode group     the lab lane's queue: a validated group head of the lab lane
+#   mode rollback  the lab lane's queue: the commit the `lab/production` tag names
+#   mode sync      a person: the head of `lab`, before clearing a halt of the lab lane
+#
+# The scripts that decide and stamp are the copy on the branch this run was started on, not
+# the copy in the commit being deployed. A drain on main starts this on main; a drain on
+# `lab` starts it on `lab`, which is how a changed copy of this file is exercised.
+name: 61 lab production
+run-name: lab deploy ${{ inputs.mode }} ${{ inputs.sha }} ${{ inputs.nonce }}
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: the commit to deploy to the mock
+        required: true
+      mode:
+        description: group (a validated group head of the lab lane), rollback (the lab/production tag), or sync (lab's head)
+        required: true
+        type: choice
+        options: [group, rollback, sync]
+      artifact_run:
+        description: id of the staging run whose build is deployed (required for group)
+        required: false
+      artifact_attempt:
+        description: the attempt of that run the queue read (required for group)
+        required: false
+      digest:
+        description: digest of that build, as the staging run reported it
+        required: false
+      nonce:
+        description: set by the queue driver so it can find this run
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: lab-production
+  cancel-in-progress: false
+env:
+  SHA: ${{ inputs.sha }}
+  MODE: ${{ inputs.mode }}
+  ARTIFACT_RUN: ${{ inputs.artifact_run }}
+  ARTIFACT_ATTEMPT: ${{ inputs.artifact_attempt }}
+  DIGEST: ${{ inputs.digest }}
+  BASE: /stacked-petstore/
+  PORT: "4173"
+jobs:
+  build:
+    name: lab production / build
+    # Only the two branches whose copy of the queue may drive the lab lane.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/lab'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read   # the commit, the group refs, the log, the trees
+      actions: read    # the staging run and its build
+      checks: read     # the check runs that run reported on the commit
+    steps:
+      - name: this branch, for the scripts this job trusts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+      - name: keep this branch's copy of what decides and what stamps
+        run: |
+          mkdir -p "$RUNNER_TEMP/trusted/queue"
+          cp stamp.mjs faults.mjs "$RUNNER_TEMP/trusted/"
+          cp queue/attest.mjs queue/names.mjs queue/digest.mjs queue/lanes.mjs "$RUNNER_TEMP/trusted/queue/"
+      - name: the commit to deploy
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - name: this commit is what the mode is for
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STARTED_BY: ${{ github.triggering_actor }}
+          MAY_SYNC: ${{ vars.QUEUE_LAB_CLEAR_PERMISSION || 'write' }}
+        run: |
+          at() { gh api "repos/$GITHUB_REPOSITORY/git/ref/$1" -q .object.sha 2>/dev/null || true; }
+          case "$MODE" in
+            group)
+              [ -n "$ARTIFACT_RUN" ] && [ -n "$ARTIFACT_ATTEMPT" ] && [ -n "$DIGEST" ] || { echo "::error::mode group needs artifact_run, artifact_attempt and digest"; exit 1; }
+              [ "$GITHUB_RUN_ATTEMPT" = 1 ] || { echo "::error::a group deploy is never re-run (this is attempt $GITHUB_RUN_ATTEMPT): the queue starts a new run"; exit 1; }
+              node "$RUNNER_TEMP/trusted/queue/attest.mjs" --lane lab --sha "$SHA" --run "$ARTIFACT_RUN" --attempt "$ARTIFACT_ATTEMPT" \
+                || { echo "::error::$SHA is not vouched for by staging run $ARTIFACT_RUN, attempt $ARTIFACT_ATTEMPT, in the lab lane; see the findings above"; exit 1; }
+              ;;
+            rollback)
+              [ "$(at tags/lab/production)" = "$SHA" ] || { echo "::error::rollback deploys the lab/production tag ($(at tags/lab/production)), not $SHA"; exit 1; }
+              ;;
+            sync)
+              [ "$(at heads/lab)" = "$SHA" ] || { echo "::error::sync deploys lab's head ($(at heads/lab)), not $SHA"; exit 1; }
+              role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$STARTED_BY/permission" -q .role_name 2>/dev/null || echo none)
+              rank() { case "$1" in admin) echo 5 ;; maintain) echo 4 ;; write) echo 3 ;; triage) echo 2 ;; read) echo 1 ;; *) echo 0 ;; esac; }
+              [ "$(rank "$MAY_SYNC")" -gt 0 ] || { echo "::error::QUEUE_LAB_CLEAR_PERMISSION must be one of read, triage, write, maintain, admin"; exit 1; }
+              [ "$(rank "$role")" -ge "$(rank "$MAY_SYNC")" ] || { echo "::error::$STARTED_BY has the $role role; a sync of the lab lane needs $MAY_SYNC"; exit 1; }
+              ;;
+            *) echo "::error::unknown mode $MODE"; exit 1 ;;
+          esac
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: the build staging validated
+        id: stored
+        if: inputs.artifact_run != ''
+        # A rollback may find its build expired; it rebuilds below and the digest still has to match.
+        continue-on-error: ${{ inputs.mode != 'group' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: site
+          path: dist
+          run-id: ${{ inputs.artifact_run }}
+          github-token: ${{ github.token }}
+      - name: no stored build, so build this commit through the gate (rollback and sync only)
+        if: steps.stored.outcome != 'success'
+        run: |
+          [ "$MODE" != group ] || { echo "::error::a group is deployed from its validated build, never rebuilt"; exit 1; }
+          rm -rf dist
+          npm ci
+          npx playwright install --with-deps chromium
+          node gate.mjs
+        env:
+          BUILD_SHA: ${{ inputs.sha }}
+      - name: it is the build that was validated
+        if: inputs.digest != ''
+        run: node "$RUNNER_TEMP/trusted/queue/digest.mjs" dist "$DIGEST"
+      - name: the production stamp, by this branch's copy of the script
+        run: node "$RUNNER_TEMP/trusted/stamp.mjs"
+        env:
+          BUILD_SHA: ${{ inputs.sha }}
+          DEPLOY: "1"
+          DEPLOY_RUN: ${{ github.run_id }}
+          DEPLOY_ATTEMPT: ${{ github.run_attempt }}
+      - name: the stamped build, for the jobs after this one
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lab-site
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error
+  deploy:
+    name: lab production / deploy
+    # The mock's deploy. Nothing leaves GitHub: this job is the point after which the lab
+    # lane's production counts as serving this build, verified or not, as a real deploy would.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lab-site
+          path: dist
+      - name: what the lab lane's production serves from here on
+        run: |
+          test -f dist/version.json || { echo "::error::the stamped build has no version.json"; exit 1; }
+          echo "the lab lane's mock production now holds the build stamped $(jq -c . dist/version.json), for \`$SHA\` ($MODE)" >> "$GITHUB_STEP_SUMMARY"
+  verify:
+    name: lab production / verify
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      URL: http://127.0.0.1:4173/stacked-petstore/
+    steps:
+      - name: this branch, for the server this job trusts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.ref_name }}
+          persist-credentials: false
+      - name: keep this branch's copy of the server
+        run: |
+          mkdir -p "$RUNNER_TEMP/trusted"
+          cp serve.mjs "$RUNNER_TEMP/trusted/"
+      - name: the commit, for its own smoke test and e2e tests
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lab-site
+          path: dist
+      - name: serve the stamped build on loopback, as the mock production
+        run: |
+          OUT=dist nohup node "$RUNNER_TEMP/trusted/serve.mjs" > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for try in $(seq 1 20); do
+            curl -fsS "${URL}health.json" > /dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/serve.log"
+          echo "::error::the mock production did not start on $URL"
+          exit 1
+      - name: it serves this commit, from this run and attempt
+        # Asked by this workflow, which is the branch's copy; the commit's own smoke test comes after.
+        run: |
+          want="$SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+          served=$(curl -fsS "${URL}version.json" | jq -r '"\(.sha) \(.deploy.run_id) \(.deploy.run_attempt)"' 2>/dev/null || echo unreadable)
+          [ "$served" = "$want" ] && { echo "served: $served"; exit 0; }
+          echo "::error::the mock production serves ($served), expected ($want): commit, run id, run attempt"
+          exit 1
+      - name: the commit's own smoke test
+        run: node smoke.mjs "$URL" "$SHA"
+        env:
+          TRIES: "1"
+      - name: e2e against the mock production
+        run: npx playwright test
+        env:
+          E2E_URL: http://127.0.0.1:4173/stacked-petstore/
+          BUILD_SHA: ${{ inputs.sha }}
+      - name: what this run proves
+        run: |
+          case "$MODE" in
+            group) echo "the lab lane's mock production serves \`$SHA\`, verified. It is not on \`lab\` yet: the queue lands it, and moves the \`lab/production\` tag with it." ;;
+            rollback) echo "the lab lane's mock production is back on \`$SHA\`, the \`lab/production\` tag, verified." ;;
+            sync) echo "the lab lane's mock production serves lab's head \`$SHA\`, verified. Clear the lab lane to move its tag: \`gh workflow run 41-queue-drain.yml --ref main -f lane=lab -f action=clear -f reason=...\`" ;;
+          esac >> "$GITHUB_STEP_SUMMARY"

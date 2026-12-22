@@ -1,12 +1,17 @@
 // A scratch estate for the local tests: a bare repository standing in for GitHub, an
 // author's clone, the driver's clone, and the fake forge. Everything lives under one
 // directory, which must be outside any git checkout.
+//
+// The estate has every lane's branch and production tag (queue/lanes.mjs), and is about one
+// of them: QUEUE_LANE, or the main lane. main(), tag(), records() and the rest speak of that
+// lane, so a test case reads the same whichever lane it is run in.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { Git, REFS } from './git.mjs';
+import { Git } from './git.mjs';
 import { Driver, config } from './driver.mjs';
+import { LANES, laneNamed, otherLanes } from './lanes.mjs';
 import { FakeForge, readRef } from './forge-fake.mjs';
 
 // No global or system git configuration, fixed identities: the same hashes for anyone.
@@ -28,7 +33,9 @@ export function workDir() {
 const LAB_CHECKS = { REQUIRED_CHECKS: 'gate,selftest', IGNORED_CHECKS: 'queue-kick,risk' };
 
 export class Lab {
-  constructor(work, name, { fault = '' } = {}) {
+  constructor(work, name, { fault = '', lane = laneNamed(process.env.QUEUE_LANE) } = {}) {
+    this.lane = lane;
+    this.other = otherLanes(lane)[0];
     this.root = path.join(work, name);
     fs.rmSync(this.root, { recursive: true, force: true });
     fs.mkdirSync(this.root, { recursive: true });
@@ -43,15 +50,23 @@ export class Lab {
     this.write({ 'a.txt': 'one\ntwo\nthree\n', 'b.txt': 'b\n' });
     this.author(['add', '-A']);
     this.author(['commit', '-q', '-m', 'm0: base']);
-    this.author(['push', '-q', 'origin', 'HEAD:refs/heads/main', 'HEAD:refs/tags/production'], { FAKE_ADMIN_BYPASS: '1' });
+    // Every lane starts on the same commit, each with its own branch and production tag.
+    this.author(['push', '-q', 'origin', ...Object.values(LANES).flatMap((each) => [`HEAD:${each.refs.branch}`, `HEAD:${each.refs.production}`])], { FAKE_ADMIN_BYPASS: '1' });
     this.sh(this.root, ['clone', '-q', this.origin, 'driver']);
-    this.forge = new FakeForge(this.origin);
-    this.forge.production.serving = this.main();
+    this.forge = new FakeForge(this.origin, lane);
+    for (const each of Object.values(LANES)) this.forge.productions[each.name].serving = this.ref(each.refs.branch);
     this.seenRecords = [];
+    this.otherRefs = this.snapshot(this.other);
   }
 
   // The owner's first act on a new estate: tell the queue that main, as deployed, is its baseline.
   async ready() { await this.driver({ fault: '' }).clear('test estate: main is deployed and verified', 'owner'); return this; }
+
+  // Every ref a lane owns, as the remote holds them now: to show that a run of another lane moved none.
+  snapshot(lane = this.other) {
+    const { branch, production, log, halt } = lane.refs;
+    return { branch: this.ref(branch), production: this.ref(production), log: this.ref(log), halt: this.ref(halt), groups: this.groupRefs(lane), serving: this.forge.productions[lane.name].serving };
+  }
 
   static async make(work, name, options) { return new Lab(work, name, options).ready(); }
 
@@ -76,9 +91,10 @@ export class Lab {
 
   ref(name) { return readRef(this.origin, name); }
 
-  main() { return this.ref(REFS.main); }
+  // The head of the lane's branch (`main`, in the main lane), and its production tag.
+  main() { return this.ref(this.lane.refs.branch); }
 
-  tag() { return this.ref(REFS.production); }
+  tag() { return this.ref(this.lane.refs.production); }
 
   tree(commit) { return this.remote(['rev-parse', `${commit}^{tree}`]); }
 
@@ -86,10 +102,11 @@ export class Lab {
 
   read(commit, file) { return this.remote(['show', `${commit}:${file}`]); }
 
-  // A branch with one commit, from main as it is now (or from `from`), pushed as its author would.
-  change(ref, files, { from, message } = {}) {
-    this.author(['fetch', '-q', 'origin', '+refs/heads/main:refs/remotes/origin/main']);
-    this.author(['checkout', '-q', '-B', ref, from || 'origin/main']);
+  // A branch with one commit, from the lane's branch as it is now (or from `from`, or from
+  // another lane's branch, `base`), pushed as its author would.
+  change(ref, files, { from, message, base = this.lane.branch } = {}) {
+    this.author(['fetch', '-q', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`]);
+    this.author(['checkout', '-q', '-B', ref, from || `origin/${base}`]);
     this.write(files);
     this.author(['add', '-A']);
     this.author(['commit', '-q', '-m', message || `${ref}: change`]);
@@ -112,7 +129,7 @@ export class Lab {
   mergeMain(ref, files) {
     this.author(['fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
     this.author(['checkout', '-q', '-B', ref, `origin/${ref}`]);
-    spawnSync('git', ['merge', '-q', '--no-edit', 'origin/main'], { cwd: this.authorDir, env: GIT_ENV });
+    spawnSync('git', ['merge', '-q', '--no-edit', `origin/${this.lane.branch}`], { cwd: this.authorDir, env: GIT_ENV });
     this.write(files);
     this.author(['add', '-A']);
     this.author(['commit', '-q', '--allow-empty', '-m', `${ref}: merge main`]);
@@ -123,22 +140,22 @@ export class Lab {
   pr(title, files, options = {}) {
     const number = ++this.numbers;
     const ref = options.ref || `change-${number}`;
-    this.change(ref, files, { from: options.from, message: title });
+    this.change(ref, files, { from: options.from, message: title, base: options.base });
     this.forge.open({ number, title, ref, ...options });
     return number;
   }
 
   // Something other than the queue moves main: the owner's bypass, or a mistake.
-  outside(files, message = 'outside: not through the queue') {
-    this.change('outside', files, { message });
-    this.author(['push', '-q', 'origin', 'HEAD:refs/heads/main'], { FAKE_ADMIN_BYPASS: '1' });
+  outside(files, message = 'outside: not through the queue', { lane = this.lane } = {}) {
+    this.change('outside', files, { message, base: lane.branch });
+    this.author(['push', '-q', 'origin', `HEAD:${lane.refs.branch}`], { FAKE_ADMIN_BYPASS: '1' });
     this.author(['push', '-q', 'origin', ':refs/heads/outside']);
-    return this.main();
+    return this.ref(lane.refs.branch);
   }
 
-  driver({ env = {}, hooks = {}, fault } = {}) {
+  driver({ env = {}, hooks = {}, fault, lane = this.lane } = {}) {
     return new Driver({
-      git: new Git(this.driverDir, GIT_ENV), forge: this.forge, cfg: config({ ...LAB_CHECKS, ...env }), hooks,
+      git: new Git(this.driverDir, GIT_ENV, lane), forge: this.forge, cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane,
       fault: fault === undefined ? this.fault : fault, say: (line) => this.lines.push(line),
     });
   }
@@ -147,16 +164,16 @@ export class Lab {
   drive(options) { return this.driver(options).run(); }
 
   // The log as the remote holds it, read without a driver.
-  records() {
-    const tip = this.ref(REFS.log);
+  records(lane = this.lane) {
+    const tip = this.ref(lane.refs.log);
     if (!tip) return [];
     if (this.logAt?.tip !== tip) this.logAt = { tip, records: this.remote(['log', '--reverse', '--format=%B%x01', tip]).split('\x01').map((body) => body.trim()).filter(Boolean).map((body) => JSON.parse(body.slice(body.indexOf('\n\n') + 2))) };
     return this.logAt.records;
   }
 
-  kinds() { return this.records().map((r) => (r.reason && !['adopt', 'clear', 'breaker-clear'].includes(r.kind) ? `${r.kind}:${r.reason}` : r.kind)); }
+  kinds() { return this.records().map((r) => (r.reason && !['adopt', 'clear', 'breaker-clear', 'reset'].includes(r.kind) ? `${r.kind}:${r.reason}` : r.kind)); }
 
-  groupRefs() { return this.remote(['for-each-ref', '--format=%(refname)', 'refs/heads/queue/']).split('\n').filter(Boolean); }
+  groupRefs(lane = this.lane) { return this.remote(['for-each-ref', '--format=%(refname)', 'refs/heads/queue/']).split('\n').filter((name) => name.startsWith(lane.refs.groupPrefix)); }
 
   labels(number) { return this.forge.prs.get(number).labels; }
 

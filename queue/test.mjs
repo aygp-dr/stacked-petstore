@@ -5,16 +5,23 @@
 //   node queue/test.mjs            every case
 //   node queue/test.mjs T03 T07    some cases
 //   QUEUE_FAULT=no-rollback node queue/test.mjs    with a fault planted in the driver: must FAIL
+//   QUEUE_LANE=lab node queue/test.mjs             the same cases, in the lab lane (queue/lanes.mjs)
+//
+// A case says `main` and `the production tag` for the branch and tag of the lane it runs in.
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Lab, workDir } from './lab.mjs';
 import { config, LABEL } from './driver.mjs';
-import { REFS } from './git.mjs';
+import { laneNamed, otherLanes } from './lanes.mjs';
 import { localScenario, plan } from './scenario.mjs';
 
 const WORK = workDir();
 const FAULT = process.env.QUEUE_FAULT || '';
+const LANE = laneNamed(process.env.QUEUE_LANE);   // the lane every case runs in
+const OTHER = otherLanes(LANE)[0];                // and the one it must leave alone
+const REFS = LANE.refs;
+const BRANCH = LANE.branch;                       // `main`, in the main lane
 const only = process.argv.slice(2);
 const cases = [];
 const test = (id, title, run) => cases.push({ id, title, run });
@@ -34,11 +41,11 @@ function invariants(t, lab, expect = {}) {
   const records = lab.records();
   const halted = lab.ref(REFS.halt) !== null;
   t.check('I1 main and the production tag hold the same tree', expect.outside ? lab.tree(main) !== lab.tree(tag) : lab.tree(main) === lab.tree(tag), `main ${main}, production ${tag}`);
-  for (const landed of records.filter((r) => r.kind === 'landed')) {
-    t.check(`I2 record ${landed.seq}: the landed commit is the one staging validated`, lab.forge.calls.validate.some((call) => call.ok && call.sha === landed.group_head) && landed.main === landed.group_head);
-    t.check(`I2 record ${landed.seq}: production served that commit before it landed`, lab.forge.calls.deploy.some((call) => call.ok && call.mode === 'group' && call.sha === landed.group_head));
+  for (const landed of records.filter((r) => ['landed', 'reset'].includes(r.kind))) {
+    t.check(`I2 record ${landed.seq}: the landed commit is the one staging validated`, lab.forge.calls.validate.some((call) => call.ok && call.sha === landed.group_head && call.lane === LANE.name) && landed.main === landed.group_head);
+    t.check(`I2 record ${landed.seq}: production served that commit before it landed`, lab.forge.calls.deploy.some((call) => call.ok && call.mode === 'group' && call.sha === landed.group_head && call.lane === LANE.name));
   }
-  const baseline = [...records].reverse().find((r) => ['landed', 'clear'].includes(r.kind));
+  const baseline = [...records].reverse().find((r) => ['landed', 'clear', 'reset'].includes(r.kind));
   t.check('I3 main is where the queue last left it', expect.outside ? baseline?.main !== main && halted : baseline?.main === main, `main ${main}, last record ${baseline?.main}`);
   if (expect.servingUnknown) t.check('I4 exception: production is in a state nobody verified, and the queue is halted for it', lab.forge.production.serving !== tag && halted);
   else t.check('I4 production serves the commit the production tag names', lab.forge.production.serving === tag, `serving ${lab.forge.production.serving}, production tag ${tag}`);
@@ -50,11 +57,14 @@ function invariants(t, lab, expect = {}) {
     const merged = lab.forge.state(pr.number) === 'merged';
     t.check(`I7 #${pr.number}: labelled landed exactly when it is on main`, merged === pr.labels.includes(LABEL.landed), `merged ${merged}, labels ${pr.labels}`);
     t.check(`I7 #${pr.number}: one outcome at most`, pr.labels.filter((l) => [LABEL.landed, LABEL.conflict, LABEL.ejected, LABEL.needsOwner].includes(l)).length <= 1, `${pr.labels}`);
-    if (merged) t.check(`I7 #${pr.number}: a landing is in the log`, records.some((r) => r.kind === 'landed' && r.prs.some((p) => p.number === pr.number && p.head === pr.head)));
+    // A pull request is in the log of the lane its base branch belongs to.
+    if (merged) t.check(`I7 #${pr.number}: a landing is in the log`, (pr.base === BRANCH ? records : lab.records(OTHER)).some((r) => r.kind === 'landed' && r.prs.some((p) => p.number === pr.number && p.head === pr.head)));
   }
   t.check('I8 halted exactly when the case says so', halted === Boolean(expect.halted), `halt ref ${halted ? 'present' : 'absent'}`);
   if (halted) t.check('I8 the halt is a record in the log', records.some((r) => r.kind === 'halt' && r.reason === expect.halted), `wanted ${expect.halted}, log has ${records.filter((r) => r.kind === 'halt').map((r) => r.reason)}`);
   if (!halted) t.equal('no group ref is left behind', lab.groupRefs(), []);
+  // Lanes: whatever this lane's runs did, the other lane's branch, tag, log, halt, group refs and production are where they were.
+  t.equal(`the ${OTHER.name} lane was not touched`, lab.snapshot(OTHER), lab.otherRefs);
 }
 
 const file = (name) => ({ [`files/${name}.txt`]: `${name}\n` });
@@ -78,7 +88,7 @@ test('T01', 'four clean changes: one group, one validation, one deploy, all land
   t.check('each commit names its pull request and head', lab.remote(['log', '-1', '--format=%B', lab.main()]).includes(`Queue-PR: 4\nQueue-Head: ${lab.forge.prs.get(4).head}`));
   for (const n of [1, 2, 3, 4]) {
     t.equal(`#${n} is merged and says so`, [lab.forge.state(n), lab.labels(n)], ['merged', [LABEL.landed]]);
-    t.check(`#${n} is told where it landed`, lab.comments(n).includes(`\`main\` is now \`${lab.main()}\``));
+    t.check(`#${n} is told where it landed`, lab.comments(n).includes(`\`${BRANCH}\` is now \`${lab.main()}\``));
   }
   invariants(t, lab);
 });
@@ -409,18 +419,18 @@ test('T19', 'two changes that pass alone and fail together: the group is split a
 
 test('T20', 'the remote refuses the landing push: production is put back and the queue halts with the refusal text', async (t, lab) => {
   lab.pr('feat: one', file('one'));
-  lab.forge.dropStatus = 'queue';
+  lab.forge.dropStatus = LANE.status;
   const before = lab.main();
   const result = await lab.drive();
   t.equal('halted: landing refused', [result.state, result.reason], ['halted', 'landing-refused']);
-  t.check('the halt carries what the remote said', lab.records().at(-1).detail.includes('Required status check "queue" is expected'), lab.records().at(-1).detail);
+  t.check('the halt carries what the remote said', lab.records().at(-1).detail.includes(`Required status check "${LANE.status}" is expected`), lab.records().at(-1).detail);
   t.equal('main did not move and production is back', [lab.main(), lab.deploys()], [before, ['group:ok', 'rollback:ok']]);
   t.equal('the pull request is still queued', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
-  t.equal('the group head is told it did not land', lab.forge.calls.status.filter((c) => c.context === 'queue').map((c) => c.state), ['success', 'failure']);
+  t.equal('the group head is told it did not land', lab.forge.calls.status.filter((c) => c.context === LANE.status).map((c) => c.state), ['success', 'failure']);
   invariants(t, lab, { halted: 'landing-refused' });
   const direct = lab.change('direct', file('direct'));
   let pushRefused = '';
-  try { lab.author(['push', 'origin', `${direct}:refs/heads/main`]); } catch (error) { pushRefused = error.message; }
+  try { lab.author(['push', 'origin', `${direct}:${REFS.branch}`]); } catch (error) { pushRefused = error.message; }
   t.check('and nobody can push main past the queue', pushRefused.includes('Required status check') && lab.main() === before, pushRefused);
 });
 
@@ -459,7 +469,7 @@ test('T22', 'refusals: no baseline, and a deleted log, halt; MERGE_AFTER=staging
   invariants(t, bare);
   // Someone deletes the log: the queue must not take that for a first run.
   lab.pr('feat: one', file('one'));
-  lab.author(['push', '-q', 'origin', ':refs/queue/log']);
+  lab.author(['push', '-q', 'origin', `:${REFS.log}`]);
   const after = await lab.drive();
   t.equal('a deleted log halts the queue', [after.state, after.reason, lab.validations()], ['halted', 'no-baseline', []]);
   refused = '';
@@ -487,13 +497,15 @@ test('T23', 'a seeded plan of 12 changes (80% clean, 20% faulty) and a pair that
 test('T24', 'a branch that carries another open pull request is refused; so is one whose merge into the group changes the queue itself', async (t, lab) => {
   lab.pr('feat: the one underneath, not queued', file('under'), { labels: [] });
   lab.pr('feat: built on top of it', file('over'), { from: 'change-1' });
-  lab.pr('feat: touches the queue', { 'queue/driver.mjs': '// changed\n' });
+  // The last path a lane refuses: queue/ in the main lane. (The lab lane takes the queue's own code; T33.)
+  const guarded = `${LANE.protectedPaths.at(-1)}driver.mjs`;
+  lab.pr('feat: touches the queue', { [guarded]: '// changed\n' });
   lab.pr('feat: ordinary', file('ordinary'));
   await lab.drive();
   t.equal('only the ordinary change is validated', lab.validations(), ['4']);
   t.equal('the stacked one is refused and told which pull request it carries', [lab.labels(2), lab.comments(2).includes('contains #1')], [[LABEL.ejected], true]);
   t.equal('the one underneath is not landed behind its back', [lab.forge.state(1), lab.labels(1)], ['open', []]);
-  t.equal('a change to queue/ is for the owner', [lab.labels(3), lab.comments(3).includes('`queue/driver.mjs`')], [[LABEL.needsOwner], true]);
+  t.equal('a change to queue/ is for the owner', [lab.labels(3), lab.comments(3).includes(`\`${guarded}\``)], [[LABEL.needsOwner], true]);
   invariants(t, lab);
 });
 
@@ -557,15 +569,158 @@ test('T28', 'the group head carries a `queue` status the queue did not set: prod
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   // While production is being verified, something else marks the commit as passed by the queue.
-  lab.forge.hooks.onDeploy = ({ sha, mode }) => { if (mode === 'group') { lab.forge.hooks.onDeploy = null; lab.forge.plantStatus(sha, 'queue'); } };
+  lab.forge.hooks.onDeploy = ({ sha, mode }) => { if (mode === 'group') { lab.forge.hooks.onDeploy = null; lab.forge.plantStatus(sha, LANE.status); } };
   const result = await lab.drive();
   t.equal('the run halts and says why', [result.state, result.reason], ['halted', 'foreign-status']);
   t.equal('production served the group, then went back', lab.deploys(), ['group:ok', 'rollback:ok']);
   t.equal('main did not move', lab.main(), before);
   t.check('nothing landed', !lab.kinds().includes('landed'), lab.kinds().join(' '));
-  t.check('the queue never set its own status on that commit', !lab.forge.calls.status.some((call) => call.context === 'queue' && call.state === 'success'));
+  t.check('the queue never set its own status on that commit', !lab.forge.calls.status.some((call) => call.context === LANE.status && call.state === 'success'));
   t.equal('the change stays queued and open: nothing is blamed on it', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
   invariants(t, lab, { halted: 'foreign-status' });
+});
+
+test('T29', 'lanes: a run moves only its own lane\'s branch, tag and log, and deploys only to its own lane\'s production', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  const before = lab.main();
+  const result = await lab.drive();
+  t.equal('the run ends idle', result.state, 'idle');
+  t.equal('both land, on this lane\'s branch', [1, 2].map((n) => [lab.forge.state(n), lab.labels(n)]), [['merged', [LABEL.landed]], ['merged', [LABEL.landed]]]);
+  t.check('this lane\'s branch and tag moved together', lab.main() !== before && lab.tag() === lab.main());
+  t.equal('the landing is in this lane\'s log, and names the lane unless it is main', [lab.kinds(), lab.records().at(-1).lane], [['clear', 'intent', 'landed'], LANE.name === 'main' ? undefined : LANE.name]);
+  t.equal('staging validated a group ref of this lane', lab.forge.calls.validate.map((call) => [call.lane, call.ref.startsWith(REFS.groupPrefix)]), [[LANE.name, true]]);
+  t.equal('every deploy went to this lane\'s production', lab.forge.calls.deploy.map((call) => call.lane), [LANE.name]);
+  t.equal('the only status set is this lane\'s, on the landed commit', lab.forge.calls.status.filter((call) => ![`gate`, `selftest`].includes(call.context)).map((call) => [call.context, call.sha]), [[LANE.status, lab.main()]]);
+  t.check('the other lane\'s branch does not have the changes', !lab.has(lab.ref(OTHER.refs.branch), 'files/one.txt'));
+  t.equal('the other lane\'s production serves what it served', lab.forge.productions[OTHER.name].serving, lab.otherRefs.serving);
+  invariants(t, lab);
+});
+
+test('T30', 'lanes: a pull request belongs to the queue of its base branch; each lane\'s run takes its own and leaves the other\'s alone', async (t, lab) => {
+  const mine = lab.pr('feat: for this lane', file('mine'));
+  const theirs = lab.pr('feat: for the other lane', file('theirs'), { base: OTHER.branch });
+  await lab.drive();
+  t.equal('this lane validates only its own', lab.validations(), [String(mine)]);
+  t.equal('its own lands', [lab.forge.state(mine), lab.labels(mine)], ['merged', [LABEL.landed]]);
+  t.equal('the other lane\'s is untouched: open, still labelled, no comment', [lab.forge.state(theirs), lab.labels(theirs), lab.comments(theirs)], ['open', ['queue'], '']);
+  t.check('nothing of it is on this lane\'s branch', !lab.has(lab.main(), 'files/theirs.txt'));
+  invariants(t, lab);
+  // The other lane's own run: its first baseline, then its queue.
+  const own = lab.snapshot(LANE);
+  await lab.driver({ lane: OTHER, fault: '' }).clear('test estate: the other lane is deployed and verified', 'owner');
+  const result = await lab.driver({ lane: OTHER }).run();
+  t.equal('the other lane\'s run ends idle', result.state, 'idle');
+  t.equal('and lands its pull request on its own branch', [lab.forge.state(theirs), lab.labels(theirs), lab.has(lab.ref(OTHER.refs.branch), 'files/theirs.txt')], ['merged', [LABEL.landed], true]);
+  t.equal('its log has its landing', lab.records(OTHER).map((r) => r.kind), ['clear', 'intent', 'landed']);
+  t.check('it took nothing of this lane\'s', !lab.has(lab.ref(OTHER.refs.branch), 'files/mine.txt'));
+  t.equal('and moved nothing of this lane\'s', lab.snapshot(LANE), own);
+  t.equal('each lane deployed to its own production', lab.forge.calls.deploy.map((call) => call.lane), [LANE.name, OTHER.name]);
+  lab.otherRefs = lab.snapshot(OTHER);   // the other lane moved on purpose; from here it must stay put again
+  invariants(t, lab);
+});
+
+test('T31', 'lanes: a group ref is under its own lane\'s prefix; another lane\'s group ref is not this lane\'s to sweep', async (t, lab) => {
+  // A group ref the other lane left behind: a run of that lane sweeps it, a run of this one must not.
+  const stale = `${OTHER.refs.groupPrefix}${lab.main().slice(0, 12)}`;
+  lab.author(['push', '-q', 'origin', `${lab.main()}:${stale}`]);
+  lab.otherRefs = lab.snapshot(OTHER);
+  lab.pr('feat: one', file('one'));
+  let during = [];
+  lab.forge.hooks.onValidate = () => { during = lab.groupRefs(); };
+  const result = await lab.drive();
+  t.equal('the run ends idle and the change lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  t.equal('while staging ran there was one group ref, under this lane\'s prefix', during.map((name) => name.startsWith(REFS.groupPrefix)), [true]);
+  t.equal('staging was asked to validate that ref', lab.forge.calls.validate.map((call) => call.ref), during);
+  t.equal('the other lane\'s group ref is still there', lab.groupRefs(OTHER), [stale]);
+  invariants(t, lab);
+  // And the other lane's own run does sweep it.
+  await lab.driver({ lane: OTHER, fault: '' }).clear('test estate: the other lane is deployed and verified', 'owner');
+  await lab.driver({ lane: OTHER, fault: '' }).run();
+  t.equal('the other lane\'s run sweeps its own stale group ref', lab.groupRefs(OTHER), []);
+});
+
+test('T32', 'reset: the lab lane takes main\'s tree again, as a validated and deployed commit that rewrites nothing; the main lane is never reset', async (t, lab) => {
+  let refused = '';
+  if (!LANE.resetsTo) {
+    lab.pr('feat: one', file('one'));
+    await lab.drive();
+    const before = lab.snapshot(LANE);
+    await lab.driver().reset('try it', 'owner').catch((error) => { refused = error.message; });
+    t.check('a lane that follows no other branch is not reset', refused.includes('not reset'), refused);
+    t.equal('and nothing moved', lab.snapshot(LANE), before);
+    invariants(t, lab);
+    return;
+  }
+  const SOURCE = laneNamed(LANE.resetsTo);
+  const source = () => lab.ref(SOURCE.refs.branch);
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'));
+  await lab.drive();
+  t.equal('two changes are on the lane', [1, 2].map((n) => lab.forge.state(n)), ['merged', 'merged']);
+  // Meanwhile the branch it follows moves on.
+  lab.outside({ 'files/source.txt': 'landed on the branch the lane follows\n' }, 'feat: landed elsewhere', { lane: SOURCE });
+  lab.forge.productions[SOURCE.name].serving = source();
+  lab.otherRefs = lab.snapshot(OTHER);
+  await lab.driver().reset('  ', 'owner').catch((error) => { refused = error.message; });
+  t.check('a reset without a reason is refused', refused.includes('reason'), refused);
+  const old = lab.main();
+  const record = await lab.driver().reset('scenario finished', 'owner');
+  t.equal('the reset is a record with its reason, its actor and the commit it followed', [record.kind, record.reason, record.actor, record.source, record.main], ['reset', 'scenario finished', 'owner', source(), lab.main()]);
+  t.check('the lane holds the tree of the branch it follows', lab.tree(lab.main()) === lab.tree(source()) && !lab.has(lab.main(), 'files/one.txt') && lab.has(lab.main(), 'files/source.txt'));
+  t.equal('nothing was rewritten: one commit, on top of the lane, with that branch as its second parent', lab.remote(['rev-list', '--parents', '-1', lab.main()]).split(' '), [lab.main(), old, source()]);
+  t.check('the production tag moved with it', lab.tag() === lab.main());
+  t.equal('it was validated on staging as a group of nobody, and deployed', [lab.validations().at(-1), lab.forge.calls.validate.at(-1).sha, lab.deploys().at(-1), lab.forge.calls.deploy.at(-1).sha], ['', lab.main(), 'group:ok', lab.main()]);
+  t.equal('the log: the two landed, then the intent and the reset', lab.kinds().slice(-4), ['intent', 'landed', 'intent', 'reset']);
+  t.equal('what landed before is still merged', [1, 2].map((n) => lab.forge.state(n)), ['merged', 'merged']);
+  invariants(t, lab);
+  const again = await lab.driver().reset('nothing to do', 'owner');
+  t.equal('a second reset finds nothing to do and writes nothing', [again, lab.kinds().at(-1), lab.main()], [null, 'reset', record.main]);
+  // After a reset the queue works from the new baseline.
+  lab.pr('feat: three', file('three'));
+  await lab.drive();
+  t.equal('a change lands on the reset lane', [lab.forge.state(3), lab.has(lab.main(), 'files/three.txt')], ['merged', true]);
+  invariants(t, lab);
+  // A halted lane: the reset ends with branch, tag and production agreeing, so it lifts the halt and says which.
+  await lab.driver({ fault: '' }).halt('planted', 'set by the test').catch(() => {});
+  const lifted = await lab.driver().reset('start over', 'owner');
+  t.equal('a reset lifts a halt and records which', [lab.ref(REFS.halt), lifted.halted_for, lab.tree(lab.main()) === lab.tree(source())], [null, 'planted', true]);
+  invariants(t, lab);
+  // A reset commit that fails on staging moves nothing.
+  lab.pr('feat: four', file('four'));
+  await lab.drive();
+  lab.outside({ 'fault.json': '{"fault": "js-error"}\n' }, 'feat: broken where the lane follows', { lane: SOURCE });
+  lab.otherRefs = lab.snapshot(OTHER);
+  const held = lab.snapshot(LANE);
+  refused = '';
+  await lab.driver().reset('follow a broken branch', 'owner').catch((error) => { refused = error.message; });
+  t.check('a reset to a tree that fails staging is refused, with the stage', refused.includes('failed on staging at e2e'), refused);
+  t.equal('and nothing of the lane moved', lab.snapshot(LANE), held);
+  invariants(t, lab);
+  // A lane that has no branch yet: the reset creates it, at the commit it follows.
+  const fresh = new Lab(WORK, 'T32-fresh', { fault: FAULT });
+  fresh.author(['push', '-q', 'origin', `:${REFS.branch}`, `:${REFS.production}`], { FAKE_ADMIN_BYPASS: '1' });
+  fresh.forge.production.serving = null;
+  const idle = await fresh.drive();
+  t.equal('a lane with no branch is not an error and not a halt: there is nothing to do', [idle.state, fresh.kinds()], ['absent', []]);
+  const first = await fresh.driver().reset('create the lane', 'owner');
+  t.equal('the first reset creates the branch and the tag at the commit it follows', [fresh.main(), fresh.tag(), first.old_main, fresh.kinds()], [fresh.ref(SOURCE.refs.branch), fresh.ref(SOURCE.refs.branch), null, ['intent', 'reset']]);
+  fresh.pr('feat: first on the new lane', file('first'));
+  await fresh.drive();
+  t.equal('and the queue works on it', fresh.forge.state(1), 'merged');
+  invariants(t, fresh);
+});
+
+test('T33', 'lanes: which of the pipeline\'s own files a lane lands: none in the main lane; the queue\'s code, but no workflow, in the lab lane', async (t, lab) => {
+  lab.pr('feat: change the driver', { 'queue/driver.mjs': '// changed\n' });
+  lab.pr('ci: change a workflow', { '.github/workflows/ci.yml': 'name: ci\n' });
+  lab.pr('feat: ordinary', file('ordinary'));
+  await lab.drive();
+  const takesQueue = !LANE.protectedPaths.includes('queue/');
+  t.equal('what staging validated', lab.validations(), [takesQueue ? '1+3' : '3']);
+  t.equal('the change to queue/', [lab.forge.state(1), lab.labels(1)], takesQueue ? ['merged', [LABEL.landed]] : ['open', [LABEL.needsOwner]]);
+  t.equal('a workflow change is for the owner in every lane', [lab.forge.state(2), lab.labels(2), lab.comments(2).includes('`.github/workflows/ci.yml`')], ['open', [LABEL.needsOwner], true]);
+  invariants(t, lab);
 });
 
 // ---------------------------------------------------------------------------------------------

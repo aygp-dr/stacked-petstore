@@ -9,6 +9,10 @@
 // a workflow that runs on a pull request. A required check that nothing reports would never be
 // green; the queue would admit nothing, which is safe and silent.
 //
+// And only production may reach the public site: `pages: write` and the `github-pages`
+// environment belong to the main lane's production workflow. The lab lane's mock of it, and
+// everything else, must not be able to deploy there.
+//
 //   node queue/lint-workflows.mjs [DIR]     zero findings or exit 1
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,7 +21,8 @@ import { WORKFLOWS, CHECKS } from './names.mjs';
 
 const WRITER = WORKFLOWS.drain;   // the one workflow that may hold write permissions on the repository
 const GUARDED = ['contents', 'statuses', 'checks']; // can move main, the tag or the queue's refs, or report a required check
-const ONLY_BY_HAND = { [WORKFLOWS.drain]: ['schedule', 'workflow_dispatch'], [WORKFLOWS.production]: ['workflow_dispatch'] };
+const ONLY_BY_HAND = { [WORKFLOWS.drain]: ['schedule', 'workflow_dispatch'], [WORKFLOWS.production]: ['workflow_dispatch'], [WORKFLOWS.labProduction]: ['workflow_dispatch'] };
+const DEPLOYER = WORKFLOWS.production;   // the one workflow that may deploy the public site
 
 // The top-level keys of `on:`, without a YAML parser: enough for workflows written one key per line.
 function triggers(lines) {
@@ -47,7 +52,9 @@ export function lint(dir = '.github/workflows') {
       // Block style, flow style ({contents: write}) and quoted values all count.
       for (const granted of line.matchAll(/["']?\b([a-z-]+)["']?\s*:\s*["']?write\b/g)) {
         if (GUARDED.includes(granted[1]) && file !== WRITER) say(`${granted[1]}: write. Only ${WRITER} may hold it`);
+        if (granted[1] === 'pages' && file !== DEPLOYER) say(`pages: write. Only ${DEPLOYER} may deploy the public site`);
       }
+      if (/(?:^|[\s{,])(?:environment|name):\s*["']?github-pages\b/.test(line) && file !== DEPLOYER) say(`the github-pages environment. Only ${DEPLOYER} may deploy the public site`);
     }
     // A write permission at the top level reaches every job; it belongs to the one job that uses it.
     const top = lines.findIndex((line) => /^permissions:/.test(line));

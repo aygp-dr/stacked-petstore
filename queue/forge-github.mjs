@@ -1,6 +1,11 @@
 // GitHub, as the queue driver uses it: `gh` with the workflow token, nothing else.
 // The driver never takes anything from the event that started it; every fact is read
 // here, from the API, at the moment it is needed.
+//
+// One of these serves one lane (queue/lanes.mjs). The main lane's production is the public
+// site, deployed by 60-env-production.yml. The lab lane's is a mock: 61-env-lab.yml serves the
+// validated build on loopback in a runner and verifies it there, so "what production serves"
+// is read from GitHub's record of that workflow's runs, not from a URL.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,13 +14,17 @@ import { spawnSync } from 'node:child_process';
 import { LABEL } from './driver.mjs';
 import { WORKFLOWS } from './names.mjs';
 import { attest, ownStatus, runIdOf } from './attest.mjs';
+import { LANES } from './lanes.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ROLES = ['read', 'triage', 'write', 'maintain', 'admin'];
 
 export class GitHubForge {
-  constructor(env = process.env) {
+  constructor(env = process.env, lane = LANES.main) {
     this.env = env;
+    this.lane = lane;
+    // The branch this run is on: the copy of the workflows it starts others from.
+    this.ref = env.GITHUB_REF_NAME || 'main';
     this.repo = env.GITHUB_REPOSITORY || spawnSync('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'], { encoding: 'utf8' }).stdout.trim();
     if (!this.repo) throw new Error('GITHUB_REPOSITORY is not set, and `gh repo view` could not name the repository');
     const [owner, name] = this.repo.split('/');
@@ -98,14 +107,14 @@ export class GitHubForge {
 
   // Every status with this name on the commit, and whether a run of the queue set it. A status
   // carries no proof of which workflow posted it, only a link; the link is followed and checked.
-  async statuses(sha, context) {
+  async statuses(sha, context, lane = this.lane) {
     const runs = new Map();
     const runOf = (id) => {
       if (id && !runs.has(id)) { try { runs.set(id, this.get(`actions/runs/${id}`)); } catch { runs.set(id, null); } }
       return id ? runs.get(id) : null;
     };
     return this.pages(`commits/${sha}/statuses?per_page=100`).filter((status) => status.context === context)
-      .map((status) => ({ state: status.state, by: status.creator?.login || 'unknown', url: status.target_url || '', ours: ownStatus({ status, run: runOf(runIdOf(status.target_url)) }) }));
+      .map((status) => ({ state: status.state, by: status.creator?.login || 'unknown', url: status.target_url || '', ours: ownStatus({ status, run: runOf(runIdOf(status.target_url)), lane }) }));
   }
 
   async setStatus(sha, context, state, description) {
@@ -137,7 +146,7 @@ export class GitHubForge {
 
   // The staging workflow on the group ref: the gate (and the gate's selftest) on exactly that commit.
   // The run reports what it checked out and the digest of what it built; the driver compares.
-  async validate({ ref }) {
+  async validate({ ref, lane = this.lane }) {
     const branch = ref.replace(/^refs\/heads\//, '');
     const run = await this.runWorkflow(WORKFLOWS.staging, branch, {}, { minutes: 40 });
     // The platform running out of time is not a verdict on the change: fail this run of the queue instead.
@@ -158,18 +167,38 @@ export class GitHubForge {
     const checkRuns = this.pages(`commits/${run.head}/check-runs?filter=all&per_page=100`).flatMap((page) => page.check_runs || page);
     let groupHead = null;
     try { groupHead = this.get(`git/ref/heads/${branch}`).object.sha; } catch { groupHead = null; }
-    const unattested = attest({ run: run.record, checkRuns, sha: run.head, attempt: run.attempt, groupRefs: { [branch]: groupHead } });
+    const unattested = attest({ run: run.record, checkRuns, sha: run.head, attempt: run.attempt, groupRefs: { [branch]: groupHead }, lane });
     return { ok: true, run: run.id, attempt: run.attempt, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree, unattested };
   }
 
   // The production workflow: `group` takes the build that staging run made; `rollback` puts the production tag's commit back.
-  async deploy({ sha, mode, run, attempt, digest }) {
-    const result = await this.runWorkflow(WORKFLOWS.production, 'main', { sha, mode, artifact_run: run, artifact_attempt: attempt, digest }, { minutes: 40 });
+  // The main lane's is always main's copy. The lab lane's mock is started from the branch this run is on, so a
+  // drain running from `lab` exercises lab's copy of it.
+  async deploy({ sha, mode, run, attempt, digest, lane = this.lane }) {
+    const [file, ref] = lane.name === 'main' ? [WORKFLOWS.production, 'main'] : [WORKFLOWS.labProduction, this.ref];
+    const result = await this.runWorkflow(file, ref, { sha, mode, artifact_run: run, artifact_attempt: attempt, digest }, { minutes: 40 });
     return { ok: result.conclusion === 'success', run: result.id, attempt: result.attempt };
   }
 
+  // What the mock production serves: the commit of the last run of 61-env-lab.yml that got as far as deploying.
+  // A run names its commit in its title. One that deployed and then failed to verify leaves production on a
+  // build nobody vouches for; one that was refused before deploying changed nothing; one still going leaves it in doubt.
+  mockServing() {
+    const runs = this.get(`actions/workflows/${WORKFLOWS.labProduction}/runs?event=workflow_dispatch&per_page=30`).workflow_runs;
+    for (const run of runs) {
+      const sha = ((run.display_title || run.name || '').match(/\b[0-9a-f]{40}\b/) || [])[0];
+      if (!sha) continue;
+      if (run.status !== 'completed') return null;
+      if (run.conclusion === 'success') return sha;
+      const jobs = this.get(`actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=30`).jobs || [];
+      if (jobs.some((job) => job.name === 'lab production / deploy' && job.conclusion === 'success')) return `unverified-${sha}`;
+    }
+    return null;
+  }
+
   // What the public URL serves, read a few times because the edge can lag a deploy. null: could not tell.
-  async productionServing() {
+  async productionServing(lane = this.lane) {
+    if (lane.name !== 'main') return this.mockServing();
     const expected = spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/seen/tags/production^{commit}'], { encoding: 'utf8' }).stdout.trim();
     let served = null;
     for (let tries = 0; tries < 6; tries++) {
@@ -183,7 +212,9 @@ export class GitHubForge {
     return served;
   }
 
-  async continueLater() { this.gh(['workflow', 'run', WORKFLOWS.drain, '--repo', this.repo, '--ref', 'main']); }
+  async continueLater(lane = this.lane) {
+    this.gh(['workflow', 'run', WORKFLOWS.drain, '--repo', this.repo, ...(lane.name === 'main' ? ['--ref', 'main'] : ['--ref', this.ref, '-f', `lane=${lane.name}`])]);
+  }
 
   async wait(ms) { await sleep(ms); }
 
@@ -191,9 +222,11 @@ export class GitHubForge {
   actor() { return this.env.GITHUB_TRIGGERING_ACTOR || this.env.GITHUB_ACTOR || 'unknown'; }
 
   // Clearing a halt or the breaker is for whoever answers for production: admin by default.
-  async requireMayClear() {
-    const needed = this.env.QUEUE_CLEAR_PERMISSION || 'admin';
-    if (!ROLES.includes(needed)) throw new Error(`QUEUE_CLEAR_PERMISSION must be one of ${ROLES.join(', ')}`);
+  // The lab lane has no production to answer for; its clear and its reset ask for `write` unless told otherwise.
+  async requireMayClear(lane = this.lane) {
+    const { variable, fallback } = lane.clearPermission;
+    const needed = this.env[variable] || fallback;
+    if (!ROLES.includes(needed)) throw new Error(`${variable} must be one of ${ROLES.join(', ')}`);
     const role = this.get(`collaborators/${this.actor()}/permission`).role_name || 'read';
     if (ROLES.indexOf(role) < ROLES.indexOf(needed)) throw new Error(`${this.actor()} has the ${role} role; clearing needs ${needed}`);
   }

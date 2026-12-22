@@ -6,10 +6,14 @@
 #   sh queue/owner-setup.sh labels          create the queue's labels (safe to repeat)
 #   sh queue/owner-setup.sh ruleset         save the ruleset as it is, then apply queue/ruleset.json
 #   sh queue/owner-setup.sh restore FILE    put a saved ruleset back
+#   sh queue/owner-setup.sh lab-show        the ruleset on the lab lane's branch, if there is one
+#   sh queue/owner-setup.sh lab-ruleset     create it from queue/ruleset-lab.json (or, if it exists, save it and apply that file)
 set -eu
 REPO=${REPO:-aygp-dr/stacked-petstore}
 RULESET=${RULESET:-29904668}
 here=$(cd "$(dirname "$0")" && pwd)
+LAB_RULESET_NAME=$(sed -n 's/^  "name": "\(.*\)",$/\1/p' "$here/ruleset-lab.json")
+lab_ruleset_id() { gh api "repos/$REPO/rulesets" -q ".[] | select(.name == \"$LAB_RULESET_NAME\") | .id"; }
 # The fields a ruleset update takes; bypass actors are kept only when the caller may see them.
 putable='{name, target, enforcement, conditions, rules} + (if .bypass_actors then {bypass_actors} else {} end)'
 
@@ -45,8 +49,34 @@ case "${1:-}" in
     [ -f "${2:-}" ] || { echo "usage: sh queue/owner-setup.sh restore FILE" >&2; exit 2; }
     gh api -X PUT "repos/$REPO/rulesets/$RULESET" --input "$2" -q '"owner-setup: ruleset \(.id) restored: \([.rules[].type] | join(", "))"'
     ;;
+  lab-show)
+    id=$(lab_ruleset_id)
+    [ -n "$id" ] || { echo "owner-setup: no ruleset named \"$LAB_RULESET_NAME\" on $REPO"; exit 0; }
+    gh api "repos/$REPO/rulesets/$id" -q "$putable"
+    ;;
+  lab-ruleset)
+    # The lab lane's branch gets the same three rules as main, with the lab lane's own status. The
+    # file names no bypass: whoever may bypass main's ruleset is copied from it, so the two agree.
+    need_admin
+    bypass=$(gh api "repos/$REPO/rulesets/$RULESET" -q '{bypass_actors: (.bypass_actors // [])}')
+    body=${TMPDIR:-/tmp}/ruleset-lab-$(date +%Y%m%dT%H%M%S).json
+    jq --argjson bypass "$bypass" '. + $bypass' "$here/ruleset-lab.json" > "$body"
+    id=$(lab_ruleset_id)
+    if [ -n "$id" ]; then
+      saved=${TMPDIR:-/tmp}/ruleset-$id-before-$(date +%Y%m%dT%H%M%S).json
+      gh api "repos/$REPO/rulesets/$id" -q "$putable" > "$saved"
+      echo "owner-setup: the lab ruleset as it was is saved in $saved"
+      gh api -X PUT "repos/$REPO/rulesets/$id" --input "$body" \
+        -q '"owner-setup: ruleset \(.id) \"\(.name)\" now has rules: \([.rules[].type] | join(", ")); on: \(.conditions.ref_name.include | join(", "))"'
+      echo "owner-setup: to undo: RULESET=$id sh queue/owner-setup.sh restore $saved"
+    else
+      gh api -X POST "repos/$REPO/rulesets" --input "$body" \
+        -q '"owner-setup: created ruleset \(.id) \"\(.name)\": \([.rules[].type] | join(", ")); on: \(.conditions.ref_name.include | join(", "))"'
+      echo "owner-setup: to undo: gh api -X DELETE repos/$REPO/rulesets/ID, with the id printed above"
+    fi
+    ;;
   *)
-    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

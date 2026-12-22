@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { LANES } from './lanes.mjs';
 
 export const STAGE_OF = {
   'bad-data': 'lint-src', 'age-plural': 'unit', 'build-crash': 'build', 'leaked-key': 'secrets',
@@ -23,17 +24,20 @@ export const STAGE_OF = {
 // GitHub a check run from a workflow_dispatch run does not count toward a required
 // check on a push, so staging's `gate` and `selftest` cannot be required there, and
 // the stand-in must not accept what GitHub refuses. FAKE_ADMIN_BYPASS is the owner's
-// bypass.
+// bypass. Every lane's branch has the same three rules, each with its own lane's status.
 const RULESET_HOOK = `#!/bin/sh
 ref=$1 old=$2 new=$3
 zero=0000000000000000000000000000000000000000
-[ "$ref" = refs/heads/main ] || exit 0
+case "$ref" in
+${Object.values(LANES).map((lane) => `  ${lane.refs.branch}) branch=${lane.branch} required=${lane.status} ;;`).join('\n')}
+  *) exit 0 ;;
+esac
 [ -n "$FAKE_ADMIN_BYPASS" ] && exit 0
-[ "$new" = "$zero" ] && { echo "GH013: Repository rule violations found: cannot delete main" >&2; exit 1; }
+[ "$new" = "$zero" ] && { echo "GH013: Repository rule violations found: cannot delete $branch" >&2; exit 1; }
 if [ "$old" != "$zero" ] && ! git merge-base --is-ancestor "$old" "$new"; then
-  echo "GH013: Repository rule violations found: cannot force-push main" >&2; exit 1
+  echo "GH013: Repository rule violations found: cannot force-push $branch" >&2; exit 1
 fi
-for context in queue; do
+for context in $required; do
   [ -f "$GIT_DIR/fake-status/$new/$context" ] || { echo "GH013: Repository rule violations found: Required status check \\"$context\\" is expected." >&2; exit 1; }
 done
 exit 0
@@ -51,15 +55,17 @@ export function readRef(repository, name) {
 }
 
 export class FakeForge {
-  constructor(origin) {
+  // lane: the lane the estate is mostly about. A call that names no lane is about this one.
+  constructor(origin, lane = LANES.main) {
     this.origin = origin;
+    this.lane = lane;
     this.prs = new Map();
     this.clock = 0;
     this.flaky = new Map();
     this.runs = 0;
-    this.validated = new Map();      // run id -> { sha, digest }
+    this.validated = new Map();      // run id -> { sha, digest, attempt, lane }
     this.calls = { validate: [], deploy: [], status: [], risk: [] };
-    this.production = { serving: null };
+    this.productions = Object.fromEntries(Object.keys(LANES).map((name) => [name, { serving: null }]));   // one production per lane
     this.failRollback = false;
     this.dropStatus = '';
     this.hooks = {};                 // onValidate, onDeploy: plant something while the driver waits
@@ -67,6 +73,9 @@ export class FakeForge {
     this.planted = [];               // planted: statuses something other than the queue set
     fs.writeFileSync(path.join(origin, 'hooks', 'update'), RULESET_HOOK, { mode: 0o755 });
   }
+
+  // The production of the estate's own lane.
+  get production() { return this.productions[this.lane.name]; }
 
   git(args, ok = [0]) {
     const result = spawnSync('git', ['-C', this.origin, ...args], { encoding: 'utf8' });
@@ -76,9 +85,9 @@ export class FakeForge {
 
   // ---- what tests do to the forge
 
-  open({ number, title, ref, labels = ['queue'], checks = { gate: 'success', selftest: 'success' }, draft = false, approvals = 2, tier = 0 }) {
+  open({ number, title, ref, labels = ['queue'], checks = { gate: 'success', selftest: 'success' }, draft = false, approvals = 2, tier = 0, base = this.lane.branch }) {
     const head = readRef(this.origin, `refs/heads/${ref}`);
-    this.prs.set(number, { number, title, ref, head, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], closed: false, opened: head });
+    this.prs.set(number, { number, title, ref, base, head, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], closed: false, opened: head });
     return this.prs.get(number);
   }
 
@@ -107,26 +116,26 @@ export class FakeForge {
   }
 
   // GitHub marks a pull request merged when its head becomes reachable from the base branch.
-  merged() {
-    const main = readRef(this.origin, 'refs/heads/main');
-    if (this.mergedAt?.main !== main) this.mergedAt = { main, set: new Set(main ? this.git(['rev-list', main]).out.split('\n') : []) };
-    return this.mergedAt.set;
+  merged(base = this.lane.branch) {
+    const main = readRef(this.origin, `refs/heads/${base}`);
+    this.mergedAt ||= new Map();
+    if (this.mergedAt.get(base)?.main !== main) this.mergedAt.set(base, { main, set: new Set(main ? this.git(['rev-list', main]).out.split('\n') : []) });
+    return this.mergedAt.get(base).set;
   }
 
-  state(number, merged = this.merged()) {
+  state(number) {
     const pr = this.prs.get(number);
-    return merged.has(pr.head) ? 'merged' : pr.closed ? 'closed' : 'open';
+    return this.merged(pr.base).has(pr.head) ? 'merged' : pr.closed ? 'closed' : 'open';
   }
 
   // ---- what the driver asks of a forge
 
   async queued() {
-    const merged = this.merged();
-    return [...this.prs.values()].filter((pr) => this.state(pr.number, merged) === 'open' && pr.labels.includes('queue'))
-      .map((pr) => ({ number: pr.number, title: pr.title, head: pr.head, fetchRef: `refs/heads/${pr.ref}`, labels: [...pr.labels], labeledAt: pr.labeledAt, draft: pr.draft, base: 'main' }));
+    return [...this.prs.values()].filter((pr) => this.state(pr.number) === 'open' && pr.labels.includes('queue'))
+      .map((pr) => ({ number: pr.number, title: pr.title, head: pr.head, fetchRef: `refs/heads/${pr.ref}`, labels: [...pr.labels], labeledAt: pr.labeledAt, draft: pr.draft, base: pr.base }));
   }
 
-  async openHeads() { const merged = this.merged(); return [...this.prs.values()].filter((pr) => this.state(pr.number, merged) === 'open').map((pr) => ({ number: pr.number, head: pr.head })); }
+  async openHeads() { return [...this.prs.values()].filter((pr) => this.state(pr.number) === 'open').map((pr) => ({ number: pr.number, head: pr.head })); }
 
   async pr(number) { const pr = this.prs.get(number); return { number, state: this.state(number), head: pr.head, labels: [...pr.labels] }; }
 
@@ -180,7 +189,7 @@ export class FakeForge {
   fault(sha) { return this.files(sha).includes('fault.json') ? JSON.parse(this.show(sha, 'fault.json')).fault : ''; }
 
   // The staging run: the gate, on the commit the group ref points at.
-  async validate({ ref, sha, prs }) {
+  async validate({ ref, sha, prs, lane = this.lane }) {
     const run = `staging-${++this.runs}`;
     const at = readRef(this.origin, ref);
     if (at !== sha) throw new Error(`fake forge: ${ref} is ${at || 'absent'}, asked to validate ${sha}`);
@@ -195,37 +204,41 @@ export class FakeForge {
     if (!stage && files.filter((name) => name.startsWith('plant/weight-')).length > 1) stage = 'budget';
     const tree = this.git(['rev-parse', `${sha}^{tree}`]).out;
     const digest = crypto.createHash('sha256').update(tree).digest('hex');
-    this.calls.validate.push({ run, sha, prs: [...prs], ok: !stage, stage });
+    this.calls.validate.push({ run, sha, prs: [...prs], ok: !stage, stage, ref, lane: lane.name });
     if (stage) return { ok: false, stage, run };
     // The staging workflow reports its checks on the commit it ran on.
     await this.setStatus(sha, 'gate', 'success');
     await this.setStatus(sha, 'selftest', 'success');
-    this.validated.set(run, { sha, digest, attempt: 1 });
-    return { ok: true, run, attempt: 1, digest, sha, tree, unattested: [...this.unattested] };
+    this.validated.set(run, { sha, digest, attempt: 1, lane: lane.name });
+    // GitHub's record names the branch a run was on, and a group ref of another lane is not this lane's.
+    const elsewhere = ref.startsWith(lane.refs.groupPrefix) ? [] : [`run ${run} ran on ${ref}, which is not a group ref of the ${lane.name} lane`];
+    return { ok: true, run, attempt: 1, digest, sha, tree, unattested: [...this.unattested, ...elsewhere] };
   }
 
-  // The production deploy. `group` takes only the build a staging run validated.
-  async deploy({ sha, mode, run, attempt, digest }) {
+  // The production deploy, to the production of one lane. `group` takes only the build a staging
+  // run validated, and only one validated for that lane.
+  async deploy({ sha, mode, run, attempt, digest, lane = this.lane }) {
     const id = `deploy-${++this.runs}`;
-    await this.hooks.onDeploy?.({ sha, mode });
+    const production = this.productions[lane.name];
+    await this.hooks.onDeploy?.({ sha, mode, lane: lane.name });
     if (mode === 'group') {
       const built = this.validated.get(run);
-      if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt) {
-        this.calls.deploy.push({ run: id, sha, mode, ok: false, why: 'not the validated build' });
+      if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt || built.lane !== lane.name) {
+        this.calls.deploy.push({ run: id, sha, mode, ok: false, why: 'not the validated build', lane: lane.name });
         return { ok: false, run: id, attempt: 1 };
       }
       const ok = this.fault(sha) !== 'wrong-sha';
-      this.production.serving = ok ? sha : `0000000-not-${sha}`;
-      this.calls.deploy.push({ run: id, sha, mode, ok });
+      production.serving = ok ? sha : `0000000-not-${sha}`;
+      this.calls.deploy.push({ run: id, sha, mode, ok, lane: lane.name });
       return { ok, run: id, attempt: 1 };
     }
     const ok = !this.failRollback;
-    this.production.serving = ok ? sha : 'unknown';
-    this.calls.deploy.push({ run: id, sha, mode, ok });
+    production.serving = ok ? sha : 'unknown';
+    this.calls.deploy.push({ run: id, sha, mode, ok, lane: lane.name });
     return { ok, run: id, attempt: 1 };
   }
 
-  async productionServing() { return this.production.serving; }
+  async productionServing(lane = this.lane) { return this.productions[lane.name].serving; }
 
   async continueLater() { this.continued = true; }
 

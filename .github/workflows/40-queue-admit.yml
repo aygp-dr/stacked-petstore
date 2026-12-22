@@ -3,6 +3,9 @@
 # the pull request's own copy of this file, so it is not trusted and is given one
 # permission, to start a workflow. The queue itself then runs from main and reads
 # everything again.
+#
+# Which queue is asked is the pull request's base branch: `main` is the main lane, `lab` the
+# lab lane (queue/lanes.mjs). A pull request on any other base is not a queue's.
 name: 40 queue admit
 on:
   pull_request:
@@ -20,4 +23,10 @@ jobs:
       - name: start the queue, from main
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run 41-queue-drain.yml --repo "$GITHUB_REPOSITORY" --ref main
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          case "$BASE" in
+            main) gh workflow run 41-queue-drain.yml --repo "$GITHUB_REPOSITORY" --ref main ;;
+            lab) gh workflow run 41-queue-drain.yml --repo "$GITHUB_REPOSITORY" --ref main -f lane=lab ;;
+            *) echo "the base of this pull request is $BASE, which no queue lands on: nothing was started" ;;
+          esac

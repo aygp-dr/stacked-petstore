@@ -6,6 +6,10 @@
 //   node queue/selftest.mjs            each fault against the case that must catch it
 //   node queue/selftest.mjs --full     each fault against every case (slow)
 //   node queue/selftest.mjs no-retry   one fault
+//   node queue/selftest.mjs --lane lab every fault, planted in the lab lane's driver
+//
+// A fault is planted in the main lane's driver unless it names its lanes (`lanes`, in
+// DRIVER_FAULTS): the faults about lanes are planted in each lane they name.
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -13,17 +17,21 @@ import { fileURLToPath } from 'node:url';
 import { DRIVER_FAULTS } from './driver.mjs';
 import { lint, structure } from './lint-workflows.mjs';
 import { workDir } from './lab.mjs';
+import { laneNamed } from './lanes.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const full = args.includes('--full');
+const only = args.includes('--lane') ? laneNamed(args.splice(args.indexOf('--lane'), 2)[1]).name : '';
 const names = args.filter((arg) => !arg.startsWith('--'));
 const WORK = workDir();
-const faults = Object.entries(DRIVER_FAULTS).filter(([name]) => !names.length || names.includes(name));
 if (names.some((name) => !DRIVER_FAULTS[name])) { console.error(`unknown fault; known: ${Object.keys(DRIVER_FAULTS).join(', ')}`); process.exit(2); }
+// One entry per fault and lane it is planted in.
+const faults = Object.entries(DRIVER_FAULTS).filter(([name]) => !names.length || names.includes(name))
+  .flatMap(([name, fault]) => (only ? [only].filter((lane) => !fault.lanes || fault.lanes.includes(lane)) : fault.lanes || ['main']).map((lane) => [`${name}${lane === 'main' ? '' : `, in the ${lane} lane`}`, { ...fault, name, lane }]));
 
-const runTests = (fault, cases) => new Promise((resolve) => {
-  const child = spawn(process.execPath, [path.join(here, 'test.mjs'), ...cases], { env: { ...process.env, QUEUE_FAULT: fault, WORK: path.join(WORK, `fault-${fault}`), JOBS: full ? '2' : '1' } });
+const runTests = ({ name: fault, lane }, cases) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [path.join(here, 'test.mjs'), ...cases], { env: { ...process.env, QUEUE_FAULT: fault, QUEUE_LANE: lane, WORK: path.join(WORK, `fault-${fault}-${lane}`), JOBS: full ? '2' : '1' } });
   let out = '';
   child.stdout.on('data', (chunk) => { out += chunk; });
   child.stderr.on('data', (chunk) => { out += chunk; });
@@ -35,7 +43,7 @@ let next = 0;
 const worker = async () => {
   while (next < faults.length) {
     const [name, fault] = faults[next++];
-    results.set(name, await runTests(name, full ? [] : [fault.caughtBy]));
+    results.set(name, await runTests(fault, full ? [] : [fault.caughtBy]));
   }
 };
 await Promise.all(Array.from({ length: Math.max(1, Number(process.env.JOBS) || Math.min(4, Math.floor(os.availableParallelism() / 2))) }, worker));
@@ -69,6 +77,8 @@ if (!names.length) {
     'unpinned-action.yml': { says: /pin the action to a full commit id/, only: true },
     'kept-credentials.yml': { says: /a checkout without persist-credentials: false/, only: true },
     'top-level-write.yml': { says: /a write permission at the top level/, only: true },
+    'pages-writer.yml': { says: /pages: write\. Only/, only: true },
+    'pages-environment.yml': { says: /the github-pages environment\. Only/, only: true },
   };
   for (const file of files) {
     const about = findings.filter((finding) => finding.startsWith(`${file}:`));
