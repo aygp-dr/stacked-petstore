@@ -52,6 +52,8 @@ export const DRIVER_FAULTS = {
   'exercise-3.32': { caughtBy: 'T26', what: 'takes the result that finished last as the verdict, whichever commit it was computed for' },
   'admit-workflow-changes': { caughtBy: 'T17', what: 'admits a pull request that changes the pipeline\'s own files' },
   'ignore-risk': { caughtBy: 'T18', what: 'admits a pull request that too few people have approved' },
+  'trust-unattested': { caughtBy: 'T27', what: 'deploys on a green staging run without asking whether that run, and only it, vouches for the commit' },
+  'trust-any-status': { caughtBy: 'T28', what: 'lands a commit that already carries a `queue` status the queue did not set' },
   'admit-stacked': { caughtBy: 'T24', what: 'admits a branch that carries another open pull request, landing that one unseen' },
 };
 
@@ -180,7 +182,7 @@ export class Driver {
       this.say(`queue: recovering group ${short(last.group_head)}: main has it; completing the tag and the record`);
       const prepared = this.log.prepare({
         kind: 'landed', recovered: true, prs: members, old_main: last.base, main, group_head: last.group_head,
-        production_old: last.production, production: main, staging_run: last.staging_run, digest: last.digest,
+        production_old: last.production, production: main, staging_run: last.staging_run, staging_attempt: last.staging_attempt ?? null, digest: last.digest,
       });
       const updates = [this.log.update(prepared)];
       if (production !== main) updates.unshift({ ref: REFS.production, to: main, expect: production || ZERO });
@@ -370,6 +372,10 @@ export class Driver {
     if (verdict.sha !== head || verdict.tree !== tree) {
       await this.halt('validation-mismatch', `staging reported commit ${verdict.sha} (tree ${verdict.tree}); the group head is ${head} (tree ${tree})`);
     }
+    // And the run must be the only thing that vouches for it: one run, one attempt, started by the queue (queue/attest.mjs).
+    if (verdict.unattested?.length && this.fault !== 'trust-unattested') {
+      await this.halt('unattested', `staging run ${verdict.run} does not vouch for ${head}: ${verdict.unattested.join('; ')}`);
+    }
 
     // Second look, before production is touched.
     await this.checkpoint();
@@ -377,12 +383,12 @@ export class Driver {
     if (gone.length) return { kind: 'changed', rest: included.filter((m) => !gone.includes(m)) };
     const production = this.git.ref(REFS.production);
     // Write-ahead: from here until the outcome is recorded, production is in doubt.
-    this.log.append({ kind: 'intent', prs: brief(included), base, group_head: head, production, staging_run: verdict.run, digest: verdict.digest });
+    this.log.append({ kind: 'intent', prs: brief(included), base, group_head: head, production, staging_run: verdict.run, staging_attempt: verdict.attempt ?? null, digest: verdict.digest });
 
     let deployed = { ok: true, run: null };
     if (this.fault !== 'skip-production') {
       this.say(`queue: group ${short(head)}: staging passed; deploying that build to production`);
-      deployed = await this.forge.deploy({ sha: head, mode: 'group', run: verdict.run, digest: verdict.digest });
+      deployed = await this.forge.deploy({ sha: head, mode: 'group', run: verdict.run, attempt: verdict.attempt ?? null, digest: verdict.digest });
       if (!deployed.ok) {
         await this.rollback({ head, members: included }, 'production', { split });
         return { kind: 'failed', where: 'production', stage: 'production', run: deployed.run };
@@ -405,10 +411,17 @@ export class Driver {
   // staging validated and production served. Where the remote cannot take the three as
   // one transaction the order is main, tag, record; recover() finishes what a crash leaves.
   async land({ base, head, tree, included, production, verdict, deployed, retries }) {
+    // The ruleset on main asks only for a status named `queue`. If this commit already has one
+    // that no run of the queue set, something else is trying to vouch for it: put production back and stop.
+    const foreign = this.fault === 'trust-any-status' ? [] : (await this.forge.statuses(head, 'queue')).filter((status) => !status.ours);
+    if (foreign.length) {
+      await this.rollback({ head, members: included }, 'foreign-status');
+      await this.halt('foreign-status', `${head} carries a \`queue\` status the queue did not set (${foreign.map((status) => `${status.state} by ${status.by}`).join(', ')}); it was not landed`);
+    }
     await this.forge.setStatus(head, 'queue', 'success', `validated on staging and verified in production: ${numbers(included)}`);
     const prepared = this.log.prepare({
       kind: 'landed', prs: brief(included), old_main: base, main: head, group_head: head, production_old: production, production: head,
-      staging_run: verdict.run, deploy_run: deployed.run, digest: verdict.digest, ...(retries ? { after_retry: true } : {}),
+      staging_run: verdict.run, staging_attempt: verdict.attempt ?? null, deploy_run: deployed.run, deploy_attempt: deployed.attempt ?? null, digest: verdict.digest, ...(retries ? { after_retry: true } : {}),
     });
     const updates = [
       { ref: REFS.main, to: head, expect: base },
@@ -470,9 +483,9 @@ export class Driver {
     const to = this.git.ref(REFS.production);
     const source = [...this.log.records()].reverse().find((r) => r.kind === 'landed' && r.main === to);
     this.say(`queue: group ${short(head)}: rolling production back to ${short(to)} (${reason})`);
-    const result = await this.forge.deploy({ sha: to, mode: 'rollback', run: source?.staging_run || null, digest: source?.digest || null });
+    const result = await this.forge.deploy({ sha: to, mode: 'rollback', run: source?.staging_run || null, attempt: source?.staging_attempt ?? null, digest: source?.digest || null });
     if (!result.ok) await this.halt('rollback-failed', `production was to go back to ${to} after group ${head} (${reason}); the rollback did not verify (run ${result.run})`);
-    this.log.append({ kind: 'rolled-back', reason, prs: brief(members), group_head: head, to, deploy_run: result.run, ...(split ? { split: true } : {}) });
+    this.log.append({ kind: 'rolled-back', reason, prs: brief(members), group_head: head, to, deploy_run: result.run, deploy_attempt: result.attempt ?? null, ...(split ? { split: true } : {}) });
   }
 
   // A failed group is split in two and each half goes through the whole path again, the

@@ -53,10 +53,30 @@ for (const [name, fault] of faults) {
 if (!names.length) {
   const fixtures = path.join(here, 'fixtures', 'workflows-bad');
   const { findings, files } = lint(fixtures);
+  // Each fixture is refused for its own mistake, not for some other one it happens to make.
+  // `only`: the fixture is clean apart from it, so the rule is what refuses it.
+  const MISTAKE = {
+    '41-queue-drain.yml': { says: /trigger pull_request/ },
+    '60-env-production.yml': { says: /trigger push/ },
+    'another-writer.yml': { says: /statuses: write\. Only/ },
+    'check-writer.yml': { says: /checks: write\. Only/ },
+    'flow-map.yml': { says: /contents: write\. Only/ },
+    'no-permissions.yml': { says: /no top-level permissions/ },
+    'quoted-write.yml': { says: /statuses: write\. Only/ },
+    'tag-mover.yml': { says: /contents: write\. Only/ },
+    'target.yml': { says: /pull_request_target/ },
+    'write-all.yml': { says: /permissions: write-all/ },
+    'unpinned-action.yml': { says: /pin the action to a full commit id/, only: true },
+    'kept-credentials.yml': { says: /a checkout without persist-credentials: false/, only: true },
+    'top-level-write.yml': { says: /a write permission at the top level/, only: true },
+  };
   for (const file of files) {
-    const refused = findings.some((finding) => finding.startsWith(`${file}:`));
+    const about = findings.filter((finding) => finding.startsWith(`${file}:`));
+    const mistake = MISTAKE[file];
+    const refused = Boolean(mistake) && about.some((finding) => mistake.says.test(finding)) && (!mistake.only || about.length === 1);
     if (!refused) bad++;
-    console.log(`${refused ? 'ok  ' : 'FAIL'} workflow lint refuses ${file}`);
+    console.log(`${refused ? 'ok  ' : 'FAIL'} workflow lint refuses ${file}${mistake ? '' : ' (no mistake is recorded for this fixture)'}`);
+    if (!refused) for (const finding of about) console.log(`       ${finding}`);
   }
   if (!files.length) { bad++; console.log('FAIL no bad workflow fixtures found'); }
   // The names: each planted mistake must be named, and the real directory must have none.

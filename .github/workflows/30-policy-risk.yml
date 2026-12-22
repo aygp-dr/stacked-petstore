@@ -8,9 +8,6 @@ on:
     types: [submitted, dismissed]
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
-  actions: write   # only to re-run this workflow's own earlier run when a review arrives
 concurrency:
   group: risk-${{ github.event.pull_request.number }}-${{ github.event_name }}
   cancel-in-progress: true
@@ -22,31 +19,33 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write   # the risk label
+      issues: write          # labels are written through the issues API
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.pull_request.number }}
     steps:
       - name: the rules as they are on main, not as this pull request would have them
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ github.event.repository.default_branch }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: tier, label, and people required
-        run: |
-          if [ ! -f gates/risk.mjs ]; then
-            echo "main has no risk rules yet: observing with this pull request's copy"
-            git fetch -q origin "pull/$PR/head" && git checkout -q FETCH_HEAD -- gates lib risk.json faults.mjs
-            export RISK_ENFORCE=0
-          fi
-          node gates/risk.mjs --pr "$PR" --label
+        # Only main's copy of the rule is ever run here. A pull request cannot supply its own.
+        run: node gates/risk.mjs --pr "$PR" --label
   recheck:
     name: policy / recheck
     # A review was submitted or dismissed: count people again by re-running the risk run for this head commit.
     if: github.event_name == 'pull_request_review'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: write   # only to re-run this workflow's own earlier run for the same commit
     env:
       GH_TOKEN: ${{ github.token }}
       HEAD: ${{ github.event.pull_request.head.sha }}

@@ -49,12 +49,48 @@ export function lint(dir = '.github/workflows') {
         if (GUARDED.includes(granted[1]) && file !== WRITER) say(`${granted[1]}: write. Only ${WRITER} may hold it`);
       }
     }
+    // A write permission at the top level reaches every job; it belongs to the one job that uses it.
+    const top = lines.findIndex((line) => /^permissions:/.test(line));
+    if (top >= 0) {
+      const block = [lines[top]];
+      for (const line of lines.slice(top + 1)) { if (/^\S/.test(line)) break; block.push(line); }
+      if (block.some((line) => /:\s*["']?write\b/.test(line))) say('a write permission at the top level: grant it to the job that needs it');
+    }
+    // An action is code that runs with the job's token. A tag can be moved; a commit id cannot.
+    for (const line of lines) {
+      const used = line.match(/^\s*(?:-\s+)?uses:\s*["']?([^"'\s]+)/);
+      if (used && !used[1].startsWith('./') && !/@[0-9a-f]{40}$/.test(used[1])) say(`uses ${used[1]}: pin the action to a full commit id`);
+    }
+    // A checkout leaves the token in .git/config for every later step unless told not to. Only the writer pushes.
+    lines.forEach((line, at) => {
+      if (!/^\s*(?:-\s+)?uses:\s*["']?actions\/checkout@/.test(line) || file === WRITER) return;
+      const step = [];
+      for (const next of lines.slice(at + 1)) { if (/^\s*-\s/.test(next) || /^\S/.test(next) || /^ {2}\S/.test(next)) break; step.push(next); }
+      if (!step.some((next) => /^\s*persist-credentials:\s*false\s*$/.test(next))) say('a checkout without persist-credentials: false');
+    });
     const on = triggers(lines);
     if (on.includes('pull_request_target')) say('pull_request_target is not used here');
     if (ONLY_BY_HAND[file]) for (const trigger of on.filter((name) => !ONLY_BY_HAND[file].includes(name))) say(`trigger ${trigger}: ${file} runs only on ${ONLY_BY_HAND[file].join(' and ')}`);
     if (ONLY_BY_HAND[file] && !on.length) say('no triggers found');
   }
   return { findings, files };
+}
+
+// Composite actions run inside those jobs, so what they use is pinned too.
+export function actionPins(dir = '.github/actions') {
+  const findings = [];
+  if (!fs.existsSync(dir)) return findings;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).filter((item) => item.isDirectory())) {
+    for (const name of ['action.yml', 'action.yaml']) {
+      const file = path.join(dir, entry.name, name);
+      if (!fs.existsSync(file)) continue;
+      for (const line of fs.readFileSync(file, 'utf8').split('\n').map((text) => text.replace(/\s+#.*$/, ''))) {
+        const used = line.match(/^\s*(?:-\s+)?uses:\s*["']?([^"'\s]+)/);
+        if (used && !used[1].startsWith('./') && !/@[0-9a-f]{40}$/.test(used[1])) findings.push(`${file}: uses ${used[1]}: pin the action to a full commit id`);
+      }
+    }
+  }
+  return findings;
 }
 
 // The names: stage numbers, the workflows the queue knows by name, and the checks it waits for.
@@ -80,7 +116,7 @@ export function structure(dir = '.github/workflows', { workflows = WORKFLOWS, re
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { findings, files } = lint(process.argv[2]);
-  if (!process.argv[2]) findings.push(...structure().findings);
+  if (!process.argv[2]) findings.push(...structure().findings, ...actionPins());
   for (const finding of findings) console.error(finding);
   console.log(`lint workflows: ${files.length} files, ${findings.length} findings`);
   process.exit(findings.length || !files.length ? 1 : 0);

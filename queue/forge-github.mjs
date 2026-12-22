@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LABEL } from './driver.mjs';
 import { WORKFLOWS } from './names.mjs';
+import { attest, ownStatus, runIdOf } from './attest.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ROLES = ['read', 'triage', 'write', 'maintain', 'admin'];
@@ -95,6 +96,18 @@ export class GitHubForge {
 
   async comment(number, body) { this.post(`issues/${number}/comments`, { body: this.runUrl ? `${body}\n\n<sub>[queue run](${this.runUrl})</sub>` : body }); }
 
+  // Every status with this name on the commit, and whether a run of the queue set it. A status
+  // carries no proof of which workflow posted it, only a link; the link is followed and checked.
+  async statuses(sha, context) {
+    const runs = new Map();
+    const runOf = (id) => {
+      if (id && !runs.has(id)) { try { runs.set(id, this.get(`actions/runs/${id}`)); } catch { runs.set(id, null); } }
+      return id ? runs.get(id) : null;
+    };
+    return this.pages(`commits/${sha}/statuses?per_page=100`).filter((status) => status.context === context)
+      .map((status) => ({ state: status.state, by: status.creator?.login || 'unknown', url: status.target_url || '', ours: ownStatus({ status, run: runOf(runIdOf(status.target_url)) }) }));
+  }
+
   async setStatus(sha, context, state, description) {
     this.post(`statuses/${sha}`, { state, context, description: description.slice(0, 140), ...(this.runUrl ? { target_url: this.runUrl } : {}) });
   }
@@ -114,17 +127,19 @@ export class GitHubForge {
     if (!run) throw new Error(`${file} was dispatched on ${ref} and no run appeared within three minutes; nothing is blamed on a change for that`);
     const deadline = Date.now() + minutes * 60000;
     while (run.status !== 'completed') {
-      if (Date.now() > deadline) { this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1] }); return { id: run.id, conclusion: 'timed-out', head: run.head_sha }; }
+      if (Date.now() > deadline) { this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1] }); return { id: run.id, conclusion: 'timed-out', head: run.head_sha, attempt: run.run_attempt, record: run }; }
       await sleep(15000);
       run = this.get(`actions/runs/${run.id}`);
     }
-    return { id: run.id, conclusion: run.conclusion, head: run.head_sha };
+    // A re-run keeps the id and raises the attempt, so the attempt is part of which run this was.
+    return { id: run.id, conclusion: run.conclusion, head: run.head_sha, attempt: run.run_attempt, record: run };
   }
 
   // The staging workflow on the group ref: the gate (and the gate's selftest) on exactly that commit.
   // The run reports what it checked out and the digest of what it built; the driver compares.
   async validate({ ref }) {
-    const run = await this.runWorkflow(WORKFLOWS.staging, ref.replace(/^refs\/heads\//, ''), {}, { minutes: 40 });
+    const branch = ref.replace(/^refs\/heads\//, '');
+    const run = await this.runWorkflow(WORKFLOWS.staging, branch, {}, { minutes: 40 });
     // The platform running out of time is not a verdict on the change: fail this run of the queue instead.
     if (run.conclusion === 'timed-out') throw new Error(`staging run ${run.id} did not finish in 40 minutes and was cancelled; nothing is blamed on a change for that`);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verdict-'));
@@ -139,13 +154,18 @@ export class GitHubForge {
     // written by code in the group. The tree follows from the commit. Both must also match the report.
     const tree = spawnSync('git', ['rev-parse', `${run.head}^{tree}`], { encoding: 'utf8' }).stdout.trim();
     const agrees = verdict.sha === run.head && verdict.tree === tree;
-    return { ok: true, run: run.id, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree };
+    // Is this run, at this attempt, the one thing that vouches for the commit? Read back from GitHub's own record.
+    const checkRuns = this.pages(`commits/${run.head}/check-runs?filter=all&per_page=100`).flatMap((page) => page.check_runs || page);
+    let groupHead = null;
+    try { groupHead = this.get(`git/ref/heads/${branch}`).object.sha; } catch { groupHead = null; }
+    const unattested = attest({ run: run.record, checkRuns, sha: run.head, attempt: run.attempt, groupRefs: { [branch]: groupHead } });
+    return { ok: true, run: run.id, attempt: run.attempt, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree, unattested };
   }
 
   // The production workflow: `group` takes the build that staging run made; `rollback` puts the production tag's commit back.
-  async deploy({ sha, mode, run, digest }) {
-    const result = await this.runWorkflow(WORKFLOWS.production, 'main', { sha, mode, artifact_run: run, digest }, { minutes: 40 });
-    return { ok: result.conclusion === 'success', run: result.id };
+  async deploy({ sha, mode, run, attempt, digest }) {
+    const result = await this.runWorkflow(WORKFLOWS.production, 'main', { sha, mode, artifact_run: run, artifact_attempt: attempt, digest }, { minutes: 40 });
+    return { ok: result.conclusion === 'success', run: result.id, attempt: result.attempt };
   }
 
   // What the public URL serves, read a few times because the edge can lag a deploy. null: could not tell.

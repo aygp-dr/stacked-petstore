@@ -540,6 +540,34 @@ test('T26', 'a slow result for an older commit finishes after the newer commit\'
   invariants(t, lab);
 });
 
+test('T27', 'GitHub\'s record of the staging run does not vouch for the commit (it was re-run): halt before production is touched', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.forge.unattested = ['run staging-1 is at attempt 2; the queue read attempt 1: it was re-run'];
+  const result = await lab.drive();
+  t.equal('the run halts and says why', [result.state, result.reason], ['halted', 'unattested']);
+  t.equal('staging ran once', lab.validations(), ['1']);
+  t.equal('production was never touched', lab.deploys(), []);
+  t.check('nothing landed, and no intent to deploy was written', !lab.kinds().includes('landed') && !lab.kinds().includes('intent'), lab.kinds().join(' '));
+  t.check('the halt names the run and what is wrong with it', /staging-1 does not vouch .* it was re-run/.test(lab.records().at(-1).detail), lab.records().at(-1).detail);
+  t.equal('the change stays queued and open: nothing is blamed on it', [lab.forge.state(1), lab.labels(1), lab.comments(1)], ['open', ['queue'], '']);
+  invariants(t, lab, { halted: 'unattested' });
+});
+
+test('T28', 'the group head carries a `queue` status the queue did not set: production is put back, nothing lands, halt', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  // While production is being verified, something else marks the commit as passed by the queue.
+  lab.forge.hooks.onDeploy = ({ sha, mode }) => { if (mode === 'group') { lab.forge.hooks.onDeploy = null; lab.forge.plantStatus(sha, 'queue'); } };
+  const result = await lab.drive();
+  t.equal('the run halts and says why', [result.state, result.reason], ['halted', 'foreign-status']);
+  t.equal('production served the group, then went back', lab.deploys(), ['group:ok', 'rollback:ok']);
+  t.equal('main did not move', lab.main(), before);
+  t.check('nothing landed', !lab.kinds().includes('landed'), lab.kinds().join(' '));
+  t.check('the queue never set its own status on that commit', !lab.forge.calls.status.some((call) => call.context === 'queue' && call.state === 'success'));
+  t.equal('the change stays queued and open: nothing is blamed on it', [lab.forge.state(1), lab.labels(1)], ['open', ['queue']]);
+  invariants(t, lab, { halted: 'foreign-status' });
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because

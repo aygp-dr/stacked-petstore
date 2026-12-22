@@ -1,0 +1,14 @@
+# Bad on purpose: a write permission granted to every job in the file.
+name: 92 top-level write
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false

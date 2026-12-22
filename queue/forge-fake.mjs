@@ -63,6 +63,8 @@ export class FakeForge {
     this.failRollback = false;
     this.dropStatus = '';
     this.hooks = {};                 // onValidate, onDeploy: plant something while the driver waits
+    this.unattested = [];            // planted: what GitHub's record of the staging run would contradict
+    this.planted = [];               // planted: statuses something other than the queue set
     fs.writeFileSync(path.join(origin, 'hooks', 'update'), RULESET_HOOK, { mode: 0o755 });
   }
 
@@ -148,6 +150,20 @@ export class FakeForge {
 
   async comment(number, body) { this.prs.get(number).comments.push(body); }
 
+  // Something that is not the queue posts a status: it reaches the ruleset like any other.
+  plantStatus(sha, context, by = 'another-workflow') {
+    this.planted.push({ sha, context, state: 'success', by });
+    const dir = path.join(this.origin, 'fake-status', sha);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, context), '');
+  }
+
+  async statuses(sha, context) {
+    const own = this.calls.status.filter((call) => call.sha === sha && call.context === context).map((call) => ({ state: call.state, by: 'the queue', ours: true }));
+    const others = this.planted.filter((status) => status.sha === sha && status.context === context).map((status) => ({ state: status.state, by: status.by, ours: false }));
+    return [...own, ...others];
+  }
+
   async setStatus(sha, context, state) {
     this.calls.status.push({ sha, context, state });
     if (this.dropStatus === context) return;   // planted: the status never reaches the ruleset
@@ -184,29 +200,29 @@ export class FakeForge {
     // The staging workflow reports its checks on the commit it ran on.
     await this.setStatus(sha, 'gate', 'success');
     await this.setStatus(sha, 'selftest', 'success');
-    this.validated.set(run, { sha, digest });
-    return { ok: true, run, digest, sha, tree };
+    this.validated.set(run, { sha, digest, attempt: 1 });
+    return { ok: true, run, attempt: 1, digest, sha, tree, unattested: [...this.unattested] };
   }
 
   // The production deploy. `group` takes only the build a staging run validated.
-  async deploy({ sha, mode, run, digest }) {
+  async deploy({ sha, mode, run, attempt, digest }) {
     const id = `deploy-${++this.runs}`;
     await this.hooks.onDeploy?.({ sha, mode });
     if (mode === 'group') {
       const built = this.validated.get(run);
-      if (!built || built.sha !== sha || built.digest !== digest) {
+      if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt) {
         this.calls.deploy.push({ run: id, sha, mode, ok: false, why: 'not the validated build' });
-        return { ok: false, run: id };
+        return { ok: false, run: id, attempt: 1 };
       }
       const ok = this.fault(sha) !== 'wrong-sha';
       this.production.serving = ok ? sha : `0000000-not-${sha}`;
       this.calls.deploy.push({ run: id, sha, mode, ok });
-      return { ok, run: id };
+      return { ok, run: id, attempt: 1 };
     }
     const ok = !this.failRollback;
     this.production.serving = ok ? sha : 'unknown';
     this.calls.deploy.push({ run: id, sha, mode, ok });
-    return { ok, run: id };
+    return { ok, run: id, attempt: 1 };
   }
 
   async productionServing() { return this.production.serving; }
