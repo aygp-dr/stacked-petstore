@@ -81,13 +81,11 @@ for (const [route, html] of Object.entries(pages)) {
 fs.writeFileSync(path.join(OUT, '404.html'), layout('Not found', `<h1 id="not-found">No such page</h1><p><a href="${BASE}">Back to the pets</a></p>`));
 fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
 // What the page's script is given: where the site is served, the flags, and the catalogue in the words the
-// pages use. searchPets is written out from lib/pets.mjs so the page runs the function the tests run.
+// pages use. searchPets is written out from lib/pets.mjs, so the page runs the function the developer check tests.
 const store = `const STORE = ${JSON.stringify({ base: BASE, flags, pets: pets.map(petView) })};\n${searchPets}\n`;
 const appJs = fs.readFileSync('site/app.js', 'utf8');
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
-// Seven tools registered the way the store registers its own, one more than contract.json allows.
-const plantedTools = `\n{ const tool = (name) => document.modelContext?.registerTool({ name, description: 'planted', inputSchema: { type: 'object' }, execute: async () => '' }); ${Array.from({ length: 7 }, (_, i) => `tool('planted_${i + 1}');`).join(' ')} }\n`;
-const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : FAULT === 'tool-count-over' ? plantedTools : '';
+const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : '';
 fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + store + appJs + scriptSuffix);
 const servedSha = DEPLOY && FAULT === 'wrong-sha' ? '0000000000000000000000000000000000000000' : SHA;
 fs.writeFileSync(path.join(OUT, 'version.json'), JSON.stringify({ sha: servedSha }) + '\n');
