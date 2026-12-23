@@ -13,6 +13,9 @@
 //   any other fault               its own `gate` check is red at the fault's stage; the queue refuses it (reason checks)
 //   the first of a pair           landed
 //   the second of a pair          fails staging on top of the first, at `budget`; ejected (reason failed)
+//
+// On GitHub each member of a pair adds a comment to site/app.js, sized by queue/pair.mjs from the room
+// the budget has left on main at that moment; locally the fake forge reads plant/weight-* instead.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,9 +25,9 @@ import { Lab, workDir } from './lab.mjs';
 import { LABEL } from './driver.mjs';
 import { REFS } from './git.mjs';
 import { CHECKS } from './names.mjs';
+import { describePair, padded, padding, pairFor } from './pair.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const PAD = 3000;   // bytes each member of a pair adds to the served script: one fits the budget, two do not
 
 export function plan({ seed, n, pairs = 0 }) {
   const env = { ...process.env };
@@ -96,7 +99,7 @@ const api = (args, options) => sh('gh', ['api', ...args], options);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // One commit on top of `base` holding the change, built with a throwaway index: the working tree is not touched.
-function commitFor(change, { seed, base, coAuthor }) {
+function commitFor(change, { seed, base, coAuthor, pad }) {
   const index = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'scenario-index-')), 'index');
   const env = { ...process.env, GIT_INDEX_FILE: index };
   const add = (file, content) => {
@@ -108,8 +111,8 @@ function commitFor(change, { seed, base, coAuthor }) {
   if (change.fault) add('fault.json', `${JSON.stringify({ fault: change.fault })}\n`);
   if (change.pair) {
     const script = git(['show', `${base}:site/app.js`]);
-    const padding = `/* scenario ${seed} ${change.id}: ${'x'.repeat(PAD - 40)} */\n`;
-    add('site/app.js', change.pair === 'first' ? `${padding}${script}\n` : `${script}\n${padding}`);
+    // `pad` bytes, measured for this base (queue/pair.mjs): one member fits what is left of the budget, two do not.
+    add('site/app.js', padded(script, change.pair, padding(`scenario ${seed} ${change.id}`, pad)));
   }
   const tree = git(['write-tree'], { env });
   fs.rmSync(path.dirname(index), { recursive: true, force: true });
@@ -126,8 +129,12 @@ async function onGitHub({ seed, n, pairs, dryRun, keep, revert, coAuthor, timeou
   if (pairs > 0 && !fs.existsSync(path.join(ROOT, 'budget.json'))) throw new Error('--pairs needs the budget gate (budget.json), which this checkout does not have: run with --pairs 0');
   const changes = plan({ seed, n, pairs });
   console.log(`scenario: seed ${seed}, ${changes.length} changes on ${repo} main ${base.slice(0, 7)}`);
+  // The pair is cut to the room this base has left, as the site is built for the URL it is deployed at.
+  // With too little room this throws, before any pull request is opened.
+  const pair = pairs > 0 ? pairFor({ root: ROOT, base, basePath: new URL(url).pathname, label: `scenario ${seed}` }) : null;
+  if (pair) console.log(`scenario: ${describePair(pair)}`);
   for (const change of changes) {
-    Object.assign(change, commitFor(change, { seed, base, coAuthor }), { branch: `scenario/s${seed}-${change.id}` });
+    Object.assign(change, commitFor(change, { seed, base, coAuthor, pad: pair?.pad }), { branch: `scenario/s${seed}-${change.id}` });
     console.log(`  ${change.id.padEnd(5)} ${(change.fault || (change.pair ? `pair ${change.pair}` : 'clean')).padEnd(20)} predicted ${change.outcome.padEnd(19)} ${change.commit.slice(0, 7)} -> ${change.branch}`);
   }
   if (dryRun) {
