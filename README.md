@@ -145,7 +145,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 | 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
 | 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
 
-`gmake queue-test` runs the cases (T01 to T33) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants thirty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+`gmake queue-test` runs the cases (T01 to T35) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants thirty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
 
 ### What a failure costs
 
