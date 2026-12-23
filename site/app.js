@@ -74,6 +74,35 @@
         if (changed) adopter.dispatchEvent(new Event('input', { bubbles: true }));
         return { changed, request: request() };
       });
+
+      // submit_adoption is offered only while the form could be sent, and it does not send: it asks the person.
+      const confirm = document.getElementById('adopt-confirm');
+      const canSubmit = () => !adoptForm.hidden && adopter.value.trim() !== '';
+      let offer = null;    // the tool's registration, while it is offered
+      let waiting = null;  // the call that is waiting for the person's answer
+      const settle = () => { confirm.hidden = true; waiting?.({ sent: !done.hidden }); waiting = null; };
+      const offerSubmit = () => {
+        if (canSubmit() === Boolean(offer)) return;
+        if (offer) { offer.abort(); offer = null; settle(); return; }
+        offer = new AbortController();
+        tool('submit_adoption', 'Ask the person to send the adoption request. It is sent only if they press Confirm on the page.', takes({}), { consequentialHint: true }, () => new Promise((resolve) => {
+          if (!canSubmit()) return resolve({ error: 'the form is not ready to send' });
+          settle();
+          waiting = resolve;
+          confirm.firstElementChild.textContent = `Send the request for ${adoptForm.dataset.pet} as ${adopter.value.trim()}?`;
+          confirm.hidden = false;
+        }), { signal: offer.signal });
+      };
+      confirm.addEventListener('click', (event) => {
+        // Only a person's own click counts: one made by a script is not trusted.
+        if (!event.isTrusted || !event.target.dataset.confirm) return;
+        if (event.target.dataset.confirm === 'yes') adoptForm.requestSubmit();
+        settle();
+      });
+      adopt.addEventListener('click', offerSubmit);
+      adopter.addEventListener('input', () => { settle(); offerSubmit(); });
+      adoptForm.addEventListener('submit', offerSubmit);
+      offerSubmit();
     }
   }
 }

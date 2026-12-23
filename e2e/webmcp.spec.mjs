@@ -139,9 +139,94 @@ test('a request for another pet, without a name, or after sending is refused and
   await expect(page.locator('#adopted')).toHaveText('Request sent for Biscuit, Sam.');
 });
 
+test('submit_adoption is offered only while there is a request that could be sent', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  expect(await toolNames(page), 'before the form is open').not.toContain('submit_adoption');
+  await page.locator('#adopt').click();
+  expect(await toolNames(page), 'open, no name').not.toContain('submit_adoption');
+  await page.getByLabel('Your name').fill('Sam');
+  const tool = (await listTools(page)).find((offered) => offered.name === 'submit_adoption');
+  expect(tool?.annotations, 'open, with a name').toEqual({ readOnlyHint: false, untrustedContentHint: false, consequentialHint: true });
+  await page.getByLabel('Your name').fill('  ');
+  expect(await toolNames(page), 'the name was cleared').not.toContain('submit_adoption');
+
+  // The agent's own way in: a whole request makes the form valid, an empty name makes it invalid again.
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
+  expect(await toolNames(page), 'set by the agent').toContain('submit_adoption');
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: '' });
+  expect(await toolNames(page), 'cleared by the agent').not.toContain('submit_adoption');
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await expect(page.locator('#adopted')).toHaveText('Request sent for Biscuit, Sam.');
+  expect(await toolNames(page), 'after sending').not.toContain('submit_adoption');
+});
+
+test('submit_adoption asks the person; no tool call, and no click made by script, sends the request', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  const box = page.locator('#adopt-confirm');
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
+  await expect(box).toBeHidden();
+
+  const first = callTool(page, 'submit_adoption', {});
+  await expect(box.locator('p')).toHaveText('Send the request for Biscuit as Sam?');
+  await expect(page.locator('#adopted')).toBeHidden();
+  // Every tool the agent has, with the request waiting: none of them confirms.
+  expect(await toolNames(page)).toEqual([...promised.names].sort());
+  expect(promised.names.filter((name) => /confirm/i.test(name))).toEqual([]);
+  // Asking again answers the first call "not sent" and asks the person again.
+  const second = callTool(page, 'submit_adoption', {});
+  expect(await first).toEqual({ sent: false });
+  await expect(box).toBeVisible();
+  await expect(page.locator('#adopted')).toBeHidden();
+  // A click on Confirm made by a script in the page is not a person's click.
+  await page.evaluate(() => document.querySelector('#adopt-confirm [data-confirm="yes"]').click());
+  await expect(box).toBeVisible();
+  await expect(page.locator('#adopted')).toBeHidden();
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: 'Sam', open: true, sent: false });
+
+  // The person presses the page's own Confirm.
+  await box.getByRole('button', { name: 'Confirm' }).click();
+  expect(await second).toEqual({ sent: true });
+  await expect(page.locator('#adopted')).toHaveText('Request sent for Biscuit, Sam.');
+  await expect(box).toBeHidden();
+  expect(await toolNames(page)).not.toContain('submit_adoption');
+});
+
+test('the person can decline, change the name, or send it themselves, and the waiting call is told which', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/miso/');
+  const box = page.locator('#adopt-confirm');
+  await callTool(page, 'set_adoption_request', { pet: 'miso', name: 'Sam' });
+
+  const declined = callTool(page, 'submit_adoption', {});
+  await box.getByRole('button', { name: 'Cancel' }).click();
+  expect(await declined).toEqual({ sent: false });
+  await expect(box).toBeHidden();
+  await expect(page.locator('#adopted')).toBeHidden();
+  await expect(page.getByLabel('Your name')).toHaveValue('Sam');
+
+  // The person edits the name while a call waits: what they were asked about is no longer the request.
+  const overtaken = callTool(page, 'submit_adoption', {});
+  await expect(box).toBeVisible();
+  await page.getByLabel('Your name').fill('Sam and Alex');
+  expect(await overtaken).toEqual({ sent: false });
+  await expect(box).toBeHidden();
+
+  // The person sends it with the form's own button while a call waits: it was sent, and the call says so.
+  const answered = callTool(page, 'submit_adoption', {});
+  await expect(box.locator('p')).toHaveText('Send the request for Miso as Sam and Alex?');
+  await page.getByRole('button', { name: 'Send request' }).click();
+  expect(await answered).toEqual({ sent: true });
+  await expect(page.locator('#adopted')).toHaveText('Request sent for Miso, Sam and Alex.');
+  await expect(box).toBeHidden();
+});
+
 test('an agent is offered exactly the tools the contract lists', async ({ page }) => {
   await withRegistry(page);
   await visit(page, 'pets/biscuit/');
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
   expect(await toolNames(page)).toEqual([...promised.names].sort());
 });
 

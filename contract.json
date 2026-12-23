@@ -9,5 +9,5 @@
     "": ["build", "pets"],
     "contact/": ["build", "contact-form"]
   },
-  "tools": {"max": 6, "names": ["search_pets", "get_pet", "get_adoption_request", "set_adoption_request"]}
+  "tools": {"max": 6, "names": ["search_pets", "get_pet", "get_adoption_request", "set_adoption_request", "submit_adoption"]}
 }

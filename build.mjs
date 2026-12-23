@@ -53,6 +53,7 @@ ${FAULT === 'unlabelled-input' ? '' : '<label for="adopter">Your name</label>'}<
 <p id="adopt-error" class="error" hidden>Enter your name.</p>
 <button type="submit">Send request</button>
 </form>
+<div id="adopt-confirm" role="alert" hidden><p></p><button type="button" data-confirm="yes">Confirm</button> <button type="button" data-confirm="no">Cancel</button></div>
 <p id="adopted" hidden></p>`);
 
 const pages = {
@@ -86,6 +87,7 @@ const store = `const STORE = ${JSON.stringify({ base: BASE, flags, pets: pets.ma
 const source = fs.readFileSync('site/app.js', 'utf8');
 const appJs = FAULT === 'tool-renamed' ? source.replace("tool('get_pet'", "tool('pet_details'")
   : FAULT === 'stale-visible-form' ? source.replace('adopter.value = name;', 'adopter.dataset.name = name;')
+  : FAULT === 'submit-always-registered' ? source.replace('const canSubmit = () => ', 'const canSubmit = () => true || ')
   : source;
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
 // Seven tools registered the way the store registers its own, one more than contract.json allows.
