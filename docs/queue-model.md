@@ -317,3 +317,10 @@ What this does not do:
 - **It is asked at admission.** A member's own head, label, checks and approvals are read again before the deploy and before the landing (M10, M15). What it is stacked on is not.
 - **A stack still lands one pull request a pass.** Labelling a whole stack admits the bottom and ejects every one above it as `stacked`, each pass. Holding them instead is not built.
 - **On GitHub** the open pull requests are read with one GraphQL query a page, because the REST list does not carry force pushes; the last 100 force pushes of a pull request are read. The query was run by hand against this repository with a person's token (read only). It has not run with the workflow token, and no pull request here has been force-pushed, so S4 has been seen only against the stand-in.
+
+## 12. Open questions
+
+Written down, not decided.
+
+- **A small diff that is consequential.** The risk rule rates paths and size ([`REVIEW.md`](../REVIEW.md), "Limits": "The tier knows paths and size, not meaning"). The last change of a feature often only turns it on: a flag and a line or two. It is rated by that diff, so it can be the lowest-rated change of the feature and the one with the widest effect. Should some kinds of change be rated high whatever their size? A proposal, as code, is in pull request #47 (a proposal: veto classes that ignore the size of the diff).
+- **Which diff is rated for a stacked change.** The rule rates the diff against the pull request's base. For a pull request stacked on another, that base is the parent's branch, so the rating is of the last step alone. Once the parent has landed and the base is the lane's branch the diff is the same step; but while the stack is open, each rating is of a slice, and nothing rates the whole. Should the rating be of the diff against the lane's branch instead? The queue itself only takes pull requests whose base is the lane's branch, and runs the rule again when it admits one.
