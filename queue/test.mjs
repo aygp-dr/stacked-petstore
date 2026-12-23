@@ -404,6 +404,19 @@ test('T18', 'the risk rule is run by the queue: too few approvals is refused wit
   t.equal('approved now, #1 lands; #3 lost its approval after staging and does not', [lab.forge.state(1), lab.forge.state(3), lab.labels(3)], ['merged', 'open', [LABEL.ejected]]);
   t.equal('production was rolled back before the group was rebuilt without it', lab.deploys().slice(-3), ['group:ok', 'rollback:ok', 'group:ok']);
   invariants(t, lab);
+  // An approval is of a commit. A push leaves the new head approved by nobody, whoever approved the old one.
+  const pushed = lab.pr('feat: approved, then pushed to', file('pushed'), { tier: 1, approvals: 1 });
+  lab.push(`change-${pushed}`, file('pushed-more'));
+  lab.forge.pushed(pushed);
+  lab.forge.relabel(pushed);
+  const runs = lab.validations().length;
+  await lab.drive();
+  t.check('the new head is refused: the approval was of the old one', lab.validations().length === runs && same(lab.labels(pushed), [LABEL.ejected]) && lab.comments(pushed).includes(`risk: FAIL, 1 more person must approve commit ${lab.forge.prs.get(pushed).head.slice(0, 7)}`), lab.comments(pushed));
+  lab.forge.approved(pushed);
+  lab.forge.relabel(pushed);
+  await lab.drive();
+  t.equal('approved again on the new head, it lands', lab.forge.state(pushed), 'merged');
+  invariants(t, lab);
 });
 
 test('T19', 'two changes that pass alone and fail together: the group is split and exactly one of the two is ejected', async (t, lab) => {

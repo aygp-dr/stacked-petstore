@@ -101,8 +101,13 @@ export class FakeForge {
     if (was !== pr.head && this.git(['merge-base', '--is-ancestor', was, pr.head], [0, 1]).status === 1) pr.replaced.push(was);
     pr.checks[pr.head] = { ...checks };
     pr.reportedLast = pr.head;
+    // An approval is of a commit (REVIEW.md): nobody has approved the new head.
+    if (was !== pr.head) pr.approvals = 0;
     return pr.head;
   }
+
+  // People approve the pull request's present head.
+  approved(number, people = 1) { this.prs.get(number).approvals = people; }
 
   // A check finishes on some commit of the pull request, which need not be its head: a slow run for a
   // commit that has since been pushed over still reports, and it reports last.
