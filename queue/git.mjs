@@ -64,6 +64,12 @@ export class Git {
   // 128: one of the commits is not in this clone, so it cannot be an ancestor of anything fetched.
   isAncestor(older, newer) { return this.run(['merge-base', '--is-ancestor', older, newer], { ok: [0, 1, 128] }).status === 0; }
 
+  // The commits `head` has and none of `bases` has. null: one of them is not in this clone, so it cannot be said.
+  beyond(bases, head) {
+    const listed = this.run(['rev-list', head, ...bases.map((base) => `^${base}`)], { ok: [0, 128] });
+    return listed.status === 0 ? new Set(listed.out.split('\n').filter(Boolean)) : null;
+  }
+
   // What the remote holds right now, without touching local refs.
   remote(name) { const line = this.out(['ls-remote', 'origin', name]).split('\n').find((l) => l.endsWith(`\t${name}`)); return line ? line.split('\t')[0] : null; }
 
@@ -92,6 +98,14 @@ export class Git {
 
   // Fetch one pull request head by the ref the forge names; returns the commit fetched.
   fetchHead(remoteRef) { this.run(['fetch', '-q', '--no-tags', 'origin', remoteRef]); return this.out(['rev-parse', 'FETCH_HEAD^{commit}']); }
+
+  // Fetch several heads in one call. A ref that is gone from the remote fails the whole call, so each is then
+  // asked for alone; one that still cannot be had is simply not here, and beyond() says so.
+  fetchHeads(remoteRefs) {
+    if (!remoteRefs.length) return;
+    if (this.run(['fetch', '-q', '--no-tags', 'origin', ...remoteRefs], { ok: [0, 1, 128] }).status === 0) return;
+    for (const remoteRef of remoteRefs) this.run(['fetch', '-q', '--no-tags', 'origin', remoteRef], { ok: [0, 1, 128] });
+  }
 
   // Three-way merge of `theirs` into `ours` without a working tree. Renames are
   // not followed: a rename counts as deleting the old path and adding the new one,

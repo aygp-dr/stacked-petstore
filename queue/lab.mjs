@@ -125,6 +125,17 @@ export class Lab {
     return this.author(['rev-parse', 'HEAD']);
   }
 
+  // The author rewrites the branch's last commit and force-pushes: the old head is in the branch no longer.
+  amend(ref, files) {
+    this.author(['fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+    this.author(['checkout', '-q', '-B', ref, `origin/${ref}`]);
+    this.write(files);
+    this.author(['add', '-A']);
+    this.author(['commit', '-q', '--amend', '--no-edit']);
+    this.author(['push', '-q', '--force', 'origin', `HEAD:refs/heads/${ref}`]);
+    return this.author(['rev-parse', 'HEAD']);
+  }
+
   // The author merges main into the branch, resolving every conflict with `files`.
   mergeMain(ref, files) {
     this.author(['fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*']);

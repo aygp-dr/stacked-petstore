@@ -87,18 +87,27 @@ export class FakeForge {
 
   open({ number, title, ref, labels = ['queue'], checks = { gate: 'success', selftest: 'success' }, draft = false, approvals = 2, tier = 0, base = this.lane.branch }) {
     const head = readRef(this.origin, `refs/heads/${ref}`);
-    this.prs.set(number, { number, title, ref, base, head, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], closed: false, opened: head });
+    this.prs.set(number, { number, title, ref, base, head, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], closed: false, opened: head, replaced: [] });
     return this.prs.get(number);
   }
 
   // The author pushed: the head moves, and the new head has no checks or approvals yet.
   pushed(number, checks = {}) {
     const pr = this.prs.get(number);
+    const was = pr.head;
     pr.head = readRef(this.origin, `refs/heads/${pr.ref}`);
+    // GitHub records a head that was force-pushed away, and only that: a head that was pushed over is
+    // still inside the new one, and nothing says it was ever the head.
+    if (was !== pr.head && this.git(['merge-base', '--is-ancestor', was, pr.head], [0, 1]).status === 1) pr.replaced.push(was);
     pr.checks[pr.head] = { ...checks };
     pr.reportedLast = pr.head;
+    // An approval is of a commit (REVIEW.md): nobody has approved the new head.
+    if (was !== pr.head) pr.approvals = 0;
     return pr.head;
   }
+
+  // People approve the pull request's present head.
+  approved(number, people = 1) { this.prs.get(number).approvals = people; }
 
   // A check finishes on some commit of the pull request, which need not be its head: a slow run for a
   // commit that has since been pushed over still reports, and it reports last.
@@ -135,7 +144,12 @@ export class FakeForge {
       .map((pr) => ({ number: pr.number, title: pr.title, head: pr.head, fetchRef: `refs/heads/${pr.ref}`, labels: [...pr.labels], labeledAt: pr.labeledAt, draft: pr.draft, base: pr.base }));
   }
 
-  async openHeads() { return [...this.prs.values()].filter((pr) => this.state(pr.number) === 'open').map((pr) => ({ number: pr.number, head: pr.head })); }
+  // Every open pull request, whatever its base: its head, where to fetch it, the branch it is on, the
+  // branch it is based on, and the heads it had and force-pushed away.
+  async openHeads() {
+    return [...this.prs.values()].filter((pr) => this.state(pr.number) === 'open')
+      .map((pr) => ({ number: pr.number, head: pr.head, fetchRef: `refs/heads/${pr.ref}`, ref: pr.ref, base: pr.base, replaced: [...pr.replaced] }));
+  }
 
   async pr(number) { const pr = this.prs.get(number); return { number, state: this.state(number), head: pr.head, labels: [...pr.labels] }; }
 

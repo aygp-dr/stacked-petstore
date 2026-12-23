@@ -47,7 +47,7 @@ flowchart LR
 | `queue:conflict`, comment naming paths and `main` | it does not merge onto `main` | merge `main` into your branch, resolve, push, add `queue` again |
 | `queue:conflict`, comment naming paths and another pull request | it does not merge onto a change ahead of it in the group | wait for that pull request's outcome; if it landed, merge `main` and resolve; either way add `queue` again |
 | `queue:needs-owner` | it changes `.github/` or `queue/`; the queue never lands those | tell the owner; they land it by hand |
-| `queue:ejected`, comment "contains #N" | your branch carries another open pull request's commits; landing yours would land that one unseen | land that one first, or take its commits out; then add `queue` again |
+| `queue:ejected`, comment "contains commits of #N" | your branch carries commits of another open pull request, whether or not that one has moved since; landing yours would land them unseen | land that one first, or take its commits out; then add `queue` again |
 | open, no queue label, comment "the branch moved" | you (or someone) pushed while it was queued | wait for green, get approvals on the new head, add `queue` again |
 
 A rename counts as deleting the old path: if you rename a file that another queued change edits, one of you gets `queue:conflict`.

@@ -60,6 +60,7 @@ export const DRIVER_FAULTS = {
   'trust-unattested': { caughtBy: 'T27', what: 'deploys on a green staging run without asking whether that run, and only it, vouches for the commit' },
   'trust-any-status': { caughtBy: 'T28', what: 'lands a commit that already carries a `queue` status the queue did not set' },
   'admit-stacked': { caughtBy: 'T24', what: 'admits a branch that carries another open pull request, landing that one unseen' },
+  'stacked-by-head': { caughtBy: 'T34', what: 'asks only whether another pull request\'s present head is in the branch, so a pull request that has moved since no longer counts as carried' },
   // Lanes. `lanes`: the lanes a fault is planted in (the rest are planted in the main lane's driver only).
   'land-on-other-lane': { caughtBy: 'T29', lanes: ['main', 'lab'], what: 'lands a group on another lane\'s branch and production tag' },
   'deploy-to-other-production': { caughtBy: 'T29', lanes: ['main', 'lab'], what: 'deploys a group to another lane\'s production' },
@@ -280,6 +281,7 @@ export class Driver {
     // A pull request belongs to the lane whose branch is its base, and to no other.
     const queued = (await this.forge.queued()).filter((pr) => pr.base === this.branch || this.fault === 'admit-other-base');
     const open = queued.length ? await this.forge.openHeads() : [];
+    const commits = new Map();   // what each open pull request has beyond the lane's branch, worked out once a run
     if (this.fault === 'order-by-number') queued.sort((a, b) => a.number - b.number);
     else queued.sort((a, b) => isRevert(b) - isRevert(a) || a.labeledAt - b.labeledAt || a.number - b.number);
     const batch = [];
@@ -297,8 +299,9 @@ export class Driver {
       if (!risk.ok) { await this.eject(pr, 'risk', { text: risk.text }); continue; }
       if (this.git.fetchHead(pr.fetchRef) !== pr.head) continue;
       if (this.git.isAncestor(pr.head, main)) { await this.forge.label(pr.number, { remove: [LABEL.queue] }); continue; }
-      // A branch that contains another open pull request's head would land that one too, unseen.
-      const carried = this.fault === 'admit-stacked' ? [] : open.filter((other) => other.number !== pr.number && this.git.isAncestor(other.head, pr.head) && !this.git.isAncestor(other.head, main));
+      // A branch that carries another open pull request's commits would land them too, unseen.
+      const carried = this.stackedOn(pr, open, main, commits);
+      if (!carried) { this.say(`queue: #${pr.number} passed over: the commits of another open pull request could not be read, so it cannot be said whether this one carries them`); continue; }
       if (carried.length) { await this.eject(pr, 'stacked', { against: numbers(carried) }); continue; }
       const paths = this.git.changedPaths(main, pr.head);
       const guarded = paths.filter((path) => this.cfg.protectedPaths.some((prefix) => path.startsWith(prefix)));
@@ -309,6 +312,44 @@ export class Driver {
     }
     if (batch.length) this.say(`queue: admitted ${numbers(batch)} (group of ${batch.length}, limit ${max})`);
     return batch;
+  }
+
+  // The open pull requests this one sits on top of: it carries commits of theirs that have not landed, so
+  // landing it would land them without their own checks, approvals or record. docs/queue-model.md, section 11.
+  // What is compared is commits beyond the lane's branch, not where anybody's head happens to be now.
+  // Returns null when another pull request's commits cannot be read: not knowing is not a no.
+  stackedOn(pr, open, main, commits) {
+    if (this.fault === 'admit-stacked') return [];
+    const others = open.filter((other) => other.number !== pr.number);
+    // Planted: the rule as it was until 2026-12-22. It asks only where the other head is now.
+    if (this.fault === 'stacked-by-head') return others.filter((other) => this.git.isAncestor(other.head, pr.head) && !this.git.isAncestor(other.head, main));
+    if (!others.length) return [];
+    // What has landed is nobody's own: this lane's branch, and the branch it follows (a commit that is on
+    // `main` and not yet on `lab` is in every branch cut from `main` since, and belongs to none of them).
+    const followed = this.lane.resetsTo ? this.git.ref(`refs/heads/${this.lane.resetsTo}`) : null;
+    const landed = [main, followed].filter(Boolean);
+    const own = this.git.beyond(landed, pr.head);
+    if (!own) return null;
+    const self = open.find((other) => other.number === pr.number) || {};
+    if (!commits.fetched) { commits.fetched = true; this.git.fetchHeads(open.map((other) => other.fetchRef).filter(Boolean)); }
+    const beyond = (other) => { if (!commits.has(other.number)) commits.set(other.number, this.git.beyond(landed, other.head)); return commits.get(other.number); };
+    const on = [];
+    for (const other of others) {
+      // S1. The other one, whole, is inside this one.
+      if (own.has(other.head)) { on.push(other); continue; }
+      const theirs = beyond(other);
+      if (!theirs) return null;
+      // S2. This one, whole, is inside the other: this one is underneath, and its turn is first.
+      if (theirs.has(pr.head)) continue;
+      // S3. The other says so itself: its base is this one's branch.
+      if (self.ref && other.base === self.ref) continue;
+      // S4. This one holds a head the other had and has since replaced (a rebase, an amend); and the reverse.
+      if ((other.replaced || []).some((sha) => own.has(sha))) { on.push(other); continue; }
+      if ((self.replaced || []).some((sha) => theirs.has(sha))) continue;
+      // S5. They share commits and neither holds the other: the commits are taken to be those of the one opened first.
+      if (other.number < pr.number && [...own].some((sha) => theirs.has(sha))) on.push(other);
+    }
+    return on;
   }
 
   // Members that are no longer what was admitted: closed, label removed, branch moved,
@@ -549,7 +590,7 @@ export class Driver {
       checks: `**Out of the queue: ${(details.checks || []).map(code).join(', ') || 'a check'} is not green on ${code(short(member.head))}.** The queue only takes a head whose checks all pass. Fix it, push, and add \`queue\` again.`,
       risk: `**Out of the queue: not enough people have approved ${code(short(member.head))}.**\n\n\`\`\`\n${details.text || 'risk: FAIL'}\n\`\`\`\n\nThe queue runs the risk rule itself, from \`main\`. An approval counts for one commit: get the approvals on this head, then add \`queue\` again.`,
       'needs-owner': `**Out of the queue: needs the owner.** It changes the pipeline's own files (${pathList}). The queue does not land those; the owner does, by hand.`,
-      stacked: `**Out of the queue: this branch contains ${details.against}, which has not landed.** Landing this would land that too, without its own checks, approvals or record. Land ${details.against} first, or take its commits out of this branch; then add \`queue\` again.`,
+      stacked: `**Out of the queue: this branch contains commits of ${details.against}, which has not landed.** Landing this would land them too, without that pull request's own checks, approvals or record. Land ${details.against} first, or take its commits out of this branch; then add \`queue\` again.`,
       'head-moved': `**Out of the queue: the branch moved.** The queue admitted ${code(short(member.head))}; the branch is now at ${code(short(details.now))}. What was validated is not what the branch holds, so nothing from it landed. Add \`queue\` again when the checks are green on the new head.`,
       'label-removed': 'Taken out of the queue: the `queue` label was removed.',
       closed: 'Taken out of the queue: the pull request is no longer open.',
