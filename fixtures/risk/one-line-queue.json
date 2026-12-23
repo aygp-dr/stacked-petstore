@@ -1,0 +1,26 @@
+{
+ "expect": {
+  "tier": "high",
+  "required": 2,
+  "pass": false
+ },
+ "number": 1,
+ "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "author": "author",
+ "authorIsBot": false,
+ "labels": [],
+ "files": [
+  {
+   "path": "queue/driver.mjs",
+   "status": "modified",
+   "additions": 1,
+   "deletions": 1
+  }
+ ],
+ "commits": [
+  {
+   "message": "typed by a person"
+  }
+ ],
+ "reviews": []
+}

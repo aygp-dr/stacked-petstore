@@ -17,6 +17,26 @@ test('path patterns match what they say', () => {
   assert.equal(TIERS[floor([file('docs/queue-model.md')], config).tier], 'high');
 });
 
+test('veto before score: a kind of change that is high whatever its size', () => {
+  const tier = (files, settings = config) => TIERS[floor(files, settings).tier];
+  // Both directions: one line of a flag is high, one line of an ordinary file is not.
+  assert.equal(tier([file('data/flags.json', 'modified', 1, 1)]), 'high');
+  assert.equal(tier([file('site/app.js', 'modified', 1, 1)]), 'medium');
+  assert.equal(tier([file('data/pets.json', 'modified', 1, 1)]), 'medium', 'the data beside the flags is not a flag');
+  // It is the class that rates it: without the class the same diff is an ordinary change.
+  assert.equal(tier([file('data/flags.json', 'modified', 1, 1)], { ...config, veto: [] }), 'medium');
+  // The reason says what kind of change it is, not that it is part of the pipeline.
+  const { reasons } = floor([file('data/flags.json', 'modified', 1, 1)], config);
+  assert.ok(reasons.some((reason) => reason.startsWith('turns a feature on or off')) && !reasons.some((reason) => reason.includes('pipeline')), reasons.join('; '));
+  // A veto is a floor: documentation beside it does not lower it, and a label cannot.
+  assert.equal(tier([file('data/flags.json'), file('README.md')]), 'high');
+  assert.equal(decide({ files: [file('data/flags.json')], commits: [], reviews: [], labels: ['risk:low'], author: 'a', head: 'h' }, config).tier, 'high');
+  // The classes that were already high by path, pinned at one line each: a limit, a promise, the pipeline, the queue.
+  for (const path of ['budget.json', 'contract.json', '.github/workflows/10-code.yml', 'queue/driver.mjs']) assert.equal(tier([file(path, 'modified', 1, 1)]), 'high', path);
+  // Every class in risk.json names its paths and says what it is.
+  for (const veto of config.veto) assert.ok(veto.class && veto.says && Array.isArray(veto.paths) && veto.paths.length, JSON.stringify(veto));
+});
+
 for (const name of fs.readdirSync(directory).filter((f) => f.endsWith('.json')).sort()) {
   test(`recorded pull request: ${name.replace('.json', '')}`, () => {
     const { expect, ...input } = JSON.parse(fs.readFileSync(new URL(name, directory), 'utf8'));
@@ -29,7 +49,7 @@ for (const name of fs.readdirSync(directory).filter((f) => f.endsWith('.json')).
 let state = 42;
 const random = () => { state = (state * 1664525 + 1013904223) >>> 0; return state / 4294967296; };
 const pick = (list) => list[Math.floor(random() * list.length)];
-const paths = ['README.md', 'docs/model.md', 'site/app.js', 'site/style.css', 'data/pets.json', 'lib/pets.mjs', 'test/pets.test.mjs', 'e2e/store.spec.mjs',
+const paths = ['README.md', 'docs/model.md', 'site/app.js', 'site/style.css', 'data/pets.json', 'data/flags.json', 'lib/pets.mjs', 'test/pets.test.mjs', 'e2e/store.spec.mjs',
   '.github/workflows/ci.yml', 'gate.mjs', 'gates/budget.mjs', 'budget.json', 'package.json', 'REVIEW.md', 'build.mjs'];
 const randomFiles = () => Array.from({ length: 1 + Math.floor(random() * 5) }, () => file(pick(paths), pick(['modified', 'added', 'removed']), Math.floor(random() * 120), Math.floor(random() * 60)));
 
