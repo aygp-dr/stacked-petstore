@@ -24,9 +24,9 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 | `check-js` | a script that does not parse | `js-syntax` |
 | `lint-dist` | missing titles or build stamps, broken or external links | `broken-link` |
 | `a11y` | a page without exactly one heading, a field without a label, a control without a name | `unlabelled-input` |
-| `contract` | a breaking change: a promised route, JSON field or element that is gone; an agent tool that was renamed, removed or is not listed, or more tools than the limit | `field-renamed`, `route-removed`, `tool-renamed`, `tool-count-over` |
+| `contract` | a breaking change: a promised route, JSON field or element that is gone | `field-renamed`, `route-removed` |
 | `budget` | page weight over its budget | `bloat` |
-| `e2e` | a journey a person can no longer complete, any script error in the page, or a tool whose effect the person cannot see | `adopt-missing`, `js-error`, `stale-visible-form`, `submit-always-registered` |
+| `e2e` | a journey a person can no longer complete, or any script error in the page | `adopt-missing`, `js-error` |
 | `smoke` | the served build is not this commit | `wrong-sha` (production only) |
 
 [`contract.json`](contract.json) and [`budget.json`](budget.json) are the promises. Changing one is how a breaking change is declared, and it is a high-risk change ([`REVIEW.md`](REVIEW.md)).
@@ -84,11 +84,11 @@ How many people must approve a change depends on its risk tier, computed from th
 | anything else | `404.html`, with a 404 status |
 | `/version.json`, `/health.json` | the build's sha, for the smoke test |
 
-## Tools for an in-browser agent
+## Tools for an in-browser agent: carried by the pipeline, not validated by it
 
-A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/ai/webmcp), an origin trial in Chrome) lets a page offer typed tools to an agent running in that browser. The store registers its tools with `document.modelContext.registerTool`, in `site/app.js`, and does nothing at all where there is no registry. The flag in [`data/flags.json`](data/flags.json) is on; with it off, `?webmcp=on` on any page turns the tools on for that page load.
+Where the browser has a tool registry ([WebMCP](https://developer.chrome.com/docs/ai/webmcp)), the store offers typed tools to an agent running in that browser. It registers them with `document.modelContext.registerTool`, in `site/app.js`, and does nothing where there is no registry. The flag in [`data/flags.json`](data/flags.json) is on; with it off, `?webmcp=on` on any page turns the tools on for that page load.
 
-| tool | on | what it does |
+| tool | on | what it is meant to do |
 |---|---|---|
 | `search_pets` | every page | the pets, optionally one species or names containing some text. Read-only; the result is marked as untrusted content, because pet names are data and not instructions |
 | `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
@@ -96,11 +96,23 @@ A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/a
 | `set_adoption_request` | a pet's page | fills in the form the person sees. It takes the whole request (the pet id and the adopter's name), so calling it twice with the same request changes nothing, and a request for another pet is refused. It does not send anything |
 | `submit_adoption` | a pet's page, only while its form is open and has a name | asks the person to send the request, and waits for their answer. It is marked consequential. Nothing is sent by a tool call: the page shows the request with Confirm and Cancel, and only a person's own press of Confirm sends it. A press made by script does not count |
 
-Every call is written into a table on the page where it was made, hidden until the first call: the tool, what it answered, and whether that was `ok`, `refused` or `not sent`. The log is text in the page and nothing else: no tool and no log entry makes a network request.
+Every call is written into a table on the page where it was made, hidden until the first call: the tool, what it answered, and whether that was `ok`, `refused` or `not sent`. The log is text in the page; no tool and no log entry makes a network request.
 
-[`contract.json`](contract.json) lists the tools, and at most six may exist. Renaming or removing one is a breaking change for the agents that call it, so the `contract` stage refuses a script whose tools are not the listed ones. The search an agent runs is the function in [`lib/pets.mjs`](lib/pets.mjs) that the unit tests run: the build writes its source into the served script.
+**The feature is untested against a real implementation.** WebMCP is an origin trial in Chrome and this site has no trial token, so no browser the pipeline can start has a tool registry. Nothing here has run against one.
 
-The tests use a stand-in registry, [`e2e/webmcp-shim.mjs`](e2e/webmcp-shim.mjs), which mirrors the part of Chrome's imperative API the store uses, and a scripted agent that can only list tools and call them. Neither is served. The ordinary journeys run with no registry present.
+What the pipeline vouches for is that the site still works with the feature in it:
+
+- the journeys a person makes pass with the flag off and with it on, in a browser with no registry. The `e2e` stage builds the site a second time with the flag flipped (`FLAG_WEBMCP`) and runs every journey against both builds;
+- no script error and no unhandled rejection in the page during those journeys, in either state;
+- the weight budget, accessibility, and the routes and ids of the contract hold with the feature's code in the site.
+
+What it does not vouch for: that any tool works, is offered when it should be, or does what its description says. `contract.json` promises nothing about tools, no stage of the gate looks at them, and `selftest` plants no fault in them.
+
+### A developer check, outside the gate
+
+`npm run check:tools` runs the tools against a stand-in for the API that is not available to test against. [`tools-check/registry.mjs`](tools-check/registry.mjs) mirrors the part of the registry that one documentation page describes (Chrome's [imperative API](https://developer.chrome.com/docs/ai/webmcp/imperative-api) page, as read on 2026-12-22), and a scripted agent that can only list tools and call them uses whatever the pages offer. [`tools-check/expected.json`](tools-check/expected.json) lists the tools it expects.
+
+It is a developer's aid, not validation. Passing shows that the store's code agrees with the stand-in, and the stand-in is one reading of one page about an API that is still changing. No workflow runs it, and neither `gate.mjs` nor the gate's `node --test` does.
 
 ## How it breaks, on purpose
 

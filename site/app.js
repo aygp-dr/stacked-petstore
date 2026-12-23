@@ -41,7 +41,7 @@
   }
 
   // Tools for an in-browser agent (WebMCP), behind a flag. The build puts STORE and searchPets in front of this file.
-  // Every tool is registered through the one helper, tool: the contract gate reads the names from its calls.
+  // Every tool is registered through the one helper, tool: tools-check/names reads the names from its calls.
   const registry = document.modelContext;
   if (registry && (STORE.flags.webmcp || /[?&]webmcp=on\b/.test(location.search))) {
     const text = { type: 'string' };
