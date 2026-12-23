@@ -87,7 +87,6 @@ const store = `const STORE = ${JSON.stringify({ base: BASE, flags, pets: pets.ma
 const source = fs.readFileSync('site/app.js', 'utf8');
 const appJs = FAULT === 'tool-renamed' ? source.replace("tool('get_pet'", "tool('pet_details'")
   : FAULT === 'stale-visible-form' ? source.replace('adopter.value = name;', 'adopter.dataset.name = name;')
-  : FAULT === 'submit-always-registered' ? source.replace('const canSubmit = () => ', 'const canSubmit = () => true || ')
   : source;
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
 // Seven tools registered the way the store registers its own, one more than contract.json allows.

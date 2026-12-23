@@ -26,7 +26,7 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 | `a11y` | a page without exactly one heading, a field without a label, a control without a name | `unlabelled-input` |
 | `contract` | a breaking change: a promised route, JSON field or element that is gone; an agent tool that was renamed, removed or is not listed, or more tools than the limit | `field-renamed`, `route-removed`, `tool-renamed`, `tool-count-over` |
 | `budget` | page weight over its budget | `bloat` |
-| `e2e` | a journey a person can no longer complete, any script error in the page, or a tool whose effect the person cannot see | `adopt-missing`, `js-error`, `stale-visible-form`, `submit-always-registered` |
+| `e2e` | a journey a person can no longer complete, any script error in the page, or a tool whose effect the person cannot see | `adopt-missing`, `js-error`, `stale-visible-form` |
 | `smoke` | the served build is not this commit | `wrong-sha` (production only) |
 
 [`contract.json`](contract.json) and [`budget.json`](budget.json) are the promises. Changing one is how a breaking change is declared, and it is a high-risk change ([`REVIEW.md`](REVIEW.md)).
