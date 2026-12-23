@@ -84,9 +84,7 @@ fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
 // pages use. searchPets is written out from lib/pets.mjs so the page runs the function the tests run.
 const store = `const STORE = ${JSON.stringify({ base: BASE, flags, pets: pets.map(petView) })};\n${searchPets}\n`;
 const source = fs.readFileSync('site/app.js', 'utf8');
-const appJs = FAULT === 'tool-renamed' ? source.replace("tool('get_pet'", "tool('pet_details'")
-  : FAULT === 'stale-visible-form' ? source.replace('adopter.value = name;', 'adopter.dataset.name = name;')
-  : source;
+const appJs = FAULT === 'tool-renamed' ? source.replace("tool('get_pet'", "tool('pet_details'") : source;
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
 // Seven tools registered the way the store registers its own, one more than contract.json allows.
 const plantedTools = `\n{ const tool = (name) => document.modelContext?.registerTool({ name, description: 'planted', inputSchema: { type: 'object' }, execute: async () => '' }); ${Array.from({ length: 7 }, (_, i) => `tool('planted_${i + 1}');`).join(' ')} }\n`;
