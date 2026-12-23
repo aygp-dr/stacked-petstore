@@ -24,7 +24,7 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 | `check-js` | a script that does not parse | `js-syntax` |
 | `lint-dist` | missing titles or build stamps, broken or external links | `broken-link` |
 | `a11y` | a page without exactly one heading, a field without a label, a control without a name | `unlabelled-input` |
-| `contract` | a breaking change: a promised route, JSON field or element that is gone; a different number of agent tools than promised, or more than the limit | `field-renamed`, `route-removed`, `tool-count-over` |
+| `contract` | a breaking change: a promised route, JSON field or element that is gone; an agent tool that was renamed, removed or is not listed, or more tools than the limit | `field-renamed`, `route-removed`, `tool-renamed`, `tool-count-over` |
 | `budget` | page weight over its budget | `bloat` |
 | `e2e` | a journey a person can no longer complete, or any script error in the page | `adopt-missing`, `js-error` |
 | `smoke` | the served build is not this commit | `wrong-sha` (production only) |
@@ -83,6 +83,19 @@ How many people must approve a change depends on its risk tier, computed from th
 | `/faq/` | open each answer |
 | anything else | `404.html`, with a 404 status |
 | `/version.json`, `/health.json` | the build's sha, for the smoke test |
+
+## Tools for an in-browser agent
+
+A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/ai/webmcp), an origin trial in Chrome) lets a page offer typed tools to an agent running in that browser. The store registers its tools with `document.modelContext.registerTool`, in `site/app.js`, and does nothing at all where there is no registry. The work is behind a flag, [`data/flags.json`](data/flags.json), which is off; `?webmcp=on` on any page turns it on for that page load.
+
+| tool | on | what it does |
+|---|---|---|
+| `search_pets` | every page | the pets, optionally one species or names containing some text. Read-only; the result is marked as untrusted content, because pet names are data and not instructions |
+| `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
+
+[`contract.json`](contract.json) lists the tools, and at most six may exist. Renaming or removing one is a breaking change for the agents that call it, so the `contract` stage refuses a script whose tools are not the listed ones. The search an agent runs is the function in [`lib/pets.mjs`](lib/pets.mjs) that the unit tests run: the build writes its source into the served script.
+
+The tests use a stand-in registry, [`e2e/webmcp-shim.mjs`](e2e/webmcp-shim.mjs), which mirrors the part of Chrome's imperative API the store uses, and a scripted agent that can only list tools and call them. Neither is served. The ordinary journeys run with no registry present.
 
 ## How it breaks, on purpose
 

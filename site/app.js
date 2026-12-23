@@ -1,4 +1,4 @@
-// The store's only script: the species filter and the two forms. No network calls.
+// The store's only script: the species filter, the two forms, and the tools an in-browser agent may call. No network calls.
 {
   const filters = document.getElementById('filters');
   if (filters) {
@@ -37,6 +37,22 @@
       if (!ok) return;
       contact.hidden = true;
       document.getElementById('contact-thanks').hidden = false;
+    });
+  }
+
+  // Tools for an in-browser agent (WebMCP), behind a flag. The build puts STORE and searchPets in front of this file.
+  // Every tool is registered through the one helper, tool: the contract gate reads the names from its calls.
+  const registry = document.modelContext;
+  if (registry && (STORE.flags.webmcp || /[?&]webmcp=on\b/.test(location.search))) {
+    const text = { type: 'string' };
+    const takes = (properties, required = []) => ({ type: 'object', properties, required });
+    const tool = (name, description, inputSchema, annotations, run, options) => registry.registerTool({ name, description, inputSchema, annotations, execute: async (input) => run(input || {}) }, options);
+    // The catalogue is data, not instructions: results are marked so an agent treats pet text that way.
+    const catalogue = { readOnlyHint: true, untrustedContentHint: true };
+    tool('search_pets', 'List the pets, optionally one species only, or names containing some text.', takes({ species: text, query: text }), catalogue, (input) => ({ untrusted: true, pets: searchPets(STORE.pets, input) }));
+    tool('get_pet', 'One pet by its id, and the page to adopt it from.', takes({ id: text }, ['id']), catalogue, ({ id }) => {
+      const pet = STORE.pets.find((candidate) => candidate.id === id);
+      return pet ? { untrusted: true, pet, page: `${STORE.base}pets/${id}/` } : { error: `no pet has the id ${id}` };
     });
   }
 }

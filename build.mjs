@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fault } from './faults.mjs';
-import { ageText, esc, speciesOf } from './lib/pets.mjs';
+import { ageText, esc, petView, searchPets, speciesOf } from './lib/pets.mjs';
 
 const FAULT = fault();
 const SHA = process.env.BUILD_SHA || 'dev';
@@ -13,6 +13,7 @@ const DEPLOY = process.env.DEPLOY === '1';
 if (FAULT === 'build-crash') { console.error('build: planted fault build-crash'); process.exit(1); }
 
 const pets = JSON.parse(fs.readFileSync('data/pets.json', 'utf8'));
+const flags = JSON.parse(fs.readFileSync('data/flags.json', 'utf8'));
 const faqHref = FAULT === 'broken-link' ? `${BASE}faqs/` : `${BASE}faq/`;
 const contactLink = FAULT === 'route-removed' ? '' : `<a href="${BASE}contact/">Contact</a>`;
 // Built at run time so that no file in the repository contains the pattern itself.
@@ -42,7 +43,7 @@ const card = (pet) => `<li class="pet" data-species="${esc(pet.species)}"><a hre
 const species = speciesOf(pets);
 const listPage = layout('Pets', `<h1>Find a pet</h1>
 <div id="filters" role="group" aria-label="Species"><button type="button" data-filter="all" aria-pressed="true">All</button>${species.map((name) => `<button type="button" data-filter="${esc(name)}" aria-pressed="false">${esc(name)}</button>`).join('')}</div>
-<ul id="pets">${pets.map(card).join('\n')}</ul>`);
+<ul id="pets">${searchPets(pets).map(card).join('\n')}</ul>`);
 
 const petPage = (pet) => layout(pet.name, `<h1 id="pet-name">${esc(pet.name)}</h1>
 <p>${esc(pet.species)}, ${ageText(pet.age)}</p>
@@ -79,12 +80,16 @@ for (const [route, html] of Object.entries(pages)) {
 }
 fs.writeFileSync(path.join(OUT, '404.html'), layout('Not found', `<h1 id="not-found">No such page</h1><p><a href="${BASE}">Back to the pets</a></p>`));
 fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
-const appJs = fs.readFileSync('site/app.js', 'utf8');
+// What the page's script is given: where the site is served, the flags, and the catalogue in the words the
+// pages use. searchPets is written out from lib/pets.mjs so the page runs the function the tests run.
+const store = `const STORE = ${JSON.stringify({ base: BASE, flags, pets: pets.map(petView) })};\n${searchPets}\n`;
+const source = fs.readFileSync('site/app.js', 'utf8');
+const appJs = FAULT === 'tool-renamed' ? source.replace("tool('get_pet'", "tool('pet_details'") : source;
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
 // Seven tools registered the way the store registers its own, one more than contract.json allows.
 const plantedTools = `\n{ const tool = (name) => document.modelContext?.registerTool({ name, description: 'planted', inputSchema: { type: 'object' }, execute: async () => '' }); ${Array.from({ length: 7 }, (_, i) => `tool('planted_${i + 1}');`).join(' ')} }\n`;
 const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : FAULT === 'tool-count-over' ? plantedTools : '';
-fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + appJs + scriptSuffix);
+fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + store + appJs + scriptSuffix);
 const servedSha = DEPLOY && FAULT === 'wrong-sha' ? '0000000000000000000000000000000000000000' : SHA;
 fs.writeFileSync(path.join(OUT, 'version.json'), JSON.stringify({ sha: servedSha }) + '\n');
 fs.writeFileSync(path.join(OUT, 'health.json'), JSON.stringify(FAULT === 'field-renamed' ? { state: 'ok', sha: servedSha } : { status: 'ok', sha: servedSha }) + '\n');
