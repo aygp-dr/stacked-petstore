@@ -723,6 +723,36 @@ test('T33', 'lanes: which of the pipeline\'s own files a lane lands: none in the
   invariants(t, lab);
 });
 
+test('T34', 'a branch cut from another open pull request is refused after that pull request has been pushed to; the one underneath lands first, under its own number', async (t, lab) => {
+  const parent = lab.pr('feat: the one underneath, not queued', file('under'), { labels: [] });
+  const cut = lab.forge.prs.get(parent).head;
+  const child = lab.pr('feat: built on top of it', file('over'), { from: `change-${parent}` });
+  // The one underneath gets one more commit after the other was cut from it. The commit the child
+  // was cut from is now the head of no pull request.
+  lab.push(`change-${parent}`, file('under-more'));
+  lab.forge.pushed(parent, { gate: 'success', selftest: 'success' });
+  const before = lab.main();
+  await lab.drive();
+  t.equal('nothing is validated', lab.validations(), []);
+  t.equal('main has not moved', lab.main(), before);
+  t.equal('the one on top is refused and told which pull request it carries', [lab.forge.state(child), lab.labels(child), lab.comments(child).includes(`#${parent}`)], ['open', [LABEL.ejected], true]);
+  t.equal('the refusal is recorded against the one underneath', lab.records().filter((r) => r.kind === 'ejected').map((r) => [r.reason, r.prs.map((p) => p.number), r.against]), [['stacked', [child], `#${parent}`]]);
+  t.equal('the one underneath is not landed behind its back: open, no label, no comment', [lab.forge.state(parent), lab.labels(parent), lab.comments(parent)], ['open', [], '']);
+  t.check('none of its commits is on main', !lab.remote(['rev-list', lab.main()]).split('\n').includes(cut) && !lab.has(lab.main(), 'files/under.txt'));
+  invariants(t, lab);
+  // The one underneath is not stacked on what was cut from it: it lands first, as itself.
+  lab.forge.relabel(parent);
+  await lab.drive();
+  t.equal('the one underneath is validated alone and lands', [lab.validations(), lab.forge.state(parent)], [[String(parent)], 'merged']);
+  t.equal('its landing is its own record', lab.records().filter((r) => r.kind === 'landed').map((r) => r.prs.map((p) => p.number)), [[parent]]);
+  invariants(t, lab);
+  // What the one on top still carries has landed, so it is no longer stacked on anything.
+  lab.forge.relabel(child);
+  await lab.drive();
+  t.equal('then the one on top lands', [lab.validations(), lab.forge.state(child), lab.labels(child)], [[String(parent), String(child)], 'merged', [LABEL.landed]]);
+  invariants(t, lab);
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because
