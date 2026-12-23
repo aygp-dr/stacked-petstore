@@ -24,7 +24,7 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 | `check-js` | a script that does not parse | `js-syntax` |
 | `lint-dist` | missing titles or build stamps, broken or external links | `broken-link` |
 | `a11y` | a page without exactly one heading, a field without a label, a control without a name | `unlabelled-input` |
-| `contract` | a breaking change: a promised route, JSON field or element that is gone | `field-renamed`, `route-removed` |
+| `contract` | a breaking change: a promised route, JSON field or element that is gone; a different number of agent tools than promised, or more than the limit | `field-renamed`, `route-removed`, `tool-count-over` |
 | `budget` | page weight over its budget | `bloat` |
 | `e2e` | a journey a person can no longer complete, or any script error in the page | `adopt-missing`, `js-error` |
 | `smoke` | the served build is not this commit | `wrong-sha` (production only) |

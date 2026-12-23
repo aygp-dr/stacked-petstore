@@ -81,7 +81,9 @@ fs.writeFileSync(path.join(OUT, '404.html'), layout('Not found', `<h1 id="not-fo
 fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
 const appJs = fs.readFileSync('site/app.js', 'utf8');
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
-const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : '';
+// Seven tools registered the way the store registers its own, one more than contract.json allows.
+const plantedTools = `\n{ const tool = (name) => document.modelContext?.registerTool({ name, description: 'planted', inputSchema: { type: 'object' }, execute: async () => '' }); ${Array.from({ length: 7 }, (_, i) => `tool('planted_${i + 1}');`).join(' ')} }\n`;
+const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : FAULT === 'tool-count-over' ? plantedTools : '';
 fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + appJs + scriptSuffix);
 const servedSha = DEPLOY && FAULT === 'wrong-sha' ? '0000000000000000000000000000000000000000' : SHA;
 fs.writeFileSync(path.join(OUT, 'version.json'), JSON.stringify({ sha: servedSha }) + '\n');
