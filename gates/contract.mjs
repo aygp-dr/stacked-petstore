@@ -1,8 +1,9 @@
-// What others rely on: the routes that exist and the fields of the two JSON endpoints.
+// What others rely on: the routes that exist, the fields of the two JSON endpoints, and the tools an in-browser agent is offered.
 // Removing or renaming any of them is a breaking change and has to be made in contract.json, in the same change, where a reviewer sees it.
 import fs from 'node:fs';
 import path from 'node:path';
 import { routesFor } from '../lib/pets.mjs';
+import { declaredTools, toolFindings } from '../lib/tools.mjs';
 
 const OUT = process.env.OUT || 'dist';
 const contract = JSON.parse(fs.readFileSync('contract.json', 'utf8'));
@@ -22,6 +23,8 @@ for (const [route, ids] of Object.entries(contract.ids)) {
   const html = fs.existsSync(path.join(OUT, route, 'index.html')) ? fs.readFileSync(path.join(OUT, route, 'index.html'), 'utf8') : '';
   for (const id of ids) if (!html.includes(`id="${id}"`)) findings.push(`route ${route || '/'}: element #${id} promised by contract.json, not found`);
 }
+const script = fs.existsSync(path.join(OUT, 'app.js')) ? fs.readFileSync(path.join(OUT, 'app.js'), 'utf8') : '';
+findings.push(...toolFindings(declaredTools(script), contract.tools));
 for (const finding of findings) console.error(finding);
 console.log(`contract: ${findings.length} findings`);
 process.exit(findings.length ? 1 : 0);

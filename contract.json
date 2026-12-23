@@ -8,5 +8,6 @@
   "ids": {
     "": ["build", "pets"],
     "contact/": ["build", "contact-form"]
-  }
+  },
+  "tools": {"max": 6, "names": []}
 }
