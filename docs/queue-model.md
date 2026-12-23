@@ -17,7 +17,7 @@ stateDiagram-v2
   [*] --> Open
   Open --> Queued: C1 a collaborator adds the queue label
   Queued --> Queued: C2 not ready (draft, or a check still running)
-  Queued --> Ejected: C3 a check is red, the risk rule says no, or it carries another open pull request
+  Queued --> Ejected: C3 a check is red, the risk rule says no, or it carries commits of another open pull request
   Queued --> NeedsOwner: C4 it changes .github/ or queue/
   Queued --> Grouped: C5 admitted, oldest first
   Grouped --> Conflict: C6 does not merge onto the group
@@ -40,7 +40,7 @@ stateDiagram-v2
 |---|---|
 | Queued, Grouped, InProduction | open, label `queue` |
 | Landed | merged (by GitHub, because its head is now on `main`), label `queue:landed`, a comment naming the commit |
-| Ejected | open, label `queue:ejected`, a comment naming the check, the stage, production, the risk rule's line, or the pull request it carries |
+| Ejected | open, label `queue:ejected`, a comment naming the check, the stage, production, the risk rule's line, or the pull request whose commits it carries |
 | Conflict | open, label `queue:conflict`, a comment naming the paths and what it conflicts with |
 | NeedsOwner | open, label `queue:needs-owner`, a comment naming the paths |
 | Open after C13 | open, no queue label, a comment saying why it was taken out |
@@ -127,10 +127,10 @@ Each is checked after every local test case (`invariants()` in `queue/test.mjs`)
 | I4 | Production serves the commit the `production` tag names, unless the queue is halted for a rollback that did not verify. | M2 before admitting; M13 after any production failure; Q15 otherwise. | T03, T10, T13, T21 | `no-rollback`, `retry-production` |
 | I5 | The update log only grows, and its records are numbered 1..n. | Every append is a compare-and-swap on `refs/queue/log` with the previous record as parent. | every case | `no-log` |
 | I6 | The queue never rewrites a pull request's branch. | The driver only reads heads (M3, M10, M15); a group is built from objects, never by pushing to a branch it does not own. | every case; T07 | `ignore-head-move` |
-| I7 | A pull request is labelled landed exactly when its head is on `main`; it has at most one outcome; every landing is in the log. | C12 and M19; C3, C6, C8, C11. | every case; T02, T04, T19, T24 | `eject-group`, `no-retry`, `retry-twice`, `follow-renames`, `admit-stacked` |
+| I7 | A pull request is labelled landed exactly when its head is on `main`; it has at most one outcome; every landing is in the log. | C12 and M19; C3, C6, C8, C11. | every case; T02, T04, T19, T24, T34, T35 | `eject-group`, `no-retry`, `retry-twice`, `follow-renames`, `admit-stacked`, `stacked-by-head` |
 | I8 | A halt is a recorded state. While halted nothing is admitted and nothing lands. It is cleared only by a logged act that gives a reason, and only when production serves `main`. | M1 on every run, again before M11 and before M17; Q20. | T06, T10, T11, T20, T21 | `ignore-halt` |
 
-Rules about admission are not invariants of the estate, but they are tested the same way: order (T15, `order-by-number`), checks (T16, `ignore-checks`; a check made required later, T25, `exercise-3.31`; a late result for an older commit, T26, `exercise-3.32`: see [`sicp-framing.md`](sicp-framing.md)), the pipeline's own files (T17 and T24, `admit-workflow-changes`), the risk rule (T18, `ignore-risk`), the circuit breaker (T12, `breaker-off`), recovery after a crash (T13, `no-recovery`).
+Rules about admission are not invariants of the estate, but they are tested the same way: order (T15, `order-by-number`), checks (T16, `ignore-checks`; a check made required later, T25, `exercise-3.31`; a late result for an older commit, T26, `exercise-3.32`: see [`sicp-framing.md`](sicp-framing.md)), the pipeline's own files (T17 and T24, `admit-workflow-changes`), the risk rule (T18, `ignore-risk`), what a pull request is stacked on (T24, T34 and T35, `admit-stacked` and `stacked-by-head`: section 11), the circuit breaker (T12, `breaker-off`), recovery after a crash (T13, `no-recovery`).
 
 ## 5. The update log
 
@@ -281,3 +281,38 @@ So the lab lane comes before the hand landing of a change under `queue/`, and do
 - **One staging environment**, shared. The two lanes' validations take turns; a long scenario in the lab lane can make a group of the main lane wait for staging, never for the queue.
 - **The mock's state is a record of runs**, not something served. Anyone who can start `61-env-lab.yml` can change what the lab lane believes its production serves; the lane then halts for drift, and a reset repairs it.
 - **Not run yet on GitHub.** The lab lane is tested against the stand-in. The workflows changed for it run only from `main`, so their first run is after they land.
+
+## 11. Stacked: what a pull request carries
+
+A pull request is **stacked** on another when landing it would land commits of the other, which has not landed. Those commits would reach `main` without the other pull request's checks, approvals or record. The queue refuses it (C3, reason `stacked`) and names the other.
+
+Until 2026-12-22 the driver asked one thing: is another open pull request's *present head* inside this branch. A parent that had been pushed to after its child was cut no longer counted as a parent. The child, labelled alone, was admitted and landed the parent's earlier commits; the parent stayed open with no label, no comment and no record. T34 is that sequence. The rule now compares commits, not where a head happens to be.
+
+A pull request's **own commits** are the ones its head has and the lane's branch does not. For the pull request being admitted, P, and every other open pull request, O (whatever O's base, labelled or not), the first row that applies decides:
+
+| | if | then | why |
+|---|---|---|---|
+| S1 | O's head is one of P's commits | P is stacked on O | O, whole, is inside P. This is the rule as it was. |
+| S2 | P's head is one of O's commits | not stacked on O | P is underneath, and its turn is first. |
+| S3 | O's base is P's branch | not stacked on O | O says itself that it sits on P. |
+| S4 | P holds a head that O had and force-pushed away | P is stacked on O | After a rebase or an amend the parent shares no commit with its child. The forge still records the head that was replaced. |
+| | O holds a head that P force-pushed away | not stacked on O | The same, seen from underneath. |
+| S5 | P and O share a commit | P is stacked on O if O was opened first | Neither holds the other and nothing says whose the shared commits are. They are taken to be those of the lower number. |
+| | they share nothing | unrelated | |
+
+What follows, each a step of T34 or T35:
+
+- **The parent was pushed to after the child was cut.** They share the parent's earlier commits and neither holds the other: S5. The child is refused; the parent is not, and lands first under its own number.
+- **The parent was rebased or amended.** S4.
+- **The parent has landed.** Its commits are on the lane's branch, so they are no longer among the child's own. Not stacked.
+- **The parent was closed without merging.** A closed pull request is not asked about. What the child still carries is then no open pull request's, and all of it is in the child's own diff against the lane's branch: its checks ran on it, its approvals are of it, the risk rule rates it, and the record names it. The child lands, with those commits, under its own number.
+- **The child's base is not the lane's branch.** It is not this lane's and is passed over without a word, as before (T30), for as long as its base is another branch; its `queue` label does nothing until then. Through S3 it does not hold up the pull request it is based on, even when it was opened first. When its base has landed and it is pointed at the lane's branch, it is a pull request like any other.
+- **Another open pull request's commits cannot be read** (its branch is gone, the fetch failed). Whether P carries them cannot be said, and not knowing is not a no: P is passed over for that run, unblamed, and the run's output says why.
+
+What this does not do:
+
+- **S5 is a convention, not a fact.** A forge does not record that a commit was once a branch's head unless it was force-pushed away, so when two pull requests share commits and neither contains the other, nothing says which one is the parent. The one opened first usually is. When it is not (a pull request split out of an older one and then pushed to, both based on the lane's branch), the older one is admitted and the newer one refused, which is the wrong way round. Naming the base (S3) is what avoids it.
+- **A copy is not the commit.** A cherry-picked or squashed copy of another pull request's work has other commit ids. It is not seen as shared; it merges or conflicts like any other change.
+- **It is asked at admission.** A member's own head, label, checks and approvals are read again before the deploy and before the landing (M10, M15). What it is stacked on is not.
+- **A stack still lands one pull request a pass.** Labelling a whole stack admits the bottom and ejects every one above it as `stacked`, each pass. Holding them instead is not built.
+- **On GitHub** the open pull requests are read with one GraphQL query a page, because the REST list does not carry force pushes; the last 100 force pushes of a pull request are read. The query was run by hand against this repository with a person's token (read only). It has not run with the workflow token, and no pull request here has been force-pushed, so S4 has been seen only against the stand-in.

@@ -54,7 +54,31 @@ export class GitHubForge {
 
   pages(route) { return JSON.parse(this.read(['api', '--paginate', '--slurp', `repos/${this.repo}/${route}`]) || '[]').flat(); }
 
-  async openHeads() { return this.pages('pulls?state=open&per_page=100').map((pr) => ({ number: pr.number, head: pr.head.sha })); }
+  // Every open pull request, whatever its base: its head, where to fetch it, the branch it is on (when that
+  // branch is in this repository), the branch it is based on, and the heads it had and force-pushed away.
+  // GitHub records a force push with the commit it replaced; a head that was only pushed over is still
+  // inside the present head, and nothing records that it was one. One GraphQL call a page: the REST list
+  // of pull requests does not carry the force pushes.
+  async openHeads() {
+    const [owner, name] = this.repo.split('/');
+    const query = `query($owner: String!, $name: String!, $endCursor: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequests(states: OPEN, first: 50, after: $endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            number headRefOid headRefName baseRefName isCrossRepository
+            timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 100) { nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } } } }
+          }
+        }
+      }
+    }`;
+    const pages = JSON.parse(this.read(['api', 'graphql', '--paginate', '--slurp', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`]) || '[]');
+    return pages.flatMap((page) => page.data.repository.pullRequests.nodes).map((pr) => ({
+      number: pr.number, head: pr.headRefOid, fetchRef: `refs/pull/${pr.number}/head`, base: pr.baseRefName,
+      ref: pr.isCrossRepository ? null : pr.headRefName,
+      replaced: pr.timelineItems.nodes.map((event) => event.beforeCommit?.oid).filter(Boolean),
+    }));
+  }
 
   post(route, body, method = 'POST') { return this.gh(['api', '-X', method, `repos/${this.repo}/${route}`, '--input', '-'], { input: JSON.stringify(body) }).out; }
 

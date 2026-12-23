@@ -503,7 +503,7 @@ test('T24', 'a branch that carries another open pull request is refused; so is o
   lab.pr('feat: ordinary', file('ordinary'));
   await lab.drive();
   t.equal('only the ordinary change is validated', lab.validations(), ['4']);
-  t.equal('the stacked one is refused and told which pull request it carries', [lab.labels(2), lab.comments(2).includes('contains #1')], [[LABEL.ejected], true]);
+  t.equal('the stacked one is refused and told which pull request it carries', [lab.labels(2), lab.comments(2).includes('contains commits of #1')], [[LABEL.ejected], true]);
   t.equal('the one underneath is not landed behind its back', [lab.forge.state(1), lab.labels(1)], ['open', []]);
   t.equal('a change to queue/ is for the owner', [lab.labels(3), lab.comments(3).includes(`\`${guarded}\``)], [[LABEL.needsOwner], true]);
   invariants(t, lab);
@@ -750,6 +750,100 @@ test('T34', 'a branch cut from another open pull request is refused after that p
   lab.forge.relabel(child);
   await lab.drive();
   t.equal('then the one on top lands', [lab.validations(), lab.forge.state(child), lab.labels(child)], [[String(parent), String(child)], 'merged', [LABEL.landed]]);
+  invariants(t, lab);
+});
+
+test('T35', 'stacked is decided from commits: a parent that was amended, one that was closed, a base that is named, commits nobody had as a head, and commits that cannot be read', async (t, lab) => {
+  const green = { gate: 'success', selftest: 'success' };
+  const refused = (number, against) => [lab.forge.state(number), lab.labels(number), lab.comments(number).includes(`contains commits of #${against}`)];
+  // 1. The parent is amended and force-pushed after the child was cut. No commit of the child is in the
+  //    parent now; the child holds a head the parent had and replaced.
+  const parent = lab.pr('feat: underneath, then amended', file('amended'), { labels: [] });
+  const child = lab.pr('feat: on top of the first version', file('amended-over'), { from: `change-${parent}` });
+  lab.amend(`change-${parent}`, file('amended-again'));
+  lab.forge.pushed(parent, green);
+  await lab.drive();
+  t.equal('nothing is validated', lab.validations(), []);
+  t.equal('the child is refused: it carries what the parent was', refused(child, parent), ['open', [LABEL.ejected], true]);
+  invariants(t, lab);
+  // 2. The parent is closed without merging. What the child carries is then no open pull request's: it is
+  //    all in the child's own diff against main, so the child's checks, approvals and record cover it.
+  lab.forge.prs.get(parent).closed = true;
+  lab.forge.relabel(child);
+  await lab.drive();
+  t.equal('the child lands, with the parent\'s first version, under its own number', [lab.forge.state(child), lab.has(lab.main(), 'files/amended.txt'), lab.has(lab.main(), 'files/amended-again.txt'), lab.records().at(-1).prs.map((p) => p.number)], ['merged', true, false, [child]]);
+  t.equal('the closed one stays closed and unlabelled', [lab.forge.state(parent), lab.labels(parent)], ['closed', []]);
+  invariants(t, lab);
+  // 3. A base that is named. The pull request on top was opened first and says what it is based on; the one
+  //    underneath was opened later and has moved since. The one underneath is not stacked on the one on top.
+  lab.change('under', file('named'));
+  const top = lab.pr('feat: opened first, based on the branch underneath', file('named-over'), { from: 'under', base: 'under' });
+  const under = ++lab.numbers;
+  lab.forge.open({ number: under, title: 'feat: the branch underneath, opened later', ref: 'under' });
+  lab.push('under', file('named-more'));
+  lab.forge.pushed(under, green);
+  await lab.drive();
+  t.equal('the one underneath lands', [lab.validations().at(-1), lab.forge.state(under)], [String(under), 'merged']);
+  t.equal('the one on top is not this lane\'s while its base is another branch: open, labelled, no word', [lab.forge.state(top), lab.labels(top), lab.comments(top)], ['open', ['queue'], '']);
+  invariants(t, lab);
+  lab.forge.prs.get(top).base = BRANCH;
+  lab.forge.relabel(top);
+  await lab.drive();
+  t.equal('pointed at the lane\'s branch once its base has landed, it lands', [lab.validations().at(-1), lab.forge.state(top)], [String(top), 'merged']);
+  invariants(t, lab);
+  // 4. Two pull requests cut from a commit that was never the head of either. Neither holds the other and
+  //    neither names the other: the shared commit is taken to be that of the one opened first.
+  lab.change('shared', file('shared'));
+  const elder = lab.pr('feat: opened first', file('elder'), { from: 'shared', labels: [] });
+  const junior = lab.pr('feat: opened second', file('junior'), { from: 'shared' });
+  const landings = lab.validations().length;
+  await lab.drive();
+  t.equal('the one opened second is refused', [lab.validations().length, ...refused(junior, elder)], [landings, 'open', [LABEL.ejected], true]);
+  lab.forge.relabel(elder);
+  await lab.drive();
+  t.equal('the one opened first lands the shared commit', [lab.validations().at(-1), lab.forge.state(elder), lab.has(lab.main(), 'files/shared.txt')], [String(elder), 'merged', true]);
+  lab.forge.relabel(junior);
+  await lab.drive();
+  t.equal('then the other lands', [lab.validations().at(-1), lab.forge.state(junior)], [String(junior), 'merged']);
+  invariants(t, lab);
+  // 5. Another open pull request's commits cannot be read (its branch is gone from the remote and this
+  //    clone never had it). Whether the labelled one carries them cannot be said: it waits, unblamed.
+  const unread = lab.pr('feat: its branch will go missing', file('unread'), { labels: [] });
+  const waiting = lab.pr('feat: unrelated, labelled', file('waiting'));
+  lab.remote(['update-ref', '-d', `refs/heads/change-${unread}`]);
+  const tried = lab.validations().length;
+  await lab.drive();
+  t.equal('it is passed over: not validated, not ejected, not told off', [lab.validations().length, lab.forge.state(waiting), lab.labels(waiting), lab.comments(waiting)], [tried, 'open', ['queue'], '']);
+  t.check('and the run says why', lab.lines.some((line) => line.includes(`#${waiting} passed over`) && line.includes('could not be read')), lab.lines.slice(-3).join(' | '));
+  lab.remote(['update-ref', `refs/heads/change-${unread}`, lab.forge.prs.get(unread).head]);
+  await lab.drive();
+  t.equal('once they can be read, it lands', [lab.validations().at(-1), lab.forge.state(waiting)], [String(waiting), 'merged']);
+  invariants(t, lab);
+  // 6. Which one is underneath is read from the commits before the numbers. A pull request is opened for the
+  //    lower part of an older one (split out of it): the older one holds the newer one's head, whole.
+  lab.change('lower', file('lower'));
+  const whole = lab.pr('feat: opened first, holds both parts', file('upper'), { from: 'lower' });
+  const part = ++lab.numbers;
+  lab.forge.open({ number: part, title: 'feat: the lower part, opened later', ref: 'lower' });
+  await lab.drive();
+  t.equal('the lower part lands, though it was opened later', [lab.validations().at(-1), lab.forge.state(part)], [String(part), 'merged']);
+  t.equal('the older one, which holds it, is refused for that run', refused(whole, part), ['open', [LABEL.ejected], true]);
+  lab.forge.relabel(whole);
+  await lab.drive();
+  t.equal('and lands after it', [lab.validations().at(-1), lab.forge.state(whole)], [String(whole), 'merged']);
+  invariants(t, lab);
+  // 7. The same, after the lower part was amended: the older one holds a head the newer one replaced, and
+  //    shares an earlier commit with it. The amended one is underneath; the numbers do not get to say otherwise.
+  lab.change('lower-two', file('lower-two-a'));
+  lab.push('lower-two', file('lower-two-b'));
+  const holder = lab.pr('feat: opened first, on the first version', file('upper-two'), { from: 'lower-two', labels: [] });
+  const amended = ++lab.numbers;
+  lab.forge.open({ number: amended, title: 'feat: the lower part, opened later and amended', ref: 'lower-two' });
+  lab.amend('lower-two', file('lower-two-c'));
+  lab.forge.pushed(amended, green);
+  await lab.drive();
+  t.equal('the amended lower part lands', [lab.validations().at(-1), lab.forge.state(amended)], [String(amended), 'merged']);
+  t.equal('the one on its first version was not labelled and is untouched', [lab.forge.state(holder), lab.labels(holder), lab.comments(holder)], ['open', [], '']);
   invariants(t, lab);
 });
 
