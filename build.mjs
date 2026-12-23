@@ -48,7 +48,7 @@ const listPage = layout('Pets', `<h1>Find a pet</h1>
 const petPage = (pet) => layout(pet.name, `<h1 id="pet-name">${esc(pet.name)}</h1>
 <p>${esc(pet.species)}, ${ageText(pet.age)}</p>
 ${FAULT === 'adopt-missing' ? '' : `<button type="button" id="adopt">Adopt ${esc(pet.name)}</button>`}
-<form id="adopt-form" hidden novalidate data-pet="${esc(pet.name)}">
+<form id="adopt-form" hidden novalidate data-id="${esc(pet.id)}" data-pet="${esc(pet.name)}">
 ${FAULT === 'unlabelled-input' ? '' : '<label for="adopter">Your name</label>'}<input id="adopter" name="adopter" autocomplete="name">
 <p id="adopt-error" class="error" hidden>Enter your name.</p>
 <button type="submit">Send request</button>

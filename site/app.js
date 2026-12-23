@@ -54,5 +54,14 @@
       const pet = STORE.pets.find((candidate) => candidate.id === id);
       return pet ? { untrusted: true, pet, page: `${STORE.base}pets/${id}/` } : { error: `no pet has the id ${id}` };
     });
+
+    if (adopt && adoptForm) {
+      const adopter = document.getElementById('adopter');
+      const done = document.getElementById('adopted');
+      const pet = adoptForm.dataset.id;
+      // One state for people and agents: the form on the page. Nothing is kept beside it.
+      const request = () => ({ pet, name: adopter.value.trim(), open: !adoptForm.hidden, sent: !done.hidden });
+      tool('get_adoption_request', 'The adoption request on this page, as its form shows it.', takes({}), { readOnlyHint: true }, request);
+    }
   }
 }

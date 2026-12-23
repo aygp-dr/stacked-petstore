@@ -92,6 +92,7 @@ A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/a
 |---|---|---|
 | `search_pets` | every page | the pets, optionally one species or names containing some text. Read-only; the result is marked as untrusted content, because pet names are data and not instructions |
 | `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
+| `get_adoption_request` | a pet's page | the adoption request as the form on the page shows it: the pet, the name typed so far, whether the form is open, whether it was sent. Read-only. The form is the only state; the tool keeps no copy |
 
 [`contract.json`](contract.json) lists the tools, and at most six may exist. Renaming or removing one is a breaking change for the agents that call it, so the `contract` stage refuses a script whose tools are not the listed ones. The search an agent runs is the function in [`lib/pets.mjs`](lib/pets.mjs) that the unit tests run: the build writes its source into the served script.
 
