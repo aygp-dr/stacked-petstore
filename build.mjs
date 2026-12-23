@@ -55,6 +55,7 @@ ${FAULT === 'unlabelled-input' ? '' : '<label for="adopter">Your name</label>'}<
 <p id="adopt-error" class="error" hidden>Enter your name.</p>
 <button type="submit">Send request</button>
 </form>
+<div id="adopt-confirm" role="alert" hidden><p></p><button type="button" data-confirm="yes">Confirm</button> <button type="button" data-confirm="no">Cancel</button></div>
 <p id="adopted" hidden></p>`);
 
 const pages = {

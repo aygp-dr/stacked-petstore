@@ -94,6 +94,7 @@ Where the browser has a tool registry ([WebMCP](https://developer.chrome.com/doc
 | `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
 | `get_adoption_request` | a pet's page | the adoption request as the form on the page shows it: the pet, the name typed so far, whether the form is open, whether it was sent. Read-only. The form is the only state; the tool keeps no copy |
 | `set_adoption_request` | a pet's page | fills in the form the person sees. It takes the whole request (the pet id and the adopter's name), so calling it twice with the same request changes nothing, and a request for another pet is refused. It does not send anything |
+| `submit_adoption` | a pet's page, only while its form is open and has a name | asks the person to send the request, and waits for their answer. It is marked consequential. Nothing is sent by a tool call: the page shows the request with Confirm and Cancel, and only a person's own press of Confirm sends it. A press made by script does not count |
 
 **The feature is untested against a real implementation.** WebMCP is an origin trial in Chrome and this site has no trial token, so no browser the pipeline can start has a tool registry. Nothing here has run against one.
 
