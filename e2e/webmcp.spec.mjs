@@ -90,6 +90,55 @@ test('get_adoption_request reads the form the person sees, at every step of thei
   expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: 'Sam', open: false, sent: true });
 });
 
+test('set_adoption_request fills in the form the person sees, and the person can send it', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  const tool = (await listTools(page)).find((offered) => offered.name === 'set_adoption_request');
+  expect(tool.annotations).toEqual({ readOnlyHint: false, untrustedContentHint: false, consequentialHint: false });
+  expect(tool.inputSchema.required).toEqual(['pet', 'name']);
+
+  expect(await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: ' Sam ' })).toEqual({ changed: true, request: { pet: 'biscuit', name: 'Sam', open: true, sent: false } });
+  // What the tool set is what the page shows: the form is open and its field holds the name.
+  await expect(page.locator('#adopt-form')).toBeVisible();
+  await expect(page.getByLabel('Your name')).toHaveValue('Sam');
+  await expect(page.locator('#adopted')).toBeHidden();
+  // The person carries on with the page's own button.
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await expect(page.locator('#adopted')).toHaveText('Request sent for Biscuit, Sam.');
+});
+
+test('the same request again changes nothing; a different one replaces it whole', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/miso/');
+  await page.evaluate(() => { window.heard = 0; document.getElementById('adopter').addEventListener('input', () => { window.heard += 1; }); });
+  const request = { pet: 'miso', name: 'Sam' };
+  expect((await callTool(page, 'set_adoption_request', request)).changed).toBe(true);
+  expect(await callTool(page, 'set_adoption_request', request)).toEqual({ changed: false, request: { ...request, open: true, sent: false } });
+  expect(await callTool(page, 'set_adoption_request', request)).toEqual({ changed: false, request: { ...request, open: true, sent: false } });
+  // The page was told once, as it would be told of a person's typing; the repeats told it nothing.
+  expect(await page.evaluate(() => window.heard)).toBe(1);
+
+  // A person edits the field; the agent's next full request replaces what is there.
+  await page.getByLabel('Your name').fill('Sam and Alex');
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'miso', name: 'Sam and Alex', open: true, sent: false });
+  expect(await callTool(page, 'set_adoption_request', { pet: 'miso', name: 'Alex' })).toEqual({ changed: true, request: { pet: 'miso', name: 'Alex', open: true, sent: false } });
+  await expect(page.getByLabel('Your name')).toHaveValue('Alex');
+});
+
+test('a request for another pet, without a name, or after sending is refused and changes nothing', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  expect(await callTool(page, 'set_adoption_request', { pet: 'miso', name: 'Sam' })).toEqual({ error: 'this page is for biscuit' });
+  expect(await callTool(page, 'set_adoption_request', { pet: 'biscuit' })).toEqual({ error: 'name must be text' });
+  await expect(page.locator('#adopt-form')).toBeHidden();
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: '', open: false, sent: false });
+
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
+  await page.getByRole('button', { name: 'Send request' }).click();
+  expect(await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Alex' })).toEqual({ error: 'the request was already sent' });
+  await expect(page.locator('#adopted')).toHaveText('Request sent for Biscuit, Sam.');
+});
+
 test('an agent is offered exactly the tools the contract lists', async ({ page }) => {
   await withRegistry(page);
   await visit(page, 'pets/biscuit/');
