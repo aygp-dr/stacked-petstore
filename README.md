@@ -93,6 +93,7 @@ Where the browser has a tool registry ([WebMCP](https://developer.chrome.com/doc
 | `search_pets` | every page | the pets, optionally one species or names containing some text. Read-only; the result is marked as untrusted content, because pet names are data and not instructions |
 | `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
 | `get_adoption_request` | a pet's page | the adoption request as the form on the page shows it: the pet, the name typed so far, whether the form is open, whether it was sent. Read-only. The form is the only state; the tool keeps no copy |
+| `set_adoption_request` | a pet's page | fills in the form the person sees. It takes the whole request (the pet id and the adopter's name), so calling it twice with the same request changes nothing, and a request for another pet is refused. It does not send anything |
 
 **The feature is untested against a real implementation.** WebMCP is an origin trial in Chrome and this site has no trial token, so no browser the pipeline can start has a tool registry. Nothing here has run against one.
 

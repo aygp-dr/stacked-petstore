@@ -62,6 +62,18 @@
       // One state for people and agents: the form on the page. Nothing is kept beside it.
       const request = () => ({ pet, name: adopter.value.trim(), open: !adoptForm.hidden, sent: !done.hidden });
       tool('get_adoption_request', 'The adoption request on this page, as its form shows it.', takes({}), { readOnlyHint: true }, request);
+      tool('set_adoption_request', 'Fill in the adoption form on this page. Give the whole request: the pet id and the name of the adopter.', takes({ pet: text, name: text }, ['pet', 'name']), {}, (input) => {
+        if (input.pet !== pet) return { error: `this page is for ${pet}` };
+        if (typeof input.name !== 'string') return { error: 'name must be text' };
+        if (!done.hidden) return { error: 'the request was already sent' };
+        const name = input.name.trim();
+        const changed = adoptForm.hidden || adopter.value !== name;
+        adoptForm.hidden = false;
+        adopter.value = name;
+        // Tell the page what a person's typing would have told it.
+        if (changed) adopter.dispatchEvent(new Event('input', { bubbles: true }));
+        return { changed, request: request() };
+      });
     }
   }
 }
