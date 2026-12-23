@@ -24,7 +24,7 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 | `check-js` | a script that does not parse | `js-syntax` |
 | `lint-dist` | missing titles or build stamps, broken or external links | `broken-link` |
 | `a11y` | a page without exactly one heading, a field without a label, a control without a name | `unlabelled-input` |
-| `contract` | a breaking change: a promised route, JSON field or element that is gone; a different number of agent tools than promised, or more than the limit | `field-renamed`, `route-removed`, `tool-count-over` |
+| `contract` | a breaking change: a promised route, JSON field or element that is gone | `field-renamed`, `route-removed` |
 | `budget` | page weight over its budget | `bloat` |
 | `e2e` | a journey a person can no longer complete, or any script error in the page | `adopt-missing`, `js-error` |
 | `smoke` | the served build is not this commit | `wrong-sha` (production only) |
@@ -83,6 +83,20 @@ How many people must approve a change depends on its risk tier, computed from th
 | `/faq/` | open each answer |
 | anything else | `404.html`, with a 404 status |
 | `/version.json`, `/health.json` | the build's sha, for the smoke test |
+
+## Tools for an in-browser agent: carried by the pipeline, not validated by it
+
+Later changes in this series let a page offer typed tools to an agent running in the browser, through the tool registry of [WebMCP](https://developer.chrome.com/docs/ai/webmcp). This one puts nothing of that in the site; it adds a developer check for it.
+
+**The feature is untested against a real implementation.** WebMCP is an origin trial in Chrome and this site has no trial token, so no browser the pipeline can start has a tool registry. Nothing here has run against one.
+
+So the pipeline says nothing about the tools, here or in the changes that follow: `contract.json` promises nothing about them, no stage of the gate looks at them, and `selftest` plants no fault in them.
+
+### A developer check, outside the gate
+
+`npm run check:tools` runs the tools against a stand-in for the API that is not available to test against. [`tools-check/registry.mjs`](tools-check/registry.mjs) mirrors the part of the registry that one documentation page describes (Chrome's [imperative API](https://developer.chrome.com/docs/ai/webmcp/imperative-api) page, as read on 2026-12-22), and a scripted agent that can only list tools and call them uses whatever the pages offer. [`tools-check/expected.json`](tools-check/expected.json) lists the tools it expects.
+
+It is a developer's aid, not validation. Passing shows that the store's code agrees with the stand-in, and the stand-in is one reading of one page about an API that is still changing. No workflow runs it, and neither `gate.mjs` nor the gate's `node --test` does.
 
 ## How it breaks, on purpose
 
