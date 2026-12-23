@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fault } from './faults.mjs';
-import { ageText, esc, speciesOf } from './lib/pets.mjs';
+import { ageText, esc, petView, searchPets, speciesOf } from './lib/pets.mjs';
 
 const FAULT = fault();
 const SHA = process.env.BUILD_SHA || 'dev';
@@ -13,6 +13,9 @@ const DEPLOY = process.env.DEPLOY === '1';
 if (FAULT === 'build-crash') { console.error('build: planted fault build-crash'); process.exit(1); }
 
 const pets = JSON.parse(fs.readFileSync('data/pets.json', 'utf8'));
+// FLAG_WEBMCP=on|off builds the site with the flag in that state whatever data/flags.json says: the e2e stage
+// uses it to run the journeys against both.
+const flags = { ...JSON.parse(fs.readFileSync('data/flags.json', 'utf8')), ...(process.env.FLAG_WEBMCP ? { webmcp: process.env.FLAG_WEBMCP === 'on' } : {}) };
 const faqHref = FAULT === 'broken-link' ? `${BASE}faqs/` : `${BASE}faq/`;
 const contactLink = FAULT === 'route-removed' ? '' : `<a href="${BASE}contact/">Contact</a>`;
 // Built at run time so that no file in the repository contains the pattern itself.
@@ -79,10 +82,13 @@ for (const [route, html] of Object.entries(pages)) {
 }
 fs.writeFileSync(path.join(OUT, '404.html'), layout('Not found', `<h1 id="not-found">No such page</h1><p><a href="${BASE}">Back to the pets</a></p>`));
 fs.copyFileSync('site/style.css', path.join(OUT, 'style.css'));
+// What the page's script is given: where the site is served, the flags, and the catalogue in the words the
+// pages use. searchPets is written out from lib/pets.mjs, so the page runs the function the developer check tests.
+const store = `const STORE = ${JSON.stringify({ base: BASE, flags, pets: pets.map(petView) })};\n${searchPets}\n`;
 const appJs = fs.readFileSync('site/app.js', 'utf8');
 const scriptPrefix = FAULT === 'js-error' ? 'throw new Error("planted fault js-error");\n' : FAULT === 'js-syntax' ? 'function (\n' : '';
 const scriptSuffix = FAULT === 'bloat' ? `\n/* ${'x'.repeat(20000)} */\n` : '';
-fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + appJs + scriptSuffix);
+fs.writeFileSync(path.join(OUT, 'app.js'), scriptPrefix + store + appJs + scriptSuffix);
 const servedSha = DEPLOY && FAULT === 'wrong-sha' ? '0000000000000000000000000000000000000000' : SHA;
 fs.writeFileSync(path.join(OUT, 'version.json'), JSON.stringify({ sha: servedSha }) + '\n');
 fs.writeFileSync(path.join(OUT, 'health.json'), JSON.stringify(FAULT === 'field-renamed' ? { state: 'ok', sha: servedSha } : { status: 'ok', sha: servedSha }) + '\n');

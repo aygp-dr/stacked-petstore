@@ -10,14 +10,70 @@ const pageErrors = [];
 test.beforeEach(({ page }) => { pageErrors.length = 0; page.on('pageerror', (error) => pageErrors.push(error.message)); });
 test.afterEach(() => { expect(pageErrors, 'uncaught errors in the page').toEqual([]); });
 
-test('a browser with a tool registry is offered no tool this check does not expect', async ({ page }) => {
+// The flag is off in the build until the last change of this series; this turns it on for one page load.
+const visit = (page, route) => page.goto(`${route}?webmcp=on`);
+const ROUTES = ['./', 'pets/', 'pets/biscuit/', 'faq/', 'contact/'];
+
+test('the flag is off in the build: a browser with a tool registry is offered nothing', async ({ page }) => {
   await withRegistry(page);
-  for (const route of ['./', 'pets/biscuit/', 'faq/', 'contact/']) {
+  for (const route of ROUTES) {
     await page.goto(route);
+    expect(await toolNames(page), `tools offered at ${route}`).toEqual([]);
+  }
+});
+
+test('with the flag on, no page offers a tool this check does not expect', async ({ page }) => {
+  await withRegistry(page);
+  for (const route of ROUTES) {
+    await visit(page, route);
     const offered = await toolNames(page);
     expect(offered.length, `tools offered at ${route}`).toBeLessThanOrEqual(promised.max);
     expect(promised.names, `tools offered at ${route}`).toEqual(expect.arrayContaining(offered));
   }
+});
+
+test('every page offers the catalogue tools, read-only and marked as untrusted content', async ({ page }) => {
+  await withRegistry(page);
+  for (const route of ROUTES) {
+    await visit(page, route);
+    const tools = (await listTools(page)).filter((tool) => ['search_pets', 'get_pet'].includes(tool.name));
+    expect(tools.map((tool) => tool.name), `catalogue tools at ${route}`).toEqual(['get_pet', 'search_pets']);
+    for (const tool of tools) expect(tool.annotations, tool.name).toEqual({ readOnlyHint: true, untrustedContentHint: true, consequentialHint: false });
+  }
+});
+
+test('search_pets answers with the pets the page shows, in the page\'s words', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/');
+  const all = await callTool(page, 'search_pets', {});
+  expect(all.untrusted).toBe(true);
+  const shown = await page.locator('#pets .pet').evaluateAll((cards) => cards.map((card) => `${card.querySelector('a').textContent}: ${card.querySelector('span').textContent}`));
+  expect(all.pets.map((pet) => `${pet.name}: ${pet.species}, ${pet.age}`)).toEqual(shown);
+
+  // The species filter a person clicks and the tool an agent calls agree.
+  await page.getByRole('button', { name: 'cat', exact: true }).click();
+  const visible = await page.locator('#pets .pet:visible a').allTextContents();
+  expect(visible).toHaveLength(3);
+  expect((await callTool(page, 'search_pets', { species: 'cat' })).pets.map((pet) => pet.name)).toEqual(visible);
+
+  expect((await callTool(page, 'search_pets', { query: 'wobbles' })).pets.map((pet) => pet.id)).toEqual(['captain']);
+  expect(await callTool(page, 'search_pets', { species: 'dog', query: 'no such name' })).toEqual({ untrusted: true, pets: [] });
+});
+
+test('get_pet returns one pet and the page to adopt it from; an unknown id is refused', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'faq/');
+  expect(await callTool(page, 'get_pet', { id: 'no-such-pet' })).toEqual({ error: 'no pet has the id no-such-pet' });
+  const found = await callTool(page, 'get_pet', { id: 'miso' });
+  expect(found).toEqual({ untrusted: true, pet: { id: 'miso', name: 'Miso', species: 'cat', age: '5 years' }, page: expect.stringMatching(/\/pets\/miso\/$/) });
+  await page.goto(found.page);
+  await expect(page.locator('#pet-name')).toHaveText(found.pet.name);
+});
+
+test('an agent is offered exactly the tools this check expects', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, './');
+  expect(await toolNames(page)).toEqual([...promised.names].sort());
 });
 
 test('the stand-in registry lists what a page registers and runs it', async ({ page }) => {

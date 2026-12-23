@@ -86,11 +86,22 @@ How many people must approve a change depends on its risk tier, computed from th
 
 ## Tools for an in-browser agent: carried by the pipeline, not validated by it
 
-Later changes in this series let a page offer typed tools to an agent running in the browser, through the tool registry of [WebMCP](https://developer.chrome.com/docs/ai/webmcp). This one puts nothing of that in the site; it adds a developer check for it.
+Where the browser has a tool registry ([WebMCP](https://developer.chrome.com/docs/ai/webmcp)), the store offers typed tools to an agent running in that browser. It registers them with `document.modelContext.registerTool`, in `site/app.js`, and does nothing where there is no registry. The feature is behind a flag, [`data/flags.json`](data/flags.json), which is off; `?webmcp=on` on any page turns it on for that page load.
+
+| tool | on | what it is meant to do |
+|---|---|---|
+| `search_pets` | every page | the pets, optionally one species or names containing some text. Read-only; the result is marked as untrusted content, because pet names are data and not instructions |
+| `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
 
 **The feature is untested against a real implementation.** WebMCP is an origin trial in Chrome and this site has no trial token, so no browser the pipeline can start has a tool registry. Nothing here has run against one.
 
-So the pipeline says nothing about the tools, here or in the changes that follow: `contract.json` promises nothing about them, no stage of the gate looks at them, and `selftest` plants no fault in them.
+What the pipeline vouches for is that the site still works with the feature in it:
+
+- the journeys a person makes pass with the flag off and with it on, in a browser with no registry. The `e2e` stage builds the site a second time with the flag flipped (`FLAG_WEBMCP`) and runs every journey against both builds;
+- no script error and no unhandled rejection in the page during those journeys, in either state;
+- the weight budget, accessibility, and the routes and ids of the contract hold with the feature's code in the site.
+
+What it does not vouch for: that any tool works, is offered when it should be, or does what its description says. `contract.json` promises nothing about tools, no stage of the gate looks at them, and `selftest` plants no fault in them.
 
 ### A developer check, outside the gate
 
