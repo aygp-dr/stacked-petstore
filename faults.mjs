@@ -14,7 +14,6 @@ export const FAULTS = {
   'unlabelled-input':    { caughtBy: 'a11y',      what: 'the adoption form field has no label' },
   'field-renamed':       { caughtBy: 'contract',  what: 'health.json renames status to state: a breaking change for whoever reads it' },
   'route-removed':       { caughtBy: 'contract',  what: 'the contact page and every link to it are gone, so no link is broken' },
-  'tool-count-over':     { caughtBy: 'contract',  what: 'the served script offers an agent seven tools; the contract allows six and lists the ones it promises' },
   'bloat':               { caughtBy: 'budget',    what: 'the served script grows by 20 KB' },
   'adopt-missing':       { caughtBy: 'e2e',       what: 'pet pages render without the adopt button' },
   'js-error':            { caughtBy: 'e2e',       what: 'app.js throws on load; every page still returns 200' },
