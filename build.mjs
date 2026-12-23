@@ -13,7 +13,9 @@ const DEPLOY = process.env.DEPLOY === '1';
 if (FAULT === 'build-crash') { console.error('build: planted fault build-crash'); process.exit(1); }
 
 const pets = JSON.parse(fs.readFileSync('data/pets.json', 'utf8'));
-const flags = JSON.parse(fs.readFileSync('data/flags.json', 'utf8'));
+// FLAG_WEBMCP=on|off builds the site with the flag in that state whatever data/flags.json says: the e2e stage
+// uses it to run the journeys against both.
+const flags = { ...JSON.parse(fs.readFileSync('data/flags.json', 'utf8')), ...(process.env.FLAG_WEBMCP ? { webmcp: process.env.FLAG_WEBMCP === 'on' } : {}) };
 const faqHref = FAULT === 'broken-link' ? `${BASE}faqs/` : `${BASE}faq/`;
 const contactLink = FAULT === 'route-removed' ? '' : `<a href="${BASE}contact/">Contact</a>`;
 // Built at run time so that no file in the repository contains the pattern itself.

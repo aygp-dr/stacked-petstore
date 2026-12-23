@@ -97,7 +97,8 @@ Where the browser has a tool registry ([WebMCP](https://developer.chrome.com/doc
 
 What the pipeline vouches for is that the site still works with the feature in it:
 
-- the journeys a person makes pass, with no script error in the page, in a browser with no registry;
+- the journeys a person makes pass with the flag off and with it on, in a browser with no registry. The `e2e` stage builds the site a second time with the flag flipped (`FLAG_WEBMCP`) and runs every journey against both builds;
+- no script error and no unhandled rejection in the page during those journeys, in either state;
 - the weight budget, accessibility, and the routes and ids of the contract hold with the feature's code in the site.
 
 What it does not vouch for: that any tool works, is offered when it should be, or does what its description says. `contract.json` promises nothing about tools, no stage of the gate looks at them, and `selftest` plants no fault in them.
