@@ -1,9 +1,10 @@
-// A stand-in for the browser's tool registry (WebMCP) and a scripted agent that uses it. For the
-// tests only: it is never served and it is not a polyfill. Playwright injects the registry before
-// the page's own script runs, so the page meets it the way it would meet the real one.
+// A stand-in for the browser's tool registry (WebMCP) and a scripted agent that uses it. A developer
+// check (npm run check:tools), not part of the gate: there is no real registry to test against, so what
+// passes here agrees with this file and proves nothing about a browser. It is never served and it is
+// not a polyfill. Playwright injects the registry before the page's own script runs.
 //
 // It mirrors the part of Chrome's imperative API the store uses, as documented at
-// https://developer.chrome.com/docs/ai/webmcp/imperative-api (last updated 2026-11-26):
+// https://developer.chrome.com/docs/ai/webmcp/imperative-api (last updated 2026-11-26, read 2026-12-22):
 //
 //   document.modelContext.registerTool(tool, { signal })   tool: name, description, inputSchema, execute, annotations;
 //                                                          aborting the signal unregisters it
