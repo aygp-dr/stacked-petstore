@@ -70,9 +70,31 @@ test('get_pet returns one pet and the page to adopt it from; an unknown id is re
   await expect(page.locator('#pet-name')).toHaveText(found.pet.name);
 });
 
+test('a pet\'s page also offers get_adoption_request, read-only; other pages do not', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/');
+  expect(await toolNames(page)).not.toContain('get_adoption_request');
+  await visit(page, 'pets/biscuit/');
+  const tool = (await listTools(page)).find((offered) => offered.name === 'get_adoption_request');
+  expect(tool.annotations).toEqual({ readOnlyHint: true, untrustedContentHint: false, consequentialHint: false });
+});
+
+test('get_adoption_request reads the form the person sees, at every step of their journey', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: '', open: false, sent: false });
+  await page.locator('#adopt').click();
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: '', open: true, sent: false });
+  await page.getByLabel('Your name').fill('  Sam ');
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: 'Sam', open: true, sent: false });
+  await page.getByRole('button', { name: 'Send request' }).click();
+  await expect(page.locator('#adopted')).toHaveText('Request sent for Biscuit, Sam.');
+  expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: 'Sam', open: false, sent: true });
+});
+
 test('an agent is offered exactly the tools this check expects', async ({ page }) => {
   await withRegistry(page);
-  await visit(page, './');
+  await visit(page, 'pets/biscuit/');
   expect(await toolNames(page)).toEqual([...promised.names].sort());
 });
 
