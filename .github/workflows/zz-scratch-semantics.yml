@@ -1,0 +1,163 @@
+# A scratch workflow. It is never merged.
+#
+# What it is: seven small chains of jobs, each job one `exit 0` or `exit 1`,
+# that put on record how GitHub Actions decides whether a job runs when a job
+# before it has failed. It checks nothing about this repository.
+#
+# The run is EXPECTED to end red: every chain but the last starts with a job
+# that fails on purpose. What matters is which jobs ran, which were skipped,
+# and each job's conclusion, read from the run afterwards.
+#
+# It runs only for a pull request that changes this file. It checks out
+# nothing, uses no action, holds no secret and no permission, and reads
+# nothing from the event. The pull request that carries it is closed, not
+# merged, and its branch is deleted.
+#
+# The chains (a job id's digit is its chain):
+#   1  success() scope. a1 fails; b1 runs anyway and succeeds; c1 needs b1 and
+#      has no `if`. c1 runs: the default looks at direct needs. c1 skipped: it
+#      looks at every job before it. d1 is c1 with `if: success()` written out.
+#   2  failure() scope. As 1, but c2 has `if: failure()`.
+#   3  A job with an `if` that calls no status function, after a failure.
+#   4  needs.<job>.result as seen from a job that always runs.
+#   5  A job with `if: failure()` directly after a failure.
+#   6  A skip passing through: a6 fails; b6 has no `if`; c6 always runs; d6
+#      needs c6 and has no `if`.
+#   7  The control: nothing fails.
+name: zz scratch semantics
+
+on:
+  pull_request:
+    paths: ['.github/workflows/zz-scratch-semantics.yml']
+
+permissions: {}
+
+jobs:
+  a1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a1; exit 1
+  b1:
+    needs: a1
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b1; exit 0
+  c1:
+    needs: b1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo c1; exit 0
+  d1:
+    needs: b1
+    if: success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo d1; exit 0
+
+  a2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a2; exit 1
+  b2:
+    needs: a2
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b2; exit 0
+  c2:
+    needs: b2
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo c2; exit 0
+
+  a3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a3; exit 1
+  b3:
+    needs: a3
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b3; exit 0
+
+  a4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a4; exit 1
+  b4:
+    needs: a4
+    if: always() && needs.a4.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b4; exit 0
+  c4:
+    needs: a4
+    if: always() && needs.a4.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo c4; exit 0
+
+  a5:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a5; exit 1
+  b5:
+    needs: a5
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b5; exit 0
+
+  a6:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a6; exit 1
+  b6:
+    needs: a6
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b6; exit 0
+  c6:
+    needs: b6
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo c6; exit 0
+  d6:
+    needs: c6
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo d6; exit 0
+
+  a7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo a7; exit 0
+  b7:
+    needs: a7
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo b7; exit 0
