@@ -10,19 +10,26 @@ const pageErrors = [];
 test.beforeEach(({ page }) => { pageErrors.length = 0; page.on('pageerror', (error) => pageErrors.push(error.message)); });
 test.afterEach(() => { expect(pageErrors, 'uncaught errors in the page').toEqual([]); });
 
-// The flag is off in the build until the last change of this series; this turns it on for one page load.
-const visit = (page, route) => page.goto(`${route}?webmcp=on`);
+// The flag is on in the build (data/flags.json), so a page is opened as anyone would open it.
+const visit = (page, route) => page.goto(route);
 const ROUTES = ['./', 'pets/', 'pets/biscuit/', 'faq/', 'contact/'];
 
-test('the flag is off in the build: a browser with a tool registry is offered nothing', async ({ page }) => {
+test('the flag is on in the build: a browser with a tool registry is offered tools on every page', async ({ page }) => {
+  expect(JSON.parse(fs.readFileSync(new URL('../data/flags.json', import.meta.url), 'utf8'))).toEqual({ webmcp: true });
   await withRegistry(page);
   for (const route of ROUTES) {
     await page.goto(route);
-    expect(await toolNames(page), `tools offered at ${route}`).toEqual([]);
+    expect((await toolNames(page)).length, `tools offered at ${route}`).toBeGreaterThan(0);
   }
 });
 
-test('with the flag on, no page offers a tool this check does not expect', async ({ page }) => {
+test('a browser without a tool registry gets the same pages and no log', async ({ page }) => {
+  await page.goto('pets/biscuit/');
+  await expect(page.locator('#agent-log')).toBeHidden();
+  await expect(page.locator('#adopt-confirm')).toBeHidden();
+});
+
+test('no page offers a tool this check does not expect', async ({ page }) => {
   await withRegistry(page);
   for (const route of ROUTES) {
     await visit(page, route);
@@ -223,6 +230,52 @@ test('the person can decline, change the name, or send it themselves, and the wa
   expect(await answered).toEqual({ sent: true });
   await expect(page.locator('#adopted')).toHaveText('Request sent for Miso, Sam and Alex.');
   await expect(box).toBeHidden();
+});
+
+test('every tool call is written on the page: the tool, what it answered, and how it ended', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  const log = page.locator('#agent-log');
+  const rows = () => log.locator('tbody tr').evaluateAll((all) => all.map((row) => [...row.cells].map((cell) => cell.textContent)));
+  await expect(log).toBeHidden();
+  expect(await rows()).toEqual([]);
+
+  const parrots = await callTool(page, 'search_pets', { species: 'parrot' });
+  await expect(log).toBeVisible();
+  await callTool(page, 'get_pet', { id: 'no-such-pet' });
+  const set = await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
+  const declined = callTool(page, 'submit_adoption', {});
+  await page.locator('#adopt-confirm').getByRole('button', { name: 'Cancel' }).click();
+  await declined;
+  const confirmed = callTool(page, 'submit_adoption', {});
+  await page.locator('#adopt-confirm').getByRole('button', { name: 'Confirm' }).click();
+  await confirmed;
+
+  expect(await rows()).toEqual([
+    ['search_pets', JSON.stringify(parrots), 'ok'],
+    ['get_pet', '{"error":"no pet has the id no-such-pet"}', 'refused'],
+    ['set_adoption_request', JSON.stringify(set), 'ok'],
+    ['submit_adoption', '{"sent":false}', 'not sent'],
+    ['submit_adoption', '{"sent":true}', 'ok'],
+  ]);
+  // A call is logged when it is answered, so a call that is still waiting for the person is not there yet.
+  await expect(log.locator('caption')).toHaveText('What an agent did on this page');
+});
+
+test('the tools and their log make no network request', async ({ page }) => {
+  await withRegistry(page);
+  await visit(page, 'pets/biscuit/');
+  const requests = [];
+  page.on('request', (request) => requests.push(request.url()));
+  await callTool(page, 'search_pets', {});
+  await callTool(page, 'get_pet', { id: 'miso' });
+  await callTool(page, 'get_adoption_request', {});
+  await callTool(page, 'set_adoption_request', { pet: 'biscuit', name: 'Sam' });
+  const asked = callTool(page, 'submit_adoption', {});
+  await page.locator('#adopt-confirm').getByRole('button', { name: 'Confirm' }).click();
+  expect(await asked).toEqual({ sent: true });
+  await expect(page.locator('#agent-log tbody tr')).toHaveCount(5);
+  expect(requests).toEqual([]);
 });
 
 test('an agent is offered exactly the tools this check expects', async ({ page }) => {
