@@ -62,5 +62,9 @@ jobs:
         run: node queue/lint-workflows.mjs
       - name: every case behaves as stated
         run: node queue/test.mjs
+      - name: and behaves the same in the lab lane, which moves nothing of the main lane's
+        run: node queue/test.mjs
+        env:
+          QUEUE_LANE: lab
       - name: every fault planted in the driver is caught
         run: node queue/selftest.mjs

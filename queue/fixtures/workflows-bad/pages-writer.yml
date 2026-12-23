@@ -1,0 +1,13 @@
+# Bad on purpose: a workflow other than production that may deploy the public site.
+name: 93 pages writer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+    steps:
+      - run: echo deploy

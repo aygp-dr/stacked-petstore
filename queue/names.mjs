@@ -11,6 +11,7 @@ export const WORKFLOWS = {
   drain: '41-queue-drain.yml',       // by hand, by label's ask, by schedule (best effort): the queue
   staging: '50-env-staging.yml',     // started by the drain: validate a group commit
   production: '60-env-production.yml', // started by the drain: deploy a validated build and verify it
+  labProduction: '61-env-lab.yml',   // started by the lab lane's drain: the same, against a mock production
 };
 
 export const CHECKS = {

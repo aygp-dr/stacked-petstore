@@ -58,12 +58,16 @@ A revert goes through the same queue. Title it `revert: ...` and add `queue:firs
 
 A halt means the queue found something it cannot explain (`main` moved without it, production serving something else, a rollback that did not verify) and stopped admitting and landing. `gmake queue-status` says so and why. You cannot clear it and should not try to repair it: tell the owner, with the halt's reason. Your pull request keeps its label and its place.
 
+## The lab lane
+
+There is a second queue on the branch `lab`, for scenarios and for changes to the queue's own code ([`docs/queue-model.md`](docs/queue-model.md), section 10). A pull request whose base is `lab` goes through it exactly as above, with `lab` where this page says `main`; it never reaches `main` or the public site. `gmake queue-status lane=lab` shows it. If it is halted, or after a scenario, it is reset to `main`'s tree: `gh workflow run 41-queue-drain.yml --ref main -f lane=lab -f action=reset -f reason="..."`. Work meant for `main` does not go to `lab`.
+
 ## Never
 
 - Push to `main`, or merge a pull request by hand, by button or by API.
 - Set a commit status, or add a workflow that can: `main` trusts the `queue` status.
-- Create, move or delete `refs/queue/*`, `queue/group-*` branches, or the `production` tag.
-- Start `60-env-production.yml`, or `41-queue-drain.yml` with `clear` or `clear-breaker`. Those are the owner's.
+- Create, move or delete `refs/queue/*`, `queue/group-*` or `queue/lab/group-*` branches, the `production` or `lab/production` tag, or the branch `lab` itself.
+- Start `60-env-production.yml`, or `41-queue-drain.yml` with `clear` or `clear-breaker` for the main lane. Those are the owner's.
 - Add `queue:landed`, or remove an outcome label to hide an outcome.
 - Push to someone else's pull request branch, or force-push your own while it is queued.
 - Open an issue. Questions and findings go to the owner directly.

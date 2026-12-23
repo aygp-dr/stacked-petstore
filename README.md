@@ -66,8 +66,9 @@ GitHub reads workflows only from the top of `.github/workflows`, so the structur
 | 41 queue drain | `41-queue-drain.yml` | the status `queue`, on a group commit | that ask; by hand on `main`; a schedule that is best effort (it asks for every fifteen minutes; GitHub has run it three to six hours apart) | staging validated this commit and production served it. **The only status `main` requires** |
 | 50 staging | `50-env-staging.yml` | `exec / gate`, `exec / selftest`, on the group commit | the drain (and `merge_group`, for GitHub's own queue) | the group, as one commit, passes the same gates. The driver reads it; the ruleset does not count it |
 | 60 production | `60-env-production.yml` | `production / build`, `production / deploy`, `production / verify` | the drain; the owner, for a `sync` | the build staging validated is served at the public URL, and the site says it is that commit |
+| 61 lab production | `61-env-lab.yml` | `lab production / build`, `lab production / deploy`, `lab production / verify` | the drain, for the lab lane | the same, against a mock: the validated build, stamped, served on loopback in the runner. It deploys nowhere ([the lab lane](#the-lab-lane-the-same-queue-on-a-branch-of-its-own)) |
 
-Stages 10 to 40 run on pull request events, so each is the pull request's own copy of the file: evidence, not authority. Stages 41 to 60 run only from `main`. A check that the queue waits for and that has never run on a head is not green ([`docs/sicp-framing.md`](docs/sicp-framing.md), exercise 3.31): when a check is renamed, pull requests opened before the rename wait until the new name has reported on them.
+Stages 10 to 40 run on pull request events, so each is the pull request's own copy of the file: evidence, not authority. Stages 41 to 61 run only from `main` (41 and 61 also from `lab`, for the lab lane only). A check that the queue waits for and that has never run on a head is not green ([`docs/sicp-framing.md`](docs/sicp-framing.md), exercise 3.31): when a check is renamed, pull requests opened before the rename wait until the new name has reported on them.
 
 ## Review
 
@@ -144,7 +145,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 | 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
 | 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
 
-`gmake queue-test` runs the cases (T01 to T28) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-selftest` plants twenty-five faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+`gmake queue-test` runs the cases (T01 to T33) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants thirty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
 
 ### What a failure costs
 
@@ -164,6 +165,7 @@ Repository variables, all optional.
 | `BREAKER_WINDOW`, `BREAKER_THRESHOLD` | 10, 3 | the circuit breaker: when real failures ejected plus production rollbacks within the last 10 landings exceed 3 (a failure found by splitting a group counts once), groups drop to one change and the risk rule is asked for one tier higher, until someone clears it with a reason |
 | `REQUIRED_CHECKS` | `gate,selftest` | checks that must be present and green on a head; every other check on it must be green too |
 | `QUEUE_CLEAR_PERMISSION` | `admin` | the role needed to clear a halt or the breaker |
+| `QUEUE_LAB_CLEAR_PERMISSION` | `write` | the same for the lab lane, and for resetting it: it has no production to answer for |
 
 ### Decided, and what is not here
 
@@ -196,17 +198,34 @@ The first makes the labels. The second deploys `main` as it is and verifies it. 
 
 A change under `.github/` or `queue/` (the pipeline and the queue itself) is never landed by the queue. The owner lands it by hand, and then repeats the second and third commands: the queue halts when it finds `main` moved, and the clear, with its reason, is the record of who moved it and why.
 
+### The lab lane: the same queue on a branch of its own
+
+A second queue, the lab lane, runs the same driver on the branch `lab`: pull requests whose base is `lab`, group refs under `queue/lab/`, a log and a halt of its own, the tag `lab/production`, the status `queue-lab`, and a mock production (`61-env-lab.yml`) that deploys nowhere. It exists so that scenarios, and changes to the queue's own code, can be run on GitHub without moving `main`, the `production` tag or the public site. A run of one lane writes none of the other's refs, takes none of its pull requests and deploys to none of its production; `queue/git.mjs` refuses the push, and T29 to T31 plant each mistake. `lab` is created and brought back to `main`'s tree by a reset, a logged act that validates and deploys the commit it makes and rewrites nothing.
+
+```sh
+sh queue/owner-setup.sh lab-ruleset   # the owner, once: the ruleset on refs/heads/lab
+gh workflow run 41-queue-drain.yml --ref main -f lane=lab -f action=reset -f reason="create the lab lane"
+gh pr create --base lab ...           # a pull request for the lab lane; label it queue as usual
+gmake queue-status lane=lab
+```
+
+The lab lane takes changes under `queue/` (not under `.github/`: the workflow token cannot push a workflow file), so a change to the driver can be landed on `lab` and run from there (`gh workflow run 41-queue-drain.yml --ref lab -f lane=lab`) before the owner lands it on `main` by hand. That comes before the hand landing; it does not replace it. What the lab lane cannot show, and what keeps it apart, is in [`docs/queue-model.md`](docs/queue-model.md), section 10.
+
 ### Trying it
 
 ```sh
 gmake queue-test                      # the cases, locally
+gmake queue-test lane=lab             # the same cases, in the lab lane
 gmake queue-selftest                  # the faults planted in the driver
 gmake scenario-local seed=7 n=12      # a seeded plan against the stand-in
 node queue/scenario.mjs --seed 4 --n 10 --pairs 1 --dry-run   # a plan for GitHub: prints it, pushes nothing
-node queue/scenario.mjs --seed 4 --n 10 --pairs 1             # on GitHub: opens the pull requests, labels them, waits, asserts
+node queue/scenario.mjs --seed 4 --n 10 --pairs 1             # on GitHub, in the lab lane: opens the pull requests, labels them, waits, asserts
+node queue/scenario.mjs --seed 4 --n 10 --pairs 1 --lane main # the same on main and the public site; only when that is what is being tested
 ```
 
-Seed 4 is a plan with both kinds of fault: one its own gate stops and one only production shows. The scenario on GitHub opens one pull request per change in the plan (and, with `--pairs`, two changes that pass alone and fail together), waits for their checks, labels them `queue` in order, and passes only if every one ended where the plan predicted, `main` and the `production` tag hold the same tree, the public URL serves that commit, and no pull request branch was rewritten. It then opens one more pull request that reverts everything it landed, labels it `queue` and `queue:first`, and checks that `main` is back on the tree it started from, so a run leaves nothing behind and exercises the revert path. A change other than documentation needs an approver ([`REVIEW.md`](REVIEW.md)); an agent running the scenario passes `--co-author "Name <email>"`, its own trailer, and the person directing it counts as one.
+Seed 4 is a plan with both kinds of fault: one its own gate stops and one only production shows. The scenario on GitHub opens one pull request per change in the plan (and, with `--pairs`, two changes that pass alone and fail together), waits for their checks, labels them `queue` in order, and passes only if every one ended where the plan predicted, the lane's branch and its production tag hold the same tree, its production serves that commit, and no pull request branch was rewritten.
+
+It runs in the lab lane unless told otherwise: the pull requests have `lab` as their base, nothing reaches `main` or the public site, and the lane is reset to `main`'s tree before the run and after it. With `--lane main` it runs on `main` as it always did, and then opens one more pull request that reverts everything it landed, labels it `queue` and `queue:first`, and checks that `main` is back on the tree it started from, which exercises the revert path. A change other than documentation needs an approver ([`REVIEW.md`](REVIEW.md)); an agent running the scenario passes `--co-author "Name <email>"`, its own trailer, and the person directing it counts as one.
 
 ## Locally
 

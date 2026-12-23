@@ -24,16 +24,17 @@ clean:
 	rm -rf dist .selftest test-results playwright-report
 
 # The mock merge queue (queue/, docs/queue-model.md). No dependencies beyond node and git.
+# lane=lab runs a target for the lab lane (queue/lanes.mjs); without it, the main lane.
 .PHONY: queue-test queue-selftest queue-lint queue-status scenario-local scenario-dry-run
 queue-test:
-	node queue/test.mjs $(case)
+	QUEUE_LANE=$(or $(lane),main) node queue/test.mjs $(case)
 queue-selftest:
-	node queue/selftest.mjs $(fault)
+	node queue/selftest.mjs $(if $(lane),--lane $(lane)) $(fault)
 queue-lint:
 	node queue/lint-workflows.mjs
 queue-status:
-	node queue/driver.mjs status
+	node queue/driver.mjs --lane $(or $(lane),main) status
 scenario-local:
-	node queue/scenario.mjs --seed $(or $(seed),7) --n $(or $(n),12) --pairs $(or $(pairs),1) --local
+	node queue/scenario.mjs --seed $(or $(seed),7) --n $(or $(n),12) --pairs $(or $(pairs),1) --lane $(or $(lane),main) --local
 scenario-dry-run:
-	node queue/scenario.mjs --seed $(or $(seed),7) --n $(or $(n),12) --pairs $(or $(pairs),1) --dry-run
+	node queue/scenario.mjs --seed $(or $(seed),7) --n $(or $(n),12) --pairs $(or $(pairs),1) $(if $(lane),--lane $(lane)) --dry-run

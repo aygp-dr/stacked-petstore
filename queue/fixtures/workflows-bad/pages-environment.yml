@@ -1,0 +1,13 @@
+# Bad on purpose: a workflow other than production that deploys to the public site's environment.
+name: 94 pages environment
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+    steps:
+      - run: echo deploy

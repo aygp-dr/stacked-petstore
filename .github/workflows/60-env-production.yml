@@ -20,6 +20,10 @@
 # started by the queue, at the attempt the queue read, vouches for exactly that commit, and
 # the commit carries main's pipeline. A re-run of a group deploy is refused: the run id
 # would be the same and the attempt would not.
+#
+# This is the main lane's production and no other's (queue/lanes.mjs). A commit of the lab
+# lane is refused in every mode: its group refs, its log and its tag are not the ones read
+# here. The lab lane has a mock of this workflow, 61-env-lab.yml, which deploys nowhere.
 name: 60 production
 run-name: deploy ${{ inputs.mode }} ${{ inputs.sha }} ${{ inputs.nonce }}
 on:
@@ -76,7 +80,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/trusted/queue"
           cp stamp.mjs faults.mjs "$RUNNER_TEMP/trusted/"
-          cp queue/attest.mjs queue/names.mjs queue/digest.mjs "$RUNNER_TEMP/trusted/queue/"
+          cp queue/attest.mjs queue/names.mjs queue/digest.mjs queue/lanes.mjs "$RUNNER_TEMP/trusted/queue/"
       - name: the commit to deploy
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -96,7 +100,7 @@ jobs:
               # record by main's copy of queue/attest.mjs.
               [ -n "$ARTIFACT_RUN" ] && [ -n "$ARTIFACT_ATTEMPT" ] && [ -n "$DIGEST" ] || { echo "::error::mode group needs artifact_run, artifact_attempt and digest"; exit 1; }
               [ "$GITHUB_RUN_ATTEMPT" = 1 ] || { echo "::error::a group deploy is never re-run (this is attempt $GITHUB_RUN_ATTEMPT): the queue starts a new run"; exit 1; }
-              node "$RUNNER_TEMP/trusted/queue/attest.mjs" --sha "$SHA" --run "$ARTIFACT_RUN" --attempt "$ARTIFACT_ATTEMPT" \
+              node "$RUNNER_TEMP/trusted/queue/attest.mjs" --lane main --sha "$SHA" --run "$ARTIFACT_RUN" --attempt "$ARTIFACT_ATTEMPT" \
                 || { echo "::error::$SHA is not vouched for by staging run $ARTIFACT_RUN, attempt $ARTIFACT_ATTEMPT; see the findings above"; exit 1; }
               ;;
             rollback)

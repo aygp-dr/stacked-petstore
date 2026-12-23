@@ -2,13 +2,15 @@
 // the driver never checks a tree out, so it can run inside any clone, including
 // the one that holds its own source.
 import { spawnSync } from 'node:child_process';
+import { LANES, owns } from './lanes.mjs';
 
+// The main lane's refs, under the names they have always had here. A lane's own are in queue/lanes.mjs.
 export const REFS = {
-  main: 'refs/heads/main',
-  production: 'refs/tags/production',
-  log: 'refs/queue/log',
-  halt: 'refs/queue/halt',
-  groupPrefix: 'refs/heads/queue/group-',
+  main: LANES.main.refs.branch,
+  production: LANES.main.refs.production,
+  log: LANES.main.refs.log,
+  halt: LANES.main.refs.halt,
+  groupPrefix: LANES.main.refs.groupPrefix,
 };
 export const ZERO = '0000000000000000000000000000000000000000';
 const seen = (name) => `refs/seen/${name.slice('refs/'.length)}`;
@@ -30,8 +32,9 @@ const NETWORK = new Set(['fetch', 'ls-remote', 'push']);
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export class Git {
-  // dir: a clone whose `origin` is the repository the queue serves.
-  constructor(dir, env = process.env) { this.dir = dir; this.env = { ...env, ...IDENTITY }; }
+  // dir: a clone whose `origin` is the repository the queue serves. lane: the one queue this
+  // object reads and writes for; a push to a ref outside it is refused before anything is sent.
+  constructor(dir, env = process.env, lane = LANES.main) { this.dir = dir; this.env = { ...env, ...IDENTITY }; this.lane = lane; }
 
   // run(args, { input, ok }): ok lists the exit codes that are answers, not errors.
   run(args, { input, ok = [0] } = {}) {
@@ -64,19 +67,23 @@ export class Git {
   // What the remote holds right now, without touching local refs.
   remote(name) { const line = this.out(['ls-remote', 'origin', name]).split('\n').find((l) => l.endsWith(`\t${name}`)); return line ? line.split('\t')[0] : null; }
 
-  remoteGroupRefs() { return this.out(['ls-remote', 'origin', `${REFS.groupPrefix}*`]).split('\n').filter(Boolean).map((l) => l.split('\t')[1]); }
+  remoteGroupRefs() { return this.out(['ls-remote', 'origin', `${this.lane.refs.groupPrefix}*`]).split('\n').filter(Boolean).map((l) => l.split('\t')[1]); }
 
-  // Copy main, the production tag and the queue's own refs from the remote. A ref
+  // Copy the lane's branch, its production tag and the queue's own refs from the remote. A ref
   // deleted there is deleted here too, which is how a cleared halt is seen.
   sync() {
-    const specs = [REFS.main, REFS.production, 'refs/queue/*'].map((name) => `+${name}:${seen(name)}`);
+    const wanted = this.lane.fetch;
+    const specs = wanted.map((name) => `+${name}:${seen(name)}`);
     const fetched = this.run(['fetch', '-q', '--prune', '--no-tags', 'origin', ...specs], { ok: [0, 1, 128] });
     if (fetched.status !== 0) {
       // A named ref that does not exist yet (the production tag, before the first deploy) fails the whole fetch.
-      const there = this.out(['ls-remote', 'origin', REFS.main, REFS.production, 'refs/queue/*']).split('\n').filter(Boolean).map((line) => line.split('\t')[1]).filter((name) => !name.endsWith('^{}'));
+      const there = this.out(['ls-remote', 'origin', ...wanted]).split('\n').filter(Boolean).map((line) => line.split('\t')[1]).filter((name) => !name.endsWith('^{}'));
       if (there.length) this.run(['fetch', '-q', '--no-tags', 'origin', ...there.map((name) => `+${name}:${seen(name)}`)]);
+      // Only this lane's copies are dropped: another lane's, in the same clone, are not this fetch's to judge.
+      const mine = (name) => wanted.some((pattern) => (pattern.endsWith('/*') ? name.startsWith(pattern.slice(0, -1)) : name === pattern));
       for (const local of this.out(['for-each-ref', '--format=%(refname)', 'refs/seen/']).split('\n').filter(Boolean)) {
-        if (!there.includes(`refs/${local.slice('refs/seen/'.length)}`)) this.run(['update-ref', '-d', local]);
+        const name = `refs/${local.slice('refs/seen/'.length)}`;
+        if (mine(name) && !there.includes(name)) this.run(['update-ref', '-d', local]);
       }
     }
     this.seen = new Map(this.out(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/seen/']).split('\n').filter(Boolean)
@@ -109,13 +116,16 @@ export class Git {
   // `expect` is a lease: the remote ref must still hold that commit (ZERO: must not exist).
   // Returns { ok, text }; a refusal is an answer, not an exception.
   push(updates, { atomic = false } = {}) {
+    // A lane writes its own refs and nothing else. This is not the remote's answer: it is a bug, so it throws.
+    const foreign = updates.filter((u) => !owns(this.lane, u.ref));
+    if (foreign.length) throw new Error(`the ${this.lane.name} lane may not write ${foreign.map((u) => u.ref).join(', ')}: nothing was pushed`);
     const args = ['push', '--porcelain', ...(atomic ? ['--atomic'] : [])];
     for (const u of updates) if (u.expect !== undefined) args.push(`--force-with-lease=${u.ref}:${u.expect === ZERO ? '' : u.expect}`);
     args.push('origin', ...updates.map((u) => `${u.to || ''}:${u.ref}`));
     const result = spawnSync('git', args, { cwd: this.dir, env: this.env, encoding: 'utf8' });
     const ok = result.status === 0;
     // What was just pushed is what the remote holds: keep the copies in step without another fetch.
-    const tracked = updates.filter((u) => u.ref === REFS.main || u.ref === REFS.production || u.ref.startsWith('refs/queue/'));
+    const tracked = updates.filter((u) => u.ref === this.lane.refs.branch || u.ref === this.lane.refs.production || u.ref.startsWith('refs/queue/'));
     if (ok && tracked.length) {
       this.run(['update-ref', '--stdin'], { input: tracked.map((u) => (u.to ? `update ${seen(u.ref)} ${u.to}` : `delete ${seen(u.ref)}`)).join('\n') + '\n' });
       if (this.seen) for (const u of tracked) { if (u.to) this.seen.set(u.ref, u.to); else this.seen.delete(u.ref); }

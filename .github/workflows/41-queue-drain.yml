@@ -7,47 +7,62 @@
 # makes the queue prompt. The schedule below is best effort: it asks for every fifteen
 # minutes and GitHub has run it hours apart. It is what makes the queue certain.)
 #
+# Lanes (queue/lanes.mjs). The same driver works one lane per run: `main`, which is all of
+# the above, or `lab`, the same queue on the branch `lab` with a mock production
+# (61-env-lab.yml), which moves nothing of the main lane's. A scheduled run drains the main
+# lane and then asks for a run of the lab lane. Both are main's copy of the driver, so the
+# lab lane tests the rules. To test a changed driver, land it on `lab` through the lab lane
+# and start this workflow on `lab` (`--ref lab -f lane=lab`): that run executes lab's copy,
+# and is accepted for the lab lane only.
+#
 # This is the only workflow with write permission on the repository
 # (queue/lint-workflows.mjs fails the build if another one gains it).
 name: 41 queue drain
-run-name: queue ${{ inputs.action || 'run' }}
+run-name: queue ${{ inputs.lane == 'lab' && 'lab ' || '' }}${{ inputs.action || 'run' }}
 on:
   schedule:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       action:
-        description: run the queue, show its state, clear a halt, or clear the circuit breaker
+        description: run the queue, show its state, clear a halt, clear the circuit breaker, or (lab lane only) reset the lane to main
         type: choice
-        options: [run, status, clear, clear-breaker]
+        options: [run, status, clear, clear-breaker, reset]
         default: run
       reason:
-        description: why (required for clear and clear-breaker; it goes in the update log)
+        description: why (required for clear, clear-breaker and reset; it goes in the update log)
         required: false
+      lane:
+        description: which queue. main is the path to main and to production; lab is the same queue on the branch lab, with a mock production
+        type: choice
+        options: [main, lab]
+        default: main
 permissions: {}
-# One driver at a time. `status` only reads, so it does not wait behind a drain. GitHub keeps
+# One driver at a time in each lane. `status` only reads, so it does not wait behind a drain. GitHub keeps
 # one pending run per group: a clear queued behind a long drain can be displaced by the next
-# scheduled run, and is then simply started again.
+# scheduled run, and is then simply started again. The lab lane has a group of its own, so a
+# long scenario there never holds up the main lane.
 concurrency:
-  group: ${{ inputs.action == 'status' && 'queue-status' || 'queue' }}
+  group: ${{ inputs.action == 'status' && 'queue-status' || (inputs.lane == 'lab' && 'queue-lab' || 'queue') }}
   cancel-in-progress: false
 jobs:
   queue-drain:
     name: queue / drain
-    # A run dispatched on another branch would execute that branch's copy of the driver.
-    if: github.ref == 'refs/heads/main'
+    # A run dispatched on another branch would execute that branch's copy of the driver. main's
+    # copy may drive either lane; lab's copy may drive the lab lane, and the driver refuses anything else.
+    if: github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/lab' && inputs.lane == 'lab')
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
-      contents: write        # group refs, the landing push, the production tag, refs/queue/*
-      statuses: write        # the `queue` status on a group head that staging and production have passed
-      actions: write         # start 50-env-staging.yml and 60-env-production.yml; read their runs and artifacts
+      contents: write        # group refs, the landing push, the production tag, refs/queue/* (each lane's own)
+      statuses: write        # the lane's status (`queue`, `queue-lab`) on a group head that staging and production have passed
+      actions: write         # start 50-env-staging.yml and 60-env-production.yml (61-env-lab.yml for the lab lane); read their runs and artifacts
       pull-requests: write   # outcome labels and comments
       checks: read           # each pull request's checks
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           # The one checkout that keeps its credentials: the driver pushes group refs, the landing and the log.
           persist-credentials: true
@@ -66,6 +81,8 @@ jobs:
           REQUIRED_CHECKS: ${{ vars.REQUIRED_CHECKS }}
           IGNORED_CHECKS: ${{ vars.IGNORED_CHECKS }}
           QUEUE_CLEAR_PERMISSION: ${{ vars.QUEUE_CLEAR_PERMISSION }}
+          QUEUE_LAB_CLEAR_PERMISSION: ${{ vars.QUEUE_LAB_CLEAR_PERMISSION }}
+          QUEUE_LANE: ${{ inputs.lane || 'main' }}
         run: |
           set +e   # exit 3 means "halted", which is a state to report, not a crash
           node queue/driver.mjs "$ACTION"
@@ -78,3 +95,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY" 2>&1
           if [ "$status" = 3 ]; then echo "::error::the queue is halted; see the summary and docs/queue-model.md"; fi
           exit "$status"
+      - name: the lab lane, in a run of its own
+        # Nothing but the clock drains a lane unasked, and the clock only starts this workflow on main.
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run 41-queue-drain.yml --repo "$GITHUB_REPOSITORY" --ref main -f lane=lab

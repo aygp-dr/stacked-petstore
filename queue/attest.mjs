@@ -6,22 +6,26 @@
 // (test/queue-attest.test.mjs). The driver calls them when staging finishes; the production
 // workflow calls them again, from main's copy of this file, before it deploys a group.
 //
-//   node queue/attest.mjs --sha SHA --run ID --attempt N     zero findings or exit 1
+//   node queue/attest.mjs --sha SHA --run ID --attempt N [--lane NAME]     zero findings or exit 1
+//
+// A lane (queue/lanes.mjs) has its own group refs, log and branch, and a run that vouches in
+// one lane vouches for nothing in another: a lab group is not a group of the main lane.
 //
 // What this cannot do is in docs/queue-model.md, section 6: every workflow in a repository
 // is the same GitHub app, so the record says "a workflow here", never "the queue".
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { WORKFLOWS, CHECKS } from './names.mjs';
+import { LANES, laneNamed, groupBranch } from './lanes.mjs';
 
 export const ACTIONS_APP = 15368;                 // GitHub Actions, the app every workflow reports as
 export const QUEUE_ACTOR = 'github-actions[bot]'; // who starts a run that the workflow token dispatched
-export const GROUP_BRANCH = /^queue\/group-[0-9a-f]+$/;
-export const PIPELINE_PATHS = ['.github', 'queue'];
+export const GROUP_BRANCH = groupBranch(LANES.main);
+export const PIPELINE_PATHS = LANES.main.pipelinePaths;
 
 // run: GET actions/runs/ID. checkRuns: every check run on the commit, all attempts
 // (GET commits/SHA/check-runs?filter=all). groupRefs: { branch: sha } of the queue's group refs.
-export function attest({ run, checkRuns, sha, attempt, groupRefs }) {
+export function attest({ run, checkRuns, sha, attempt, groupRefs, lane = LANES.main }) {
   const findings = [];
   const say = (text) => findings.push(text);
   const id = run?.id ?? '(no run)';
@@ -29,7 +33,7 @@ export function attest({ run, checkRuns, sha, attempt, groupRefs }) {
   if (run.path !== `.github/workflows/${WORKFLOWS.staging}`) say(`run ${id} is a run of ${run.path}, not of the staging workflow`);
   if (run.head_sha !== sha) say(`run ${id} was on ${run.head_sha}, not on ${sha}`);
   if (run.event !== 'workflow_dispatch') say(`run ${id} was started by a ${run.event} event; the queue starts staging by dispatch`);
-  if (!GROUP_BRANCH.test(run.head_branch || '')) say(`run ${id} ran on ${run.head_branch || 'no branch'}, which is not a group ref of the queue`);
+  if (!groupBranch(lane).test(run.head_branch || '')) say(`run ${id} ran on ${run.head_branch || 'no branch'}, which is not a group ref of the queue${lane.name === 'main' ? '' : `'s ${lane.name} lane`}`);
   else if (groupRefs && groupRefs[run.head_branch] !== sha) say(`${run.head_branch} is at ${groupRefs[run.head_branch] || 'nothing'}, not at ${sha}: the group ref has moved or is gone`);
   if (run.triggering_actor?.login !== QUEUE_ACTOR) say(`run ${id} was started by ${run.triggering_actor?.login || 'nobody'}, not by a workflow`);
   if (run.status !== 'completed' || run.conclusion !== 'success') say(`run ${id} is ${run.status}/${run.conclusion || 'no conclusion'}, not a success`);
@@ -61,17 +65,21 @@ export function attestIntent({ record, sha, run, attempt }) {
 }
 
 // A group is main plus changes that may not touch the pipeline, so its pipeline is main's.
-// trees: { path: tree id } at the top level of each commit.
-export function attestPipeline({ group, main }) {
-  return PIPELINE_PATHS.filter((path) => !group[path] || group[path] !== main[path])
-    .map((path) => `${path}/ in the group is not main's ${path}/: its staging run did not run main's pipeline`);
+// trees: { path: tree id } at the top level of each commit. In another lane the group is that
+// lane's branch plus such changes; `also` is the branch the lane is reset to, because a reset
+// commit carries that branch's pipeline, and the lane's own branch may not exist yet.
+export function attestPipeline({ group, main, also = null, paths = PIPELINE_PATHS, branch = 'main' }) {
+  const same = (path, trees) => Boolean(trees) && Boolean(group[path]) && group[path] === trees[path];
+  return paths.filter((path) => !same(path, main) && !same(path, also))
+    .map((path) => `${path}/ in the group is not ${branch}'s ${path}/: its staging run did not run ${branch}'s pipeline`);
 }
 
 // A status named `queue` on a commit: is it the queue's own? run: GET actions/runs/ID for the
-// run its target_url names, or null. Only a run of the drain workflow on main sets it.
-export function ownStatus({ status, run }) {
+// run its target_url names, or null. Only a run of the drain workflow on main sets it. (Another
+// lane's status is its own when the drain ran on a branch that may drive that lane.)
+export function ownStatus({ status, run, lane = LANES.main }) {
   return status.creator?.login === QUEUE_ACTOR && Boolean(run)
-    && run.path === `.github/workflows/${WORKFLOWS.drain}` && run.head_branch === 'main' && ['schedule', 'workflow_dispatch'].includes(run.event);
+    && run.path === `.github/workflows/${WORKFLOWS.drain}` && lane.runsFrom.includes(run.head_branch) && ['schedule', 'workflow_dispatch'].includes(run.event);
 }
 
 export const runIdOf = (url) => (String(url || '').match(/\/actions\/runs\/(\d+)/) || [])[1] || null;
@@ -79,24 +87,31 @@ export const runIdOf = (url) => (String(url || '').match(/\/actions\/runs\/(\d+)
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = Object.fromEntries(process.argv.slice(2).join(' ').split('--').filter(Boolean).map((pair) => pair.trim().split(/\s+/)));
   const repo = process.env.GITHUB_REPOSITORY;
-  if (!args.sha || !args.run || !repo) { console.error('usage: GITHUB_REPOSITORY=owner/name node queue/attest.mjs --sha SHA --run ID --attempt N'); process.exit(2); }
-  const api = (route, paginate = false) => {
+  if (!args.sha || !args.run || !repo) { console.error('usage: GITHUB_REPOSITORY=owner/name node queue/attest.mjs --sha SHA --run ID --attempt N [--lane NAME]'); process.exit(2); }
+  let lane;
+  try { lane = laneNamed(args.lane); } catch (error) { console.error(`attest: ${error.message}`); process.exit(2); }
+  // missing: what to return when GitHub answers 404 (a ref that does not exist yet); otherwise a failed read ends the run.
+  const api = (route, { paginate = false, missing } = {}) => {
     const result = spawnSync('gh', ['api', ...(paginate ? ['--paginate', '--slurp'] : []), `repos/${repo}/${route}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (result.status !== 0 && missing !== undefined && /HTTP 404/.test(result.stderr)) return missing;
     if (result.status !== 0) { console.error(`attest: gh api ${route}: ${result.stderr.trim()}`); process.exit(2); }
     return JSON.parse(result.stdout);
   };
   const topTrees = (commit) => Object.fromEntries(api(`git/trees/${commit}`).tree.filter((entry) => entry.type === 'tree').map((entry) => [entry.path, entry.sha]));
   const run = api(`actions/runs/${args.run}`);
-  const checkRuns = api(`commits/${args.sha}/check-runs?filter=all&per_page=100`, true).flatMap((page) => page.check_runs || []);
-  const groupRefs = Object.fromEntries(api('git/matching-refs/heads/queue/group-').map((ref) => [ref.ref.replace('refs/heads/', ''), ref.object.sha]));
-  const logTip = api('git/ref/queue/log').object.sha;
+  const checkRuns = api(`commits/${args.sha}/check-runs?filter=all&per_page=100`, { paginate: true }).flatMap((page) => page.check_runs || []);
+  const groupRefs = Object.fromEntries(api(`git/matching-refs/${lane.refs.groupPrefix.slice('refs/'.length)}`).map((ref) => [ref.ref.replace('refs/heads/', ''), ref.object.sha]));
+  const logTip = api(`git/ref/${lane.refs.log.slice('refs/'.length)}`).object.sha;
   const message = api(`git/commits/${logTip}`).message;
   const record = JSON.parse(message.slice(message.indexOf('\n\n') + 2));
-  const main = api('git/ref/heads/main').object.sha;
+  const headOf = (branch) => api(`git/ref/heads/${branch}`, { missing: null })?.object.sha || null;
+  const branch = headOf(lane.branch);
+  const source = lane.resetsTo ? headOf(lane.resetsTo) : null;
+  if (!branch && !source) { console.error(`attest: the remote has no ${lane.branch}`); process.exit(2); }
   const findings = [
-    ...attest({ run, checkRuns, sha: args.sha, attempt: args.attempt, groupRefs }),
+    ...attest({ run, checkRuns, sha: args.sha, attempt: args.attempt, groupRefs, lane }),
     ...attestIntent({ record, sha: args.sha, run: args.run, attempt: args.attempt }),
-    ...attestPipeline({ group: topTrees(args.sha), main: topTrees(main) }),
+    ...attestPipeline({ group: topTrees(args.sha), main: branch ? topTrees(branch) : null, also: source ? topTrees(source) : null, paths: lane.pipelinePaths, branch: lane.branch }),
   ];
   for (const finding of findings) console.error(`attest: ${finding}`);
   console.log(findings.length ? `attest: ${args.sha} is NOT vouched for by run ${args.run} (${findings.length} findings)` : `attest: run ${args.run}, attempt ${args.attempt}, vouches for ${args.sha}, and nothing else does`);
