@@ -1,0 +1,14 @@
+# Bad on purpose: an action referenced by a tag, which its owner can move.
+name: 90 unpinned
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4

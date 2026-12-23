@@ -82,7 +82,7 @@ How many people must approve a change depends on its risk tier, computed from th
 | `/contact/` | send a message; name and message required |
 | `/faq/` | open each answer |
 | anything else | `404.html`, with a 404 status |
-| `/version.json`, `/health.json` | the build's sha, for the smoke test |
+| `/version.json`, `/health.json` | the build's sha, for the smoke test; in production `version.json` also names the deploy run and its attempt |
 
 ## How it breaks, on purpose
 
@@ -144,7 +144,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 | 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
 | 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
 
-`gmake queue-test` runs the cases (T01 to T26) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-selftest` plants twenty-three faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+`gmake queue-test` runs the cases (T01 to T28) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-selftest` plants twenty-five faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
 
 ### What a failure costs
 

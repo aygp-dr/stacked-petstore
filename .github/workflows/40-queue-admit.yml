@@ -7,11 +7,12 @@ name: 40 queue admit
 on:
   pull_request:
     types: [labeled]
-permissions:
-  actions: write
+permissions: {}
 jobs:
   queue-kick:
     name: queue / kick
+    permissions:
+      actions: write   # start 41-queue-drain.yml on main, nothing else
     if: github.event.label.name == 'queue' || github.event.label.name == 'queue:first'
     runs-on: ubuntu-24.04
     timeout-minutes: 2

@@ -13,6 +13,13 @@
 #
 # Each mode refuses any commit other than the one it is for. This workflow holds no
 # write permission on the repository: the production tag is moved by the queue alone.
+#
+# What decides and what stamps is main's copy, not the copy in the commit being deployed:
+# queue/attest.mjs, queue/digest.mjs and stamp.mjs are taken from main before that commit is
+# checked out. A group is deployed only if GitHub's own record says one green staging run,
+# started by the queue, at the attempt the queue read, vouches for exactly that commit, and
+# the commit carries main's pipeline. A re-run of a group deploy is refused: the run id
+# would be the same and the attempt would not.
 name: 60 production
 run-name: deploy ${{ inputs.mode }} ${{ inputs.sha }} ${{ inputs.nonce }}
 on:
@@ -29,6 +36,9 @@ on:
       artifact_run:
         description: id of the staging run whose build is deployed (required for group)
         required: false
+      artifact_attempt:
+        description: the attempt of that run the queue read (required for group)
+        required: false
       digest:
         description: digest of that build, as the staging run reported it
         required: false
@@ -44,6 +54,7 @@ env:
   SHA: ${{ inputs.sha }}
   MODE: ${{ inputs.mode }}
   ARTIFACT_RUN: ${{ inputs.artifact_run }}
+  ARTIFACT_ATTEMPT: ${{ inputs.artifact_attempt }}
   DIGEST: ${{ inputs.digest }}
   BASE: /stacked-petstore/
 jobs:
@@ -52,40 +63,56 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: read
-      actions: read
+      contents: read   # the commit, the group refs, the log, the trees
+      actions: read    # the staging run and its build
+      checks: read     # the check runs that run reported on the commit
     steps:
-      - uses: actions/checkout@v4
+      - name: main, for the scripts this job trusts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: keep main's copy of what decides and what stamps
+        run: |
+          mkdir -p "$RUNNER_TEMP/trusted/queue"
+          cp stamp.mjs faults.mjs "$RUNNER_TEMP/trusted/"
+          cp queue/attest.mjs queue/names.mjs queue/digest.mjs "$RUNNER_TEMP/trusted/queue/"
+      - name: the commit to deploy
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.sha }}
+          persist-credentials: false
       - name: this commit is what the mode is for
         env:
           GH_TOKEN: ${{ github.token }}
+          STARTED_BY: ${{ github.triggering_actor }}
+          MAY_SYNC: ${{ vars.QUEUE_CLEAR_PERMISSION || 'admin' }}
         run: |
-          remote() { git ls-remote origin "$1" | cut -f1; }
+          at() { gh api "repos/$GITHUB_REPOSITORY/git/ref/$1" -q .object.sha 2>/dev/null || true; }
           case "$MODE" in
             group)
-              # Only a commit the queue has put up as a group, with a green staging run on exactly it.
-              git ls-remote origin 'refs/heads/queue/group-*' | cut -f1 | grep -qx "$SHA" \
-                || { echo "::error::$SHA is not the head of a queue group ref"; exit 1; }
-              [ -n "$ARTIFACT_RUN" ] && [ -n "$DIGEST" ] || { echo "::error::mode group needs artifact_run and digest"; exit 1; }
-              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN" -q '[.path, .head_sha, .conclusion] | join(" ")')
-              [ "$run" = ".github/workflows/50-env-staging.yml $SHA success" ] \
-                || { echo "::error::run $ARTIFACT_RUN is not a green staging run on $SHA (it is: $run)"; exit 1; }
-              # And only while the queue says it is taking this very commit to production: its log ends with that intent.
-              git fetch -q origin refs/queue/log
-              git log -1 --format=%B FETCH_HEAD | grep -q '"kind": "intent"' && git log -1 --format=%B FETCH_HEAD | grep -q "\"group_head\": \"$SHA\"" \
-                || { echo "::error::the queue's log does not end with an intent to deploy $SHA"; exit 1; }
+              # Only a commit the queue has put up as a group, vouched for by one green staging run on
+              # exactly it, while the queue's log ends with the intent to deploy it. Read from GitHub's
+              # record by main's copy of queue/attest.mjs.
+              [ -n "$ARTIFACT_RUN" ] && [ -n "$ARTIFACT_ATTEMPT" ] && [ -n "$DIGEST" ] || { echo "::error::mode group needs artifact_run, artifact_attempt and digest"; exit 1; }
+              [ "$GITHUB_RUN_ATTEMPT" = 1 ] || { echo "::error::a group deploy is never re-run (this is attempt $GITHUB_RUN_ATTEMPT): the queue starts a new run"; exit 1; }
+              node "$RUNNER_TEMP/trusted/queue/attest.mjs" --sha "$SHA" --run "$ARTIFACT_RUN" --attempt "$ARTIFACT_ATTEMPT" \
+                || { echo "::error::$SHA is not vouched for by staging run $ARTIFACT_RUN, attempt $ARTIFACT_ATTEMPT; see the findings above"; exit 1; }
               ;;
             rollback)
-              [ "$(remote refs/tags/production)" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($(remote refs/tags/production)), not $SHA"; exit 1; }
+              [ "$(at tags/production)" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($(at tags/production)), not $SHA"; exit 1; }
               ;;
             sync)
-              [ "$(remote refs/heads/main)" = "$SHA" ] || { echo "::error::sync deploys main's head ($(remote refs/heads/main)), not $SHA"; exit 1; }
+              [ "$(at heads/main)" = "$SHA" ] || { echo "::error::sync deploys main's head ($(at heads/main)), not $SHA"; exit 1; }
+              # A sync puts something the queue did not land into production, so a person who answers for production starts it.
+              role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$STARTED_BY/permission" -q .role_name 2>/dev/null || echo none)
+              rank() { case "$1" in admin) echo 5 ;; maintain) echo 4 ;; write) echo 3 ;; triage) echo 2 ;; read) echo 1 ;; *) echo 0 ;; esac; }
+              [ "$(rank "$MAY_SYNC")" -gt 0 ] || { echo "::error::QUEUE_CLEAR_PERMISSION must be one of read, triage, write, maintain, admin"; exit 1; }
+              [ "$(rank "$role")" -ge "$(rank "$MAY_SYNC")" ] || { echo "::error::$STARTED_BY has the $role role; a sync needs $MAY_SYNC"; exit 1; }
               ;;
             *) echo "::error::unknown mode $MODE"; exit 1 ;;
           esac
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -94,7 +121,7 @@ jobs:
         if: inputs.artifact_run != ''
         # A rollback may find its build expired; it rebuilds below and the digest still has to match.
         continue-on-error: ${{ inputs.mode != 'group' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: site
           path: dist
@@ -112,13 +139,15 @@ jobs:
           BUILD_SHA: ${{ inputs.sha }}
       - name: it is the build that was validated
         if: inputs.digest != ''
-        run: node queue/digest.mjs dist "$DIGEST"
-      - name: the production stamp
-        run: node stamp.mjs
+        run: node "$RUNNER_TEMP/trusted/queue/digest.mjs" dist "$DIGEST"
+      - name: the production stamp, by main's copy of the script
+        run: node "$RUNNER_TEMP/trusted/stamp.mjs"
         env:
           BUILD_SHA: ${{ inputs.sha }}
           DEPLOY: "1"
-      - uses: actions/upload-pages-artifact@v3
+          DEPLOY_RUN: ${{ github.run_id }}
+          DEPLOY_ATTEMPT: ${{ github.run_attempt }}
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: dist
   deploy:
@@ -135,24 +164,40 @@ jobs:
       url: ${{ steps.pages.outputs.page_url }}
     steps:
       - id: pages
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
   verify:
     name: production / verify
     needs: deploy
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: the public URL serves this build
-        run: node smoke.mjs "${{ needs.deploy.outputs.url }}" "$SHA"
+      - name: the public URL serves this commit, from this run and attempt
+        # Asked by this workflow, which is main's copy; the commit's own smoke test comes after.
+        env:
+          URL: ${{ needs.deploy.outputs.url }}
+        run: |
+          want="$SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+          for try in $(seq 1 18); do
+            served=$(curl -fsS "${URL%/}/version.json?$(date +%s)$try" | jq -r '"\(.sha) \(.deploy.run_id) \(.deploy.run_attempt)"' 2>/dev/null || echo unreadable)
+            [ "$served" = "$want" ] && { echo "served: $served"; exit 0; }
+            sleep 10
+          done
+          echo "::error::the public URL serves ($served), expected ($want): commit, run id, run attempt"
+          exit 1
+      - name: the commit's own smoke test
+        env:
+          URL: ${{ needs.deploy.outputs.url }}
+        run: node smoke.mjs "$URL" "$SHA"
       - name: e2e against the public URL
         run: npx playwright test
         env:
