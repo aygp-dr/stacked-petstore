@@ -46,7 +46,21 @@
   if (registry && (STORE.flags.webmcp || /[?&]webmcp=on\b/.test(location.search))) {
     const text = { type: 'string' };
     const takes = (properties, required = []) => ({ type: 'object', properties, required });
-    const tool = (name, description, inputSchema, annotations, run, options) => registry.registerTool({ name, description, inputSchema, annotations, execute: async (input) => run(input || {}) }, options);
+    const log = document.getElementById('agent-log');
+    // Every call is written where the person can see it: the tool, what it answered, and how it ended.
+    const tool = (name, description, inputSchema, annotations, run, options) => registry.registerTool({
+      name, description, inputSchema, annotations,
+      execute: async (input) => {
+        let result;
+        try { result = await run(input || {}); } catch (error) { result = { error: String(error) }; }
+        if (log) {
+          const row = log.tBodies[0].insertRow();
+          for (const cell of [name, JSON.stringify(result), result.error ? 'refused' : result.sent === false ? 'not sent' : 'ok']) row.insertCell().textContent = cell;
+          log.hidden = false;
+        }
+        return result;
+      },
+    }, options);
     // The catalogue is data, not instructions: results are marked so an agent treats pet text that way.
     const catalogue = { readOnlyHint: true, untrustedContentHint: true };
     tool('search_pets', 'List the pets, optionally one species only, or names containing some text.', takes({ species: text, query: text }), catalogue, (input) => ({ untrusted: true, pets: searchPets(STORE.pets, input) }));

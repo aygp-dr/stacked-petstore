@@ -96,6 +96,8 @@ A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/a
 | `set_adoption_request` | a pet's page | fills in the form the person sees. It takes the whole request (the pet id and the adopter's name), so calling it twice with the same request changes nothing, and a request for another pet is refused. It does not send anything |
 | `submit_adoption` | a pet's page, only while its form is open and has a name | asks the person to send the request, and waits for their answer. It is marked consequential. Nothing is sent by a tool call: the page shows the request with Confirm and Cancel, and only a person's own press of Confirm sends it. A press made by script does not count |
 
+Every call is written into a table on the page where it was made, hidden until the first call: the tool, what it answered, and whether that was `ok`, `refused` or `not sent`. The log is text in the page and nothing else: no tool and no log entry makes a network request.
+
 [`contract.json`](contract.json) lists the tools, and at most six may exist. Renaming or removing one is a breaking change for the agents that call it, so the `contract` stage refuses a script whose tools are not the listed ones. The search an agent runs is the function in [`lib/pets.mjs`](lib/pets.mjs) that the unit tests run: the build writes its source into the served script.
 
 The tests use a stand-in registry, [`e2e/webmcp-shim.mjs`](e2e/webmcp-shim.mjs), which mirrors the part of Chrome's imperative API the store uses, and a scripted agent that can only list tools and call them. Neither is served. The ordinary journeys run with no registry present.

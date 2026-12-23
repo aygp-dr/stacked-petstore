@@ -32,6 +32,7 @@ const layout = (title, body) => `<!DOCTYPE html>
 <header><a href="${BASE}" id="home">Petstore</a><nav><a href="${BASE}">Pets</a><a href="${faqHref}">FAQ</a>${contactLink}</nav></header>
 <main>
 ${body}
+<table id="agent-log" hidden><caption>What an agent did on this page</caption><thead><tr><th scope="col">Tool</th><th scope="col">Result</th><th scope="col">Outcome</th></tr></thead><tbody></tbody></table>
 </main>${planted}
 <footer>build <code id="build">${esc(SHA)}</code></footer>
 <script src="${BASE}app.js"></script>
