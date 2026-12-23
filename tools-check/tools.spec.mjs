@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { withRegistry, listTools, toolNames, callTool } from './webmcp-shim.mjs';
+import { withRegistry, listTools, toolNames, callTool } from './registry.mjs';
 
-// What the store promises an in-browser agent: contract.json, the same file the contract gate reads.
-const promised = JSON.parse(fs.readFileSync(new URL('../contract.json', import.meta.url), 'utf8')).tools;
+// A developer check, run by `npm run check:tools` and by nothing else. The registry is a stand-in
+// (registry.mjs): passing here says the store's code agrees with the stand-in, not that it works in a browser.
+// The tools this check expects the store to offer; nothing in the gate reads this file.
+const promised = JSON.parse(fs.readFileSync(new URL('./expected.json', import.meta.url), 'utf8'));
 const pageErrors = [];
 test.beforeEach(({ page }) => { pageErrors.length = 0; page.on('pageerror', (error) => pageErrors.push(error.message)); });
 test.afterEach(() => { expect(pageErrors, 'uncaught errors in the page').toEqual([]); });
@@ -20,7 +22,7 @@ test('the flag is off in the build: a browser with a tool registry is offered no
   }
 });
 
-test('with the flag on, no page offers a tool the contract does not list', async ({ page }) => {
+test('with the flag on, no page offers a tool this check does not expect', async ({ page }) => {
   await withRegistry(page);
   for (const route of ROUTES) {
     await visit(page, route);
@@ -90,7 +92,7 @@ test('get_adoption_request reads the form the person sees, at every step of thei
   expect(await callTool(page, 'get_adoption_request', {})).toEqual({ pet: 'biscuit', name: 'Sam', open: false, sent: true });
 });
 
-test('an agent is offered exactly the tools the contract lists', async ({ page }) => {
+test('an agent is offered exactly the tools this check expects', async ({ page }) => {
   await withRegistry(page);
   await visit(page, 'pets/biscuit/');
   expect(await toolNames(page)).toEqual([...promised.names].sort());

@@ -6,7 +6,8 @@
   "scripts": {
     "build": "node build.mjs",
     "gate": "node gate.mjs",
-    "selftest": "node selftest.mjs"
+    "selftest": "node selftest.mjs",
+    "check:tools": "node --test 'tools-check/*.test.mjs' && playwright test -c tools-check/playwright.config.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.58.2"
