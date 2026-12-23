@@ -64,9 +64,9 @@ export class Git {
   // 128: one of the commits is not in this clone, so it cannot be an ancestor of anything fetched.
   isAncestor(older, newer) { return this.run(['merge-base', '--is-ancestor', older, newer], { ok: [0, 1, 128] }).status === 0; }
 
-  // The commits `head` has and `base` does not. null: one of the two is not in this clone, so it cannot be said.
-  beyond(base, head) {
-    const listed = this.run(['rev-list', head, `^${base}`], { ok: [0, 128] });
+  // The commits `head` has and none of `bases` has. null: one of them is not in this clone, so it cannot be said.
+  beyond(bases, head) {
+    const listed = this.run(['rev-list', head, ...bases.map((base) => `^${base}`)], { ok: [0, 128] });
     return listed.status === 0 ? new Set(listed.out.split('\n').filter(Boolean)) : null;
   }
 

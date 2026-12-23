@@ -289,7 +289,7 @@ A pull request is **stacked** on another when landing it would land commits of t
 
 Until 2026-12-22 the driver asked one thing: is another open pull request's *present head* inside this branch. A parent that had been pushed to after its child was cut no longer counted as a parent. The child, labelled alone, was admitted and landed the parent's earlier commits; the parent stayed open with no label, no comment and no record. T34 is that sequence. The rule now compares commits, not where a head happens to be.
 
-A pull request's **own commits** are the ones its head has and the lane's branch does not. For the pull request being admitted, P, and every other open pull request, O (whatever O's base, labelled or not), the first row that applies decides:
+A pull request's **own commits** are the ones its head has and the lane's branch does not. In a lane that follows another branch (`lab` follows `main`), commits on the followed branch are not anybody's own either: a commit that is on `main` and not yet on `lab` is in every branch cut from `main` since. For the pull request being admitted, P, and every other open pull request, O (whatever O's base, labelled or not), the first row that applies decides:
 
 | | if | then | why |
 |---|---|---|---|

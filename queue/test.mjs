@@ -858,6 +858,21 @@ test('T35', 'stacked is decided from commits: a parent that was amended, one tha
   t.equal('the amended lower part lands', [lab.validations().at(-1), lab.forge.state(amended)], [String(amended), 'merged']);
   t.equal('the one on its first version was not labelled and is untouched', [lab.forge.state(holder), lab.labels(holder), lab.comments(holder)], ['open', [], '']);
   invariants(t, lab);
+  // 8. In a lane that follows another branch: a commit that has landed on the branch it follows, and is not
+  //    yet on this lane's, is in every branch cut from there since. It is nobody's own, so two such pull
+  //    requests are not stacked on each other for having it.
+  if (LANE.resetsTo) {
+    const SOURCE = laneNamed(LANE.resetsTo);
+    lab.outside(file('followed'), 'feat: landed on the branch the lane follows', { lane: SOURCE });
+    lab.otherRefs = lab.snapshot(OTHER);
+    lab.author(['fetch', '-q', 'origin', '+refs/heads/*:refs/remotes/origin/*']);
+    const older = lab.pr('feat: cut from the followed branch, not queued', file('followed-older'), { from: `origin/${SOURCE.branch}`, labels: [] });
+    const newer = lab.pr('feat: cut from the followed branch, queued', file('followed-newer'), { from: `origin/${SOURCE.branch}` });
+    await lab.drive();
+    t.equal('the queued one lands, though it shares the followed branch\'s commit with an older open one', [lab.validations().at(-1), lab.forge.state(newer), lab.comments(newer).includes('contains commits of')], [String(newer), 'merged', false]);
+    t.equal('the older one is untouched', [lab.forge.state(older), lab.labels(older), lab.comments(older)], ['open', [], '']);
+    invariants(t, lab);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------

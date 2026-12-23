@@ -324,11 +324,15 @@ export class Driver {
     // Planted: the rule as it was until 2026-12-22. It asks only where the other head is now.
     if (this.fault === 'stacked-by-head') return others.filter((other) => this.git.isAncestor(other.head, pr.head) && !this.git.isAncestor(other.head, main));
     if (!others.length) return [];
-    const own = this.git.beyond(main, pr.head);
+    // What has landed is nobody's own: this lane's branch, and the branch it follows (a commit that is on
+    // `main` and not yet on `lab` is in every branch cut from `main` since, and belongs to none of them).
+    const followed = this.lane.resetsTo ? this.git.ref(`refs/heads/${this.lane.resetsTo}`) : null;
+    const landed = [main, followed].filter(Boolean);
+    const own = this.git.beyond(landed, pr.head);
     if (!own) return null;
     const self = open.find((other) => other.number === pr.number) || {};
     if (!commits.fetched) { commits.fetched = true; this.git.fetchHeads(open.map((other) => other.fetchRef).filter(Boolean)); }
-    const beyond = (other) => { if (!commits.has(other.number)) commits.set(other.number, this.git.beyond(main, other.head)); return commits.get(other.number); };
+    const beyond = (other) => { if (!commits.has(other.number)) commits.set(other.number, this.git.beyond(landed, other.head)); return commits.get(other.number); };
     const on = [];
     for (const other of others) {
       // S1. The other one, whole, is inside this one.
