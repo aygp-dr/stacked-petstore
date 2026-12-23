@@ -26,7 +26,7 @@ Every pull request runs all twelve in order and stops at the first that fails, n
 | `a11y` | a page without exactly one heading, a field without a label, a control without a name | `unlabelled-input` |
 | `contract` | a breaking change: a promised route, JSON field or element that is gone; an agent tool that was renamed, removed or is not listed, or more tools than the limit | `field-renamed`, `route-removed`, `tool-renamed`, `tool-count-over` |
 | `budget` | page weight over its budget | `bloat` |
-| `e2e` | a journey a person can no longer complete, or any script error in the page | `adopt-missing`, `js-error` |
+| `e2e` | a journey a person can no longer complete, any script error in the page, or a tool whose effect the person cannot see | `adopt-missing`, `js-error`, `stale-visible-form` |
 | `smoke` | the served build is not this commit | `wrong-sha` (production only) |
 
 [`contract.json`](contract.json) and [`budget.json`](budget.json) are the promises. Changing one is how a breaking change is declared, and it is a high-risk change ([`REVIEW.md`](REVIEW.md)).
@@ -93,6 +93,7 @@ A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/a
 | `search_pets` | every page | the pets, optionally one species or names containing some text. Read-only; the result is marked as untrusted content, because pet names are data and not instructions |
 | `get_pet` | every page | one pet by id, and the page to adopt it from. Read-only, untrusted content |
 | `get_adoption_request` | a pet's page | the adoption request as the form on the page shows it: the pet, the name typed so far, whether the form is open, whether it was sent. Read-only. The form is the only state; the tool keeps no copy |
+| `set_adoption_request` | a pet's page | fills in the form the person sees. It takes the whole request (the pet id and the adopter's name), so calling it twice with the same request changes nothing, and a request for another pet is refused. It does not send anything |
 
 [`contract.json`](contract.json) lists the tools, and at most six may exist. Renaming or removing one is a breaking change for the agents that call it, so the `contract` stage refuses a script whose tools are not the listed ones. The search an agent runs is the function in [`lib/pets.mjs`](lib/pets.mjs) that the unit tests run: the build writes its source into the served script.
 

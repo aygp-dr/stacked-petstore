@@ -17,6 +17,7 @@ export const FAULTS = {
   'tool-renamed':        { caughtBy: 'contract',  what: 'the script offers pet_details where the contract promises get_pet: the count is right and every agent that calls get_pet breaks' },
   'tool-count-over':     { caughtBy: 'contract',  what: 'the served script offers an agent seven tools the contract does not list: more than it lists, and more than its limit of six' },
   'bloat':               { caughtBy: 'budget',    what: 'the served script grows by 20 KB' },
+  'stale-visible-form':  { caughtBy: 'e2e',       what: 'set_adoption_request keeps the name beside the form instead of in it: the agent is told it is set and the person does not see it' },
   'adopt-missing':       { caughtBy: 'e2e',       what: 'pet pages render without the adopt button' },
   'js-error':            { caughtBy: 'e2e',       what: 'app.js throws on load; every page still returns 200' },
   'wrong-sha':           { caughtBy: 'smoke',     what: 'production serves a different build than the one deployed (deploy builds only)' },
