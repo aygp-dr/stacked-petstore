@@ -1,6 +1,6 @@
 {
-  "files": {"app.js": 6000, "style.css": 3000},
+  "files": {"app.js": 8500, "style.css": 3000},
   "html_page": 6000,
-  "scripts_and_styles": 8000,
+  "scripts_and_styles": 9500,
   "site": 60000
 }
