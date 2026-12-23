@@ -8,19 +8,26 @@ const pageErrors = [];
 test.beforeEach(({ page }) => { pageErrors.length = 0; page.on('pageerror', (error) => pageErrors.push(error.message)); });
 test.afterEach(() => { expect(pageErrors, 'uncaught errors in the page').toEqual([]); });
 
-// The flag is off in the build until the last change of this series; this turns it on for one page load.
-const visit = (page, route) => page.goto(`${route}?webmcp=on`);
+// The flag is on in the build (data/flags.json), so a page is opened as anyone would open it.
+const visit = (page, route) => page.goto(route);
 const ROUTES = ['./', 'pets/', 'pets/biscuit/', 'faq/', 'contact/'];
 
-test('the flag is off in the build: a browser with a tool registry is offered nothing', async ({ page }) => {
+test('the flag is on in the build: a browser with a tool registry is offered tools on every page', async ({ page }) => {
+  expect(JSON.parse(fs.readFileSync(new URL('../data/flags.json', import.meta.url), 'utf8'))).toEqual({ webmcp: true });
   await withRegistry(page);
   for (const route of ROUTES) {
     await page.goto(route);
-    expect(await toolNames(page), `tools offered at ${route}`).toEqual([]);
+    expect((await toolNames(page)).length, `tools offered at ${route}`).toBeGreaterThan(0);
   }
 });
 
-test('with the flag on, no page offers a tool the contract does not list', async ({ page }) => {
+test('a browser without a tool registry gets the same pages and no log', async ({ page }) => {
+  await page.goto('pets/biscuit/');
+  await expect(page.locator('#agent-log')).toBeHidden();
+  await expect(page.locator('#adopt-confirm')).toBeHidden();
+});
+
+test('no page offers a tool the contract does not list', async ({ page }) => {
   await withRegistry(page);
   for (const route of ROUTES) {
     await visit(page, route);

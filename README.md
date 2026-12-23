@@ -86,7 +86,7 @@ How many people must approve a change depends on its risk tier, computed from th
 
 ## Tools for an in-browser agent
 
-A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/ai/webmcp), an origin trial in Chrome) lets a page offer typed tools to an agent running in that browser. The store registers its tools with `document.modelContext.registerTool`, in `site/app.js`, and does nothing at all where there is no registry. The work is behind a flag, [`data/flags.json`](data/flags.json), which is off; `?webmcp=on` on any page turns it on for that page load.
+A browser that has a tool registry ([WebMCP](https://developer.chrome.com/docs/ai/webmcp), an origin trial in Chrome) lets a page offer typed tools to an agent running in that browser. The store registers its tools with `document.modelContext.registerTool`, in `site/app.js`, and does nothing at all where there is no registry. The flag in [`data/flags.json`](data/flags.json) is on; with it off, `?webmcp=on` on any page turns the tools on for that page load.
 
 | tool | on | what it does |
 |---|---|---|
