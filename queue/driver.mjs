@@ -184,6 +184,7 @@ export class Driver {
     this.infraLeft = this.cfg.infraRetries;
     this.controls = [];   // the control runs that passed in this run of the driver: the platform, shown to work
     this.builds = 0;      // how many group commits this run has built
+    this.leftOut = new Set();   // pull requests left out of a group in this run because a check had not reported
   }
 
   // The forge, asked patiently. A call that is safe to repeat (a read; a label or a status, which
@@ -501,6 +502,9 @@ export class Driver {
     for (const pr of queued) {
       if (batch.length === max) break;
       if (pr.draft) continue;
+      // Left out of a group earlier in this run for a check that had not reported: its turn is the next run's.
+      // Without this, a head that is admitted and at once found not ready would be admitted again, for ever.
+      if (this.leftOut.has(pr.number)) continue;
       const checks = this.checkState(await this.checksOf(pr));
       if (this.fault !== 'ignore-checks') {
         if (blames(checks)) { await this.eject(pr, 'checks', { checks: checks.failed }, checks); continue; }
@@ -611,6 +615,7 @@ export class Driver {
       }
       if (!why) continue;
       gone.push(member);
+      if (why === 'not-ready') this.leftOut.add(member.number);
       if (why === 'not-ready') { this.say(`queue: #${member.number} is left out of this group, not out of the queue: a check on ${short(member.head)} is running again or has not reported. It keeps its label and its place.`); continue; }
       await this.eject(member, why, details, answer);
     }

@@ -372,6 +372,8 @@ test('T16', 'checks: pending waits its turn, failing is ejected, a draft is pass
   lab.pr('feat: green', file('green'), { checks: { gate: 'success', selftest: 'success', static: 'success', risk: 'failure', 'queue-kick': 'pending' } });
   await lab.drive();
   t.equal('only the green one is validated; advice and the kick job are not verdicts', lab.validations(), ['6']);
+  // The door is where a head that is not green is stopped. A second look turns it away too, so this is asked of the door itself.
+  t.equal('and only the green one was ever admitted', lab.lines.filter((line) => line.startsWith('queue: admitted')), ['queue: admitted #6 (group of 1, limit 4)']);
   t.equal('pending, draft and missing stay queued, untouched', [1, 3, 4].map((n) => [lab.labels(n), lab.comments(n)]), [[['queue'], ''], [['queue'], ''], [['queue'], '']]);
   t.check('red gate: ejected, told which check', same(lab.labels(2), [LABEL.ejected]) && lab.comments(2).includes('`gate` is not green'), lab.comments(2));
   t.check('any red check: ejected, told which check', same(lab.labels(5), [LABEL.ejected]) && lab.comments(5).includes('`static` is not green'), lab.comments(5));
