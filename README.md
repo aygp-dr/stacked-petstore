@@ -145,13 +145,14 @@ The model behind the picture, with every state, message and invariant numbered, 
 | 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
 | 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
 
-`gmake queue-test` runs the cases (T01 to T35) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants thirty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+`gmake queue-test` runs the cases (T01 to T42) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants forty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, one that ejects a change because a runner was lost, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
 
 ### What a failure costs
 
 - **A conflict** while the group is built costs that pull request: it is ejected with the paths, and the group goes on. Renames are not followed: a rename against an edit of the old path is a conflict.
 - **A group that fails on staging** is split in two and each half goes through again, the second on top of whatever the first landed. A single change that fails alone is retried once, then ejected with the stage the gate named. This is how two changes that pass alone and fail together are told apart: the first lands, the second fails on top of it.
 - **A group that fails in production** is rolled back first, then split. A single change that fails in production is ejected without a retry.
+- **The platform failing** costs time and no change. A forge that answers 5xx, a workflow that will not start, a run that never reports or ends before its gate has said anything, a deploy that stops half way, a production nobody can read: none of these is a verdict, so nothing is ejected. The attempt is abandoned, production is put back if it was touched, every change keeps its label and its place, and the log gets an `infra` record. A run that ends that way exits 4. Three in a row halt the queue ([`docs/queue-model.md`](docs/queue-model.md), section 13).
 - **Anything the queue cannot explain** halts it: `main` moved by something else, production serving something other than the tag, a rollback that does not verify, a landing push refused. `gmake queue-status` shows the reason.
 
 ### Settings
@@ -163,6 +164,8 @@ Repository variables, all optional.
 | `GROUP_MAX` | 4 | most pull requests in one group |
 | `MERGE_AFTER` | `production` | `staging` (land when staging passes, deploy afterwards) is designed in the model and not built: the driver refuses to start with it |
 | `BREAKER_WINDOW`, `BREAKER_THRESHOLD` | 10, 3 | the circuit breaker: when real failures ejected plus production rollbacks within the last 10 landings exceed 3 (a failure found by splitting a group counts once), groups drop to one change and the risk rule is asked for one tier higher, until someone clears it with a reason |
+| `INFRA_RETRIES`, `INFRA_LIMIT` | 1, 3 | the platform failing: how many times one run builds and validates a group again after staging gave no verdict, and how many runs in a row may end for the platform before the queue halts |
+| `ASK_RETRIES`, `PENDING_MINUTES` | 2, 120 | how many more times a call to the forge that is safe to repeat is made; how long a required check may stay unreported on a queued head before its author is told, once |
 | `REQUIRED_CHECKS` | `gate,selftest` | checks that must be present and green on a head; every other check on it must be green too |
 | `QUEUE_CLEAR_PERMISSION` | `admin` | the role needed to clear a halt or the breaker |
 | `QUEUE_LAB_CLEAR_PERMISSION` | `write` | the same for the lab lane, and for resetting it: it has no production to answer for |

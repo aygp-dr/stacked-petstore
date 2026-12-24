@@ -58,6 +58,8 @@ A revert goes through the same queue. Title it `revert: ...` and add `queue:firs
 
 A halt means the queue found something it cannot explain (`main` moved without it, production serving something else, a rollback that did not verify) and stopped admitting and landing. `gmake queue-status` says so and why. You cannot clear it and should not try to repair it: tell the owner, with the halt's reason. Your pull request keeps its label and its place.
 
+A run of the queue that ends red without a halt (exit 4, `queue: INFRA ...` in its output) means the platform failed under it: the forge, a runner, a workflow that would not start. Nothing was ejected for it and your pull request is where it was; the next run tries again. Do not take the label off and put it back: that gives up your place. Three such runs in a row halt the queue with the reason `infra`.
+
 ## The lab lane
 
 There is a second queue on the branch `lab`, for scenarios and for changes to the queue's own code ([`docs/queue-model.md`](docs/queue-model.md), section 10). A pull request whose base is `lab` goes through it exactly as above, with `lab` where this page says `main`; it never reaches `main` or the public site. `gmake queue-status lane=lab` shows it. If it is halted, or after a scenario, it is reset to `main`'s tree: `gh workflow run 41-queue-drain.yml --ref main -f lane=lab -f action=reset -f reason="..."`. Work meant for `main` does not go to `lab`.
