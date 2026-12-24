@@ -105,3 +105,22 @@ test('every place the driver ejects is on the list, with the answer it stands on
   assert.deepEqual(blaming.sort(), ['checks', 'risk']);
   for (const reason of blaming) assert.match(withdrawn, new RegExp(`why = '${reason}'; answer = fail\\(`), reason);
 });
+
+test('the risk rule dying is not the risk rule saying no: an unparseable risk.json exits 3, and reads as unknown', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'risk-dies-'));
+  for (const part of ['gates', 'lib']) fs.cpSync(path.join(root, part), path.join(dir, part), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'risk.json'), '{ not json');
+  const died = spawnSync(process.execPath, ['gates/risk.mjs', '--fixture', 'nothing.json'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(died.status, 3, died.stderr);
+  assert.equal(verdictOf(readRisk(died)), VERDICT.unknown);
+  // And a fixture that cannot be read, with a risk.json that can: the same.
+  fs.cpSync(path.join(root, 'risk.json'), path.join(dir, 'risk.json'));
+  const lost = spawnSync(process.execPath, ['gates/risk.mjs', '--fixture', 'nothing.json'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(lost.status, 3, lost.stderr);
+  assert.equal(verdictOf(readRisk(lost)), VERDICT.unknown);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
