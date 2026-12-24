@@ -34,6 +34,7 @@ case "${1:-}" in
     label queue:conflict    d93f0b "Out of the queue: does not merge onto main or onto a change ahead of it."
     label queue:ejected     b60205 "Out of the queue: failed a check, staging, production or the risk rule. See the comment."
     label queue:needs-owner fbca04 "Out of the queue: changes the pipeline's own files; the owner lands it."
+    label queue:held        c5def5 "Set aside for a person: in a rollout, a business metric was worse and the error rate was not."
     ;;
   ruleset)
     need_admin

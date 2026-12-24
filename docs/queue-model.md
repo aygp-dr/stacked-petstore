@@ -29,8 +29,11 @@ stateDiagram-v2
   InProduction --> Landed: C12 production verified, group landed
   Grouped --> Open: C13 withdrawn (branch moved, label removed, closed)
   InProduction --> Open: C13 withdrawn, production rolled back
-  Grouped --> Ejected: C15 a check or an approval is lost while queued
+  Grouped --> Ejected: C15 a check fails or an approval is lost while queued
   InProduction --> Ejected: C15 the same, production rolled back
+  Grouped --> Queued: C16 a check starts running again, or the platform fails (section 13)
+  InProduction --> Queued: C16 the same, production rolled back
+  Grouped --> Ejected: C17 its staging run ends with no report, twice, between two controls that pass
   Ejected --> Queued: C14 fixed, checks green, queue label added again
   Conflict --> Queued: C14
   Landed --> [*]
@@ -71,16 +74,17 @@ stateDiagram-v2
   Landing --> Halted: Q18 what landed is not what was validated
   RollingBack --> Halted: Q19 after a refused landing
   Halted --> Idle: Q20 cleared, with a reason, by someone allowed to
-  Validating --> Building: Q21 staging gave no verdict, so the same group again (INFRA_RETRIES times a run)
-  Validating --> Idle: Q22 still no verdict, so the run ends and nothing is ejected
+  Validating --> Building: Q21 staging gave no report, so the same group again; a second time, a control, and if the control passes the group is halved or its one member ejected on that evidence
+  Validating --> Halted: Q22 the control gave no report either, or failed
+  Validating --> Idle: Q28 the workflow would not start, or its run never finished, so the run ends and nothing is ejected
   Deploying --> RollingBack: Q23 the deploy verified nothing, or production does not serve the commit, or cannot be read
   RollingBack --> Idle: Q24 production is back on the tag, the run ends and nothing is ejected
   RollingBack --> Idle: Q25 the rollback could not be carried out, so the intent stands and the next run recovers (Q1)
   Admitting --> Idle: Q26 the forge does not answer, so the run ends
-  Idle --> Halted: Q27 INFRA_LIMIT runs in a row ended for the platform
+  Idle --> Halted: Q27 INFRA_LIMIT runs one after another ended for the platform
 ```
 
-`Halted` is the only state that stops everything. Every other failure costs the change that failed, or one group's time. Q21 to Q27 are the platform failing, not a change: they cost time and eject nothing (section 13).
+`Halted` is the only state that stops everything. Every other failure costs the change that failed, or one group's time. Q21 to Q28 are what happens when no verdict was given: they cost time, and eject nothing except on the evidence of a control (section 13).
 
 ## 3. One group, end to end
 
@@ -148,9 +152,12 @@ Rules about admission are not invariants of the estate, but they are tested the 
 | `intent` | before a group is deployed to production (M11) | `prs`, `base`, `group_head`, `production`, `staging_run`, `staging_attempt`, `digest` |
 | `landed` | in the landing push (M17) | `prs`, `old_main`, `main`, `group_head`, `production_old`, `production`, `staging_run`, `staging_attempt`, `deploy_run`, `deploy_attempt`, `digest`, `after_retry`, `recovered` |
 | `rolled-back` | production was put back on the tag (M14) | `reason` (`production`: a production verdict; `infra`: the platform failed with the group there; `member-changed`, `halted`, `landing-refused`, `foreign-status`, `recovered`), `prs`, `group_head`, `to`, `deploy_run`, `deploy_attempt`, `split` |
-| `infra` | the platform failed (section 13): a step was tried again, a run ended for it, or an author was told a check never reported | `class` (always `infra`), `where` (`checkpoint`, `admission`, `staging`, `production`, `rollback`, `announce`), `what` (the named failure), `detail`, `prs`, `run`; `again` when the step was tried again; `ended` and `row` when the run ended for it (`row`: how many runs in a row have) |
+| `infra` | the platform failed (section 13): a step was tried again, a run ended for it, or an author was told a check never reported | `class` (always `infra`), `where` (`checkpoint`, `admission`, `staging`, `production`, `rollback`, `announce`), `what` (the named failure), `detail`, `prs`, `run`; `again` when the step was tried again; `twice` when a group gave no report a second time; `ended` and `row` when the run ended for it (`row`: how many runs one after another have); `untold` and `landed` when a landing's pull requests could not be told |
 | `split`, `retry` | a failed group was split; a single change got its one retry | `prs`, `stage`, `run` |
-| `ejected` | a pull request left the queue | `reason` (`checks`, `risk`, `stacked`, `conflict`, `failed`, `production`, `needs-owner`, `head-moved`, `label-removed`, `closed`), `prs`, `stage`, `paths`, `against` |
+| `ejected` | a pull request left the queue | `reason` (`checks`, `risk`, `stacked`, `conflict`, `failed`, `production`, `ends-runner`, `needs-owner`, `head-moved`, `label-removed`, `closed`), `prs`, `stage`, `paths`, `against`; for `ends-runner`: `by` (`evidence`), `runs`, `controls`, `base`; when it could not be told: `untold` (the comment's key) and `comment` (the words it is owed) |
+| `control` | the lane's branch alone was validated, after a group gave no report twice (section 13) | `base`, `run`, `outcome` (`passed`, `no-verdict`, `failed`), `stage`, `what`, `after` (the group) |
+| `told` | a later run told a pull request what an earlier one could not | `of` (the record that was owed), `prs` |
+| `infra-end` | a run ended without the platform failing, after one or more that did | `after` (how many) |
 | `halt` | with the halt ref, in one push | `reason`, `detail`, `main`, `production` |
 | `clear` | the queue was given its first baseline, a halt was cleared, or a hand-landed `main` was adopted | `reason`, `actor`, `main`, `production`, `halted_for` |
 | `reset` | the lab lane was made to hold `main`'s tree again (section 10); never in the main lane | `reason`, `actor`, `source`, `old_main`, `main`, `group_head`, `production_old`, `production`, `staging_run`, `staging_attempt`, `deploy_run`, `deploy_attempt`, `digest`, `halted_for` |
@@ -158,7 +165,7 @@ Rules about admission are not invariants of the estate, but they are tested the 
 
 **Order of the landing, and a crash in it.** The landing is one push of three refs: `main`, the `production` tag and the log. GitHub applies it as one transaction (experiment 011 in the plan this lab serves: all three move, or none). Where a remote cannot do that, the driver pushes them in this order: `main`, then the tag, then the record. `main` goes first because it is the step that can be refused (a stale lease, the ruleset), and until it has succeeded the tag must keep naming the commit to roll back to. A crash after `main` and before the tag leaves `main` ahead of the tag while production already serves `main`'s tree, and the log ending in the `intent` record. The next run reads that record (Q1): `main` equals the intent's group head, so it moves the tag and writes the `landed` record, marked `recovered`. A crash before `main` moved leaves the same `intent` with `main` unchanged; the next run redeploys the tag and writes `rolled-back`. It redeploys even if the public URL still shows the tag, because the dead run's deploy may be in flight, and the rollback queues behind it. T13 plants both.
 
-**Halt reasons.** `no-baseline` (the log has no record of where the queue left `main`: a new estate, or a deleted log), `main-moved` (something other than the queue moved `main`), `production-differs` (`main` and the tag hold different trees), `production-drift` (the public URL serves something else), `validation-mismatch` (staging validated another commit), `unattested` (GitHub's record of the staging run does not vouch for the commit: re-run, started by someone else, or not the only green one), `foreign-status` (the commit already carried a `queue` status that no run of the queue set), `rollback-failed` (the rollback ran and did not verify, or reported success while production serves something else), `landing-refused` (the remote refused the push; its words are in the record), `race` (another driver landed first), `tree-check` (what is on `main` after landing is not what was validated), `infra` (INFRA_LIMIT runs in a row ended because the platform failed: section 13).
+**Halt reasons.** `no-baseline` (the log has no record of where the queue left `main`: a new estate, or a deleted log), `main-moved` (something other than the queue moved `main`), `production-differs` (`main` and the tag hold different trees), `production-drift` (the public URL serves something else), `validation-mismatch` (staging validated another commit), `unattested` (GitHub's record of the staging run does not vouch for the commit: re-run, started by someone else, or not the only green one), `foreign-status` (the commit already carried a `queue` status that no run of the queue set), `rollback-failed` (the rollback ran and did not verify, or reported success while production serves something else), `landing-refused` (the remote refused the push; its words are in the record), `race` (another driver landed first), `tree-check` (what is on `main` after landing is not what was validated), `infra` (INFRA_LIMIT runs one after another ended because the platform failed, or a control gave no report: section 13), `control-failed` (the lane's branch alone does not pass staging).
 
 ## 6. What the mock cannot guarantee
 
@@ -166,7 +173,7 @@ Rules about admission are not invariants of the estate, but they are tested the 
 - **Which run vouches is read back, exactly; who started it cannot be.** A re-run keeps a run's id, and two runs can be green on one commit, so "a green staging run exists" is not evidence. `queue/attest.mjs` asks GitHub's record instead: one run of `50-env-staging.yml`, started by dispatch from a workflow, on a group ref that is still at this commit, at the attempt the driver read; exactly one `exec / gate` and one `exec / selftest` check from that run, from GitHub Actions, both green, and no second green one; the log ending with the intent to deploy this commit from that run and attempt; and the group carrying `main`'s `.github/` and `queue/`. The driver asks when staging finishes and halts as `unattested` (T27). `60-env-production.yml` asks again with `main`'s copy of the script before it deploys a group, refuses a re-run of itself, and stamps the run id and attempt into `version.json`, which its verify step reads back from the public URL. Before landing, the driver refuses a commit that already carries a `queue` status no drain run set, puts production back and halts as `foreign-status` (T28). A sync is refused unless the person who started it has the role that may clear the queue. The limit: every workflow in a repository is the same GitHub app. The record says "a workflow here did this", never "the queue did", and a status carries only a link to a run, which another workflow can copy. Telling the queue apart from the repository's other workflows needs an identity of its own (an app whose key only a job on `main` can reach), or GitHub's merge queue.
 - **Trusted and untrusted runs.** A run started by hand on `main` or by the schedule executes `main`'s copy of the driver: trusted. `40-queue-admit.yml` runs on a pull request event, which executes the pull request's copy of that file: untrusted, and given only the permission to start a workflow.
 - **The group's own gates.** Staging runs the group commit's gate, which includes the members' changes to the gate. The queue cannot close that; review does: the risk rule makes any pipeline path high risk ([`REVIEW.md`](../REVIEW.md)), and the queue runs that rule itself from `main`. What the queue does close: changes under `.github/` and `queue/` are never admitted, and which commit a staging run was on is taken from GitHub's record of the run, not from the run's own report.
-- **The platform failing is not a change failing.** Until 2026-12-24 a staging run that ended before the gate gave a verdict was charged to the group, because a change that breaks the install looks the same, and the one retry was left to absorb the rest. It did not: a runner that loses its network fails twice as easily as once, and clean changes were ejected for it. Now only a verdict is charged to a change, and everything else ends the attempt or the run and ejects nothing (section 13). What that costs: a change that really does break its own runner is no longer ejected for it. After INFRA_LIMIT runs the queue halts and a person takes the label off.
+- **The platform failing is not a change failing.** Until 2026-12-24 a staging run that ended before the gate gave a verdict was charged to the group, because a change that breaks the install looks the same, and the one retry was left to absorb the rest. It did not: a runner that loses its network fails twice as easily as once, and clean changes were ejected for it. Now only a verdict is charged to a change, and everything else ends the attempt or the run and ejects nothing (section 13). A change that really does end its own runner is found by comparing it with a control, and ejected on that evidence and not on a guess.
 - **The schedule is a floor, not a clock.** `41-queue-drain.yml` asks for a run every fifteen minutes. Over its first two days (2026-12-18 to 12-20, eleven scheduled runs) GitHub started one every 172 to 380 minutes, median 268. So a change whose kick never fires is still admitted with no event, as T16 shows, but hours later, not minutes. Nothing in the driver depends on the interval. What depends on it is how long a halt, or a pull request whose kick was lost, goes unnoticed: a person who needs the queue now starts it by hand on `main`.
 - **A deploy that was asked for and not confirmed is still pending, not absent.** On 2026-12-20 the driver dispatched the production deploy and GitHub accepted it, then left the run queued with no jobs for 30 minutes; its status page read operational, and the run could not be cancelled. The driver looks for its run for three minutes, found none, and stopped, blaming no change; the log ended with the intent. The next run of the driver, started by hand, recovered as section 5 describes: it redeployed the commit the `production` tag names, removed the group, admitted the change again and landed it. The late run started during that second attempt and refused itself, because its commit was no longer the head of a group. Had it started first, production would have served a group that no driver was watching. Nothing here notices an intent that has had no outcome for longer than a deploy takes: a person does, or the next scheduled run, hours later.
 - **A workflow that has just been renamed cannot be started at once.** When the workflows were renamed by stage and landed by hand (2026-12-21), the sync of `60-env-production.yml` asked for in the same second was refused: "not found on the default branch". The same call was accepted less than a minute later. After a hand landing that adds or renames a workflow, try the sync again before treating it as broken.
@@ -337,59 +344,125 @@ Written down, not decided.
 
 ## 13. When the platform fails
 
-Sections 1 to 12 are about what a change can do to the queue. This one is about everything else the driver depends on: the forge's API, the runners, the workflows it starts and waits for, and its one way of asking what production serves. Each of them is treated as unreliable. The rule is in [`queue/failure.mjs`](../queue/failure.mjs), and it has two classes.
+Sections 1 to 12 are about what a change can do to the queue. This one is about everything else the driver depends on: the forge's API, the runners, the workflows it starts and waits for, and its one way of asking what production serves. Each of them is treated as unreliable.
 
-| class | what it is | what it costs |
+### Three values, and only one of them blames
+
+Every answer the driver judges is one of three ([`queue/failure.mjs`](../queue/failure.mjs)):
+
+| value | what it is | what it may cost |
 |---|---|---|
-| `change` | A verdict on the change: the gate's own report says FAIL; the selftest step failed; a verification step in production failed; it conflicts; a check is red on its head; the risk rule says no. | The change: split out, retried once on staging, ejected (sections 1 and 2). |
-| `infra` | Anything else that goes wrong between the label and the landing. Not a verdict. | Time. **Nothing is ejected.** The attempt is abandoned, production is put back if it was touched, every change keeps its label and its place, and the log gets an `infra` record. |
+| `pass` | it is as it should be | nothing |
+| `fail` | the thing asked about said no, or is wrong, and that was read: a verdict | the change: split out, retried once on staging, ejected (sections 1 and 2) |
+| `unknown` | nobody could say: the question was not answered, or the answer has no shape the driver knows | time. **Nothing is ejected.** The attempt is abandoned, production is put back if it was touched, every change keeps its label and its place, and the log gets an `infra` record |
 
-A failure nobody classified is `infra`: not knowing is not a verdict. A third thing is neither class: the driver's own process dying (its runner lost, or a bug). It can record nothing; what it leaves is the intent record, and the next run's recovery (section 5, T13).
+`unknown` is the platform's (`infra`), whatever produced it: not knowing is not a verdict. A shape nobody has seen before is `unknown`.
 
-**Which runs blame a change** is decided from GitHub's record of the run, by `classifyStaging` and `classifyDeploy`:
+That is a rule of the driver's types, held in three places. `verdictOf` reads nothing but an explicit fail as `fail`. `Driver.eject` refuses a blaming reason that does not come with a `fail` answer: it stops the run rather than cost a change anything. And `test/queue-blame.test.mjs` lists every place in `queue/driver.mjs` that ejects, with the answer it hands over; a new place that is not on the list fails the build until someone has said what answer it stands on.
 
-- A staging run blames the group if the gate's report (`verdict.json`) says FAIL, or if the gate passed and the step `every planted fault is caught by the stage that should catch it` failed. A run with no report blames nothing, whatever it concluded: that includes a run that failed while installing.
-- A production run blames the group if one of its three verification steps failed. A run that failed in its build job (which is also where a commit no staging run vouches for is refused), in the deploy step, or while installing, verified nothing.
+| what is asked | `pass` | `fail` | `unknown` |
+|---|---|---|---|
+| the checks on a head | all green, the required ones present | one concluded in `failure` | one is running, never reported, or was cancelled, timed out, went stale, or concluded in a word this file does not know |
+| the risk rule | it exited 0 | it exited 1: too few approvals of this commit | it could not be run (any other exit) |
+| a staging run | the gate's report says PASS and the run succeeded | the report says FAIL at a named stage; or the gate passed and the selftest step itself failed | no report; a report that names no stage; a run that timed out; anything else |
+| a production run | it succeeded, and production then serves the commit | the commit's own smoke or e2e step failed; or the step that asks what production serves was answered by **this run's own build, saying it is another commit** | that step was answered by an earlier deploy, or by nobody; the run failed anywhere else; the run is green and production does not serve the commit |
+| what a branch carries, and whether it merges | | read from git: a conflict, another open pull request's commits, the pipeline's own files | another pull request's commits cannot be read |
 
-The job and step names are in [`queue/names.mjs`](../queue/names.mjs), and `queue/lint-workflows.mjs` fails the build when a workflow no longer has them: a renamed step would turn every real verdict into "the platform failed".
+A pull request can also leave the queue with nobody blamed: its author closed it, pushed to it or took the label off (`WITHDRAWN` in `queue/driver.mjs`). And one thing is neither value nor answer: the driver's own process dying. It records nothing; what it leaves is the intent record, and the next run's recovery (section 5, T13).
+
+**The step that asks what production serves** is the one place where a step's conclusion cannot say which value it is: it fails when the build is wrong, when the deploy never took, and when nobody answered. So the step writes down what it asked for and what it was answered (`served.json`, uploaded as the artifact `served`, in both production workflows), and `classifyDeploy` reads that report, the way a staging run is read from the gate's own report. Until 2026-12-24 its failing was a production verdict whatever the cause: a lone change was ejected, with no retry, for an edge that was slow.
+
+The job and step names the driver reads are in [`queue/names.mjs`](../queue/names.mjs), and `queue/lint-workflows.mjs` fails the build when a workflow no longer has them.
+
+### The door and the promotion
+
+The driver asks production one question, "which commit do you serve", in two places, and no answer means two different things. Part of the lab lane's design depends on which is which, so they have names:
+
+- **At the door** (the read every run begins with, and repeats before it touches production): no answer, **nothing is admitted**. The run ends. This is the stricter of the two, and deliberately: everything the driver does next takes the commit production serves as its starting point (what it compares `main` and the tag with, what a rollback goes back to). A queue that cannot see production does not start changing it.
+- **After a deploy** (the read that confirms the group is there): no answer, **nothing is promoted**. The group is rolled back and nobody is ejected. The queue is not stopped for the next run by this alone.
+
+A rollout that judges a candidate on telemetry is the second kind of question: missing data never promotes, and it does not close the door. That model, for the lab lane's mock production on the local stand-in, is [`rollout-model.md`](rollout-model.md). Only the question "is the estate what the queue left" closes the door.
 
 ### The named failures, and where each ends
 
-Each row is planted on the stand-in forge (`plant()` in `queue/forge-fake.mjs`) and is a case in `queue/test.mjs`. "Queued" means open, labelled `queue`, no comment, no outcome label: exactly as before the run.
+Each row is planted in GitHub's terms, below both ways in to the stand-in estate (`plant()` in `queue/forge-fake.mjs`), and is a case in `queue/test.mjs` that runs both ways. "Queued" means open, labelled `queue`, no comment, no outcome label: exactly as before the run.
 
-| planted fault | class | what the driver does | final state | case |
+| planted fault | value | what the driver does | final state | case |
 |---|---|---|---|---|
-| the forge answers 5xx to a read or a label | infra, `forge-unavailable` | asks again, `ASK_RETRIES` times | the run goes on; nothing in the log | T36 |
-| the forge answers 5xx to a comment that was posted | infra | asks whether a comment with that key is there before posting again | one comment, not two | T36 |
-| the forge fails after the landing push | infra, at `announce` | notes it; undoes nothing | landed; the next run tells the pull request, once | T36 |
-| the forge stays down | infra | ends the run | **run ended (`infra`), exit 4; everything queued** | T36 |
-| a staging run ends with no verdict (runner lost mid-step) | infra, `runner-lost` | builds and validates the same group again, `INFRA_RETRIES` times a run; no split, no retry-as-failure | landed on the second try; or run ended, everything queued | T37 |
-| the same, run after run | infra | counts runs in a row that ended for the platform | **halted (`infra`)** at `INFRA_LIMIT`; everything queued | T37 |
-| a staging run never reports (status never posted) | infra, `run-timeout` | ends the run; does not start a second run beside one that may still be going | run ended, everything queued | T38 |
-| a required check never reports on a queued head | infra, `status-missing` | passes it over each run; past `PENDING_MINUTES` tells its author once for that head | **waiting, told once**; still queued, place kept | T38 |
-| the deploy run is green and production does not serve the commit (half applied) | infra, `deploy-unconfirmed` | does not land; rolls back; ends the run | **production on the tag, verified**; not landed; queued | T39 |
-| the deploy run ended before verifying, commit already on production (half applied, the other way) | infra, `deploy-incomplete` | rolls back; ends the run | production on the tag, verified; queued | T39 |
-| the same, and the rollback cannot be started | infra, at `rollback` | records nothing as rolled back; ends the run | **production in doubt, and the log says so**: its last record that is not `infra` is the intent. The next run recovers (Q1) and then lands the change | T39 |
-| a workflow cannot be started (staging) | infra, `dispatch-refused` | asks again, as for a lost runner | landed on the second try; or run ended, everything queued | T40 |
-| a workflow cannot be started (the deploy) | infra, `dispatch-refused` | rolls back all the same, which confirms production is on the tag | production on the tag, verified; queued | T40 |
-| nobody can say what production serves, before admitting (telemetry down) | infra, `observation-unavailable` | ends the run | **nothing admitted**, nothing deployed; queued | T41 |
-| nobody can say what production serves, after a deploy | infra | does not land: no answer never promotes; rolls back | production on the tag by the rollback run's own verification; queued | T41 |
+| the API answers 502 to a read or a label | unknown, `forge-unavailable` | asks again, `ASK_RETRIES` times | the run goes on; nothing in the log | T36 |
+| the API answers 502 to a comment that was posted | unknown | asks whether a comment with that key is there before posting again | one comment, not two | T36 |
+| the API fails after the landing push | unknown, at `announce` | undoes nothing; writes down who is owed a word | landed; the next run tells them, once (`told`) | T36, T47 |
+| the API fails while a change is being ejected | unknown | writes the ejection down with the words it is owed (`untold`), ends the run | out of the queue or still in it, and **owed**: the next run finishes it, once | T47 |
+| the API stays down | unknown | ends the run | **run ended (`infra`), exit 4; everything queued** | T36 |
+| a staging run ends with no report (runner lost), once | unknown, `runner-lost` | the same group again | landed on the second run | T37 |
+| every staging run ends with no report, the base alone too | unknown | the group twice, then a control | **halted (`infra`)**; everything queued | T37 |
+| a change ends its own runner | **fail, by evidence** | twice, a control, twice more, a control (below) | that change ejected (`ends-runner`); the others landed; the queue goes on | T43 |
+| two changes end the runner only together | fail, by evidence | the group is halved against a control | the first landed; the second ejected on top of it | T44 |
+| a staging run never finishes (status never posted) | unknown, `run-timeout` | ends the run; no second run beside one that may be going | run ended, everything queued | T38 |
+| a required check never reports on a queued head | unknown, `status-missing` | passes it over each run; past `PENDING_MINUTES` tells its author once for that head | **waiting, told once**; place kept | T38 |
+| a check is cancelled, times out or goes stale | unknown | as a check that has not reported | passed over; place kept | T46 |
+| a check starts running again on a head already in a group | unknown | leaves that head out of the group | the rest go on; it keeps its label and its place | T46 |
+| the risk rule cannot be run for a head already in a group | unknown, `rule-unavailable` | abandons the attempt; rolls back if the group was deployed | run ended; queued | T46 |
+| the deploy is green up to the step that asks, which finds an earlier deploy (half applied) | unknown, `deploy-unconfirmed` | rolls back; ends the run | **production on the tag, verified**; queued | T39, T45 |
+| that step is never answered | unknown, `observation-unavailable` | the same | the same | T45 |
+| that step is answered by this run's build, saying it is another commit | fail | rolls back; ejects, with no retry | production on the tag; ejected (`production`) | T03, T45 |
+| the whole deploy run is green and production was never given the commit | unknown, `deploy-unconfirmed` | does not take the run's word: asks production itself; rolls back | production on the tag, verified; queued | T39 |
+| the deploy run ended before verifying, commit already on production (half applied, the other way) | unknown, `deploy-incomplete` | rolls back; ends the run | production on the tag, verified; queued | T39 |
+| the same, and the rollback cannot be started | unknown, at `rollback` | records nothing as rolled back; ends the run | **production in doubt, and the log says so**: its last record that is not `infra` is the intent. The next run recovers (Q1), then lands the change | T39 |
+| a workflow cannot be started (staging) | unknown, `dispatch-refused` | asks again after half a minute, `INFRA_RETRIES` times a run | landed on the second try; or run ended, everything queued | T40 |
+| a workflow cannot be started (the deploy) | unknown, `dispatch-refused` | rolls back all the same, which confirms production is on the tag | production on the tag, verified; queued | T40 |
+| production cannot be read, at the door | unknown, `observation-unavailable` | ends the run | **nothing admitted**, nothing deployed; queued | T41 |
+| production cannot be read, after a deploy | unknown | **nothing promoted**; rolls back | production on the tag by the rollback run's own verification; queued | T41 |
+| the landing push reaches the remote and its answer is lost | | looks at what the remote holds | landed, once; not rolled back, not halted | T48 |
 
-Four named safe states, then, beyond "the run went on": **run ended** (exit 4, an `infra` record with `ended`), **halted (`infra`)**, **production on the tag, verified**, and **production in doubt, recorded**. The last is the only one in which production is not known to be right, and it is the state the intent record has always described.
+Five named states, then, beyond "the run went on": **run ended** (exit 4, an `infra` record with `ended`), **halted** (`infra`, `control-failed`), **production on the tag, verified**, **production in doubt, recorded**, and **owed** (a pull request that left or landed and has not been told, in the log until a `told` record closes it). Production in doubt is the only one in which production is not known to be right, and it is the state the intent record has always described.
+
+**The property.** Whatever is planted, in whatever order: `main` moves only to a commit a `landed` record names and a production deploy of that commit succeeded for; after every run `main` and the tag hold one tree; and production serves `main`, or the queue is halted, or the log says production is in doubt. T49 plants random sequences from every failure above (a seed, fourteen runs, both ways in) and checks exactly that after each run.
+
+### A change that ends its runner
+
+A staging run that ends with no report says nothing about any change, so nothing may be charged to one on that alone. Until 2026-12-24 the driver did charge it, after one retry, and clean changes were ejected for a runner that lost its network. The first version of this section went the other way and never ejected for it, which left a change that really does end its runner (or two that do so only together) to halt the queue for everybody, again after each clear. Neither is right. What can be done without a verdict is to ask the platform a question that has no change in it, and compare.
+
+A **control** is the lane's branch as it is, with no change on it, through the same staging workflow.
+
+1. A group's staging run gives no report: **the same group again**. One lost runner is the ordinary case.
+2. No report a second time running: **a control**.
+   - The control gives no report either: it is the platform. **Halt (`infra`)**; nobody is ejected.
+   - The control fails its gate: the branch itself is broken. **Halt (`control-failed`)**; nobody is ejected.
+   - The control passes: the platform works, and this group, twice, did not get through it.
+3. The group has more than one member: **split it in two**, as a red group is split, and judge each half the same way (steps 1 to 3). The second half is built on whatever the first landed, so of two changes that end the runner only together, the first lands and the second is judged on top of it.
+4. The group is one change: it is ejected **if a control had already passed before its two runs**. It then stood alone, twice, between two runs of the base that passed. If no control had passed before them, it is run twice more, now that one has, and step 2 decides again.
+
+The ejection's reason is `ends-runner`, its record carries `by: evidence`, the two runs and the two controls, and the comment says in its first sentences that no gate gave a verdict. It counts toward the circuit breaker like any change that failed.
+
+What it costs, in staging runs (each a run that ends early, or a control of the base, which is a full gate):
+
+| what was queued | runs | of which controls |
+|---|---|---|
+| a clean group that loses one runner | 2 | 0 |
+| an outage | 3, then halted | 1 |
+| one change that ends its runner, alone | 6 | 2 |
+| the same, one of four | 11 (6 that end early, 3 controls, 2 for the clean halves) | 3 |
+| two of three that end the runner only together | 11 | 3 |
+
+The bound: a group is halved at most ⌈log2 `GROUP_MAX`⌉ times, and each level costs two runs and a control, so one such change costs at most 2 + 1 + 3·⌈log2 `GROUP_MAX`⌉ runs that end early or are controls (9 for a group of four), plus one run for each clean half. A change that ends its runner by hanging costs the gate job's own timeout each time (20 minutes), so the worst case for a group of four is about two hours, inside one drain.
+
+What the evidence is not: proof. An outage that begins just after a control passes, lasts exactly two runs and ends before the next control would eject a clean change. The two controls make that window as short as two staging runs; they do not close it. The author is told which runs to look at.
 
 ### Every wait has an end
 
 | the driver waits for | bound | at the end |
 |---|---|---|
 | an answer from the forge, for a call that is safe to repeat | `ASK_RETRIES` (2) more tries, 2 and 4 seconds apart; a read through `gh` has five tries of its own first | `forge-unavailable`: the run ends |
-| a workflow to start | three tries, 20 seconds apart, looking for the run before each new try | `dispatch-refused` |
+| one `gh` call, one fetch of `version.json`, one git command that talks to the remote | 120 seconds (300 for an artifact), 15 seconds, 10 minutes; then it is killed | as a server that did not answer |
+| a workflow to start | asked once. A refusal is an answer: the driver asks again after 30 seconds, `INFRA_RETRIES` (1) times a run. A start that was not answered may have been accepted, so it is never repeated: the run is looked for | `dispatch-refused` |
 | a started run to appear | three minutes | `run-not-started`; it may still appear |
-| a staging or production run to finish | 40 minutes, then the run is cancelled | `run-timeout` |
+| a staging or production run to finish | 40 minutes, then the run is cancelled. A poll that fails is not the end of the wait | `run-timeout` |
 | production to serve a commit | six reads, 10 seconds apart | no answer: `observation-unavailable` |
 | the `queue` status to be visible to the landing push | four pushes, 5 seconds apart | landing refused: rollback, halt (section 2, Q19) |
-| git to reach the remote | four tries, 5 to 15 seconds apart | the driver dies; the next run recovers |
-| staging to give a verdict at all | `INFRA_RETRIES` (1) more builds of the group, a run | the run ends |
-| the platform to recover | `INFRA_LIMIT` (3) runs in a row | halt `infra` |
+| git to reach the remote, for a fetch or a push | four tries, 5 to 15 seconds apart. A push that was cut off part way is not sent again: the driver looks at what the remote holds | the driver dies, and the next run recovers; or the landing is found to have happened |
+| staging to give a verdict at all | the group twice, a control, then halves (above) | halt, or an ejection on evidence |
+| the platform to recover | `INFRA_LIMIT` (3) runs one after another | halt `infra` |
 | a required check to report on a queued head | no bound on the wait; `PENDING_MINUTES` (120) until its author is told | it keeps its place |
 | the whole drain | `DRAIN_BUDGET_MINUTES` (300), inside the job's 350 | another run is asked for |
 
@@ -397,45 +470,77 @@ A timeout is the run's failure, never the change's. That is the opposite of what
 
 ### What makes a second try safe
 
-A step is tried again only where the second try cannot act twice. The log is the basis: what was intended is written before it is done, and a retry looks for that first.
+A step is tried again only where the second try cannot act twice. The log is the basis: what is owed or intended is written down, and a retry looks for that first.
 
 | step | tried again by | why it cannot act twice |
 |---|---|---|
 | a read | the same run | nothing is written |
 | a label, a status | the same run | saying it twice leaves the same state |
-| a comment | the same run | it carries a key (`landed:HEAD`, `failed:HEAD`, `waiting:HEAD`); the forge is asked for that key before it is posted again |
-| a staging run that gave no verdict | the same run, once | a new run, found by its own nonce. If the lost run later turns out green, two green runs vouch for one commit and the attestation refuses both: a halt (`unattested`), not a landing |
+| a comment | the same run | it carries a key (the reason, the head, and the number of the record it is the word for); the forge is asked for that key before it is posted again |
+| a staging run that gave no report | the same run, once | the group is built again, and every build is a commit of its own (`Queue-Build` in its message: the length of the log and which build of the run it is), with a run of its own. The lost run can then vouch for nothing: its commit is no group ref any more. Before 2026-12-24 a group built twice inside one second was one commit, and two green runs on it are a halt (`unattested`); the real adapter running in the cases on a fast machine is what showed it |
 | a staging run that may still be going | the next run | it builds the group again from what is then queued |
 | a group's deploy | never in the same run | the next run starts again from admission |
 | a rollback that could not be carried out | the next run's recovery | it reads the intent record; rollback mode deploys the commit the production tag names and no other |
-| the landing push | recovery | each ref is pushed with a lease on its old value, so it moves once |
-| telling a landed pull request | the next run (`settle`) | the `landed` record says it is owed; the label says whether it was done; the comment's key keeps it single |
+| the landing push | recovery, or nobody | each ref is pushed with a lease on its old value, so it moves once; a push whose answer was lost is recognised by the log record it left |
+| telling a pull request it landed, or why it is out | the next run (`settle`) | the `infra` or `ejected` record says it is owed (`untold`); a `told` record closes it; the comment's key keeps it single |
 
-An ejection is not write-ahead: the label goes first, then the comment, then the record. A driver that dies between them leaves a pull request without `queue` and without a record of why. That gap is older than this section and is not closed by it.
+An ejection that fails part way is written down with the words it is owed, and the next run finishes it if the head is still the one that was judged. If its author put `queue` back on that same head in between, the next run takes it off again with the old words. And a driver that dies (rather than is refused) between the label and the record still leaves a pull request without `queue` and without a record: that gap is older than this section.
 
 ### The circuit breaker, stated
 
 | | |
 |---|---|
-| it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: changes ejected for a failed gate (`failed`) or a production verdict (`production`), and production rollbacks made for a verdict. A failure found by splitting a group is counted once |
-| it trips | when that count is more than `BREAKER_THRESHOLD`; checked at each admission; written to the log once (`breaker-trip`) |
-| while tripped | groups of one, and the risk rule is asked with every change's tier raised by one |
+| it is not | a halt. Nothing a change does stops the queue: a verdict costs the change, and the queue goes on. What halts the queue is the estate not being what the queue left (section 2) and the platform (above) |
+| it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: **one for each change ejected** for a failed gate (`failed`), a production verdict (`production`) or ending its runner (`ends-runner`), and, in a rollout judged on telemetry, one for each change set aside on a verdict read from telemetry (`held`; [`rollout-model.md`](rollout-model.md)). Nothing else. A production verdict is one, not two: until 2026-12-24 its rollback was counted as well as its ejection |
+| it trips | when that count is more than `BREAKER_THRESHOLD` (3: so the fourth such change); checked at each admission; written to the log once (`breaker-trip`) |
+| while tripped | the queue runs on, in groups of one, and the risk rule is asked with every change's tier raised by one |
 | it clears | only by `clear-breaker`, with a reason, by someone with the lane's clear permission; written to the log (`breaker-clear`). Not by time, not by landings, not by clearing a halt, not by a reset |
-| it does not count | the platform's failures (`infra` records, and a rollback made for one); ejections that are no gate's verdict (`checks`, `risk`, `stacked`, `conflict`, `needs-owner`) or withdrawals |
+| it does not count | a rollback, whatever it was made for; the platform's failures (`infra` records); a split or a retry; ejections that are no gate's verdict (`checks`, `risk`, `stacked`, `conflict`, `needs-owner`); withdrawals |
 | it leaves untouched | the order of the queue; what is queued; what has landed; the halt; the other lane, whose log and so whose breaker are its own |
 
-The platform has a limit of its own beside it. `INFRA_LIMIT` counts runs in a row that ended for the platform. A landing, a split, a retry, an ejection for a failed gate, a clear or a reset ends the row: each shows the pipeline produced a verdict or finished something. At the limit the queue halts, because a queue that cannot get a verdict is not operating, and a halt is a state a person sees where a row of failed runs is one a person may not. Clearing it is the ordinary clear. T42 is the breaker's rules; T37 is the limit.
+The platform has a limit of its own beside it. `INFRA_LIMIT` counts runs **one after another** that ended for the platform. A run that ends any other way ends the row, and says so in the log if there was one to end (`infra-end`); so does a landing, a split, a retry, an ejection for a failed gate, a clear or a reset. At the limit the queue halts: a queue that cannot get a verdict is not operating, and a halt is a state a person sees where a row of failed runs is one a person may not. T12, T42 and T51 are the breaker's rules (T51: three changes in a row with a production verdict are three ejections, the breaker untouched, the queue running on in groups); T38 and T48 are the limit.
+
+### Where each fixture comes from
+
+The cases plant failures. A planted failure is only as good as its likeness to the real one, so each is marked: **recorded** (the fixture is what GitHub or git answered in a run of this repository), **synthetic** (built to a documented shape: an HTTP status, a field's listed values, a format this repository defines), **inferred** (a guess at a shape that has not been seen), or **unseen** (the real thing has never been observed here, and the fixture stands in for it).
+
+| fixture | used by | provenance |
+|---|---|---|
+| a staging run whose gate reported FAIL: both jobs failed, the report present | T02 and every red-gate case; `test/queue-failure.test.mjs` | recorded: staging runs 50380411747, 50380651138 and 50383274094 (2026-12-18) |
+| a production run refused in its build job, deploy and verify skipped | T39, T50; `test/queue-failure.test.mjs` | recorded: deploy run 50670043332 (2026-12-20) |
+| a production run whose deploy step is green and whose verify job fails at its first question | T39, T45, T50; `test/queue-failure.test.mjs` | recorded, for the jobs and the step: deploy run 50382350741 (2026-12-18). The report that step now writes is synthetic: no run has produced one yet |
+| git cannot reach the remote ("Failed to connect to github.com port 443 after 14 ms") | `test/queue-git.test.mjs` | recorded: two runs of the driver, 2026-12-18 |
+| a workflow that cannot be started ("not found on the default branch") | T39, T40, T49, T50 | recorded, for the words: 2026-12-21. The status code is synthetic |
+| a workflow that was started and whose run does not appear | T49, T50 | recorded, as an occurrence: 2026-12-20, a deploy accepted and left with no jobs for 30 minutes. The API shape is synthetic |
+| the API answers 502 ("gh: Bad Gateway (HTTP 502)") | T36, T47, T49, T50 | synthetic |
+| a comment that is posted and answered 502 | T36, T50 | synthetic |
+| a poll of a run that fails while the run goes on | `test/queue-adapter.test.mjs` | synthetic. The failure was seen: a watch of a run exited 1 on 2026-12-23 while the run was in progress, and the run then succeeded |
+| a push cut off part way ("the remote end hung up unexpectedly"), and one whose answer is lost | `test/queue-git.test.mjs`, T48 | synthetic |
+| check runs that were cancelled, timed out, went stale, want a person, or failed to start | T46, T50; `test/queue-blame.test.mjs` | synthetic: the conclusions GitHub lists |
+| a check that starts running again on an admitted head | T46 | synthetic |
+| the risk rule exits 2 | T46, T50 | synthetic |
+| `served.json`: an earlier deploy, nobody, this run's build saying another commit | T03, T39, T45, T50 | synthetic: this repository's own format |
+| a production run that ended in verify while installing, the commit already served | T39, T50 | synthetic |
+| `version.json` cannot be fetched | T41, T50 | synthetic |
+| a run that never finishes | T38, T48, T50 | inferred |
+| a green production run that never gave production the commit | T39, T50 | inferred: on GitHub the step that asks would have failed |
+| a run whose runner was lost: failed, no step concluded, no report | T37, T49, T50 | **unseen** |
+| a change that ends its own runner | T43, T44, T50 | **unseen**: the same shape as the row above |
+
+Six recorded, ten synthetic, two inferred, and one shape, used by two rows, that has never been seen: a lost runner. The rule does not depend on that shape, because a run is read as a verdict only from a report, and a run with no report is `unknown` whatever else it looks like.
+
+**Two ways in, and they must agree.** The cases above used to run only against the stand-in forge, which failed the way the driver hoped a forge would: it threw where the real adapter swallowed, and answered "unknown" with an exception where the real one answered with a value. Four of the defects a review found sat in that difference. Now every planted failure is planted below both: the stand-in estate answers in GitHub's terms, and the real adapter, `queue/forge-github.mjs`, runs over a stand-in for GitHub ([`queue/github-stub.mjs`](../queue/github-stub.mjs)) that answers its `gh` calls from the same estate. T36 to T49 run both ways in the main lane. T50 is the conformance suite: one short script for every named failure and every kind of verdict, run both ways, and any difference in what is left behind (how the run ended, each pull request's state, labels and number of comments, the log, the staging and production runs, the refs) is a failure, whichever side is right.
 
 ### What this does not do
 
-- **None of it has run on GitHub.** The cases run against the stand-in. `queue/forge-github.mjs` is changed to return the classes; the classification itself is a pure function tested against the shapes GitHub returned for five failed runs of this repository (`test/queue-failure.test.mjs`). The shape of a run whose runner was lost has not been seen here: the rule does not depend on it, because it blames a change only for what it can read as a verdict.
-- **A change that breaks its own runner is not ejected.** It is tried, the run ends, and after `INFRA_LIMIT` runs the queue halts for everybody. The `infra` records name the pull requests in each group. A person takes `queue` off the one that does it and clears.
-- **A short incident can halt the queue.** Three runs in a row is three runs, whether they are hours apart or minutes. `INFRA_LIMIT` is a repository variable.
+- **None of it has run on GitHub.** The real adapter now runs in the cases, over a stand-in. Its transport (the `gh` binary, the network) and the two production workflows' new report step have not.
+- **The commit's own smoke and e2e steps in production are still verdicts.** A network failure inside one of them costs a change, with no retry, as it did before.
+- **A change that ends its runner in production** (not on staging) is not attributed: the deploy is rolled back and the run ends, and `INFRA_LIMIT` such runs halt the queue.
+- **A short incident can halt the queue.** Two lost runs and a lost control is one drain of a few minutes. That is the cost of not ejecting on a guess, and the halt says it is the platform.
 - **A 4xx from the forge is an answer**, not the platform, except for a refused start of a workflow. A permission that was taken away shows as a failed run of the driver, with GitHub's words.
 - **A production verdict whose rollback cannot be carried out is not recorded as a verdict.** The run ends with production in doubt. The next run recovers, admits the change again, deploys it again and gets the verdict again. "A production verdict is never retried" holds for a verdict that was recorded.
-- **`reset` is not changed.** A reset that meets the platform failing stops with an error and moves nothing, as before; it does not use the classes.
-- **The lab lane's production is asked by reading GitHub's record of its runs**, so "what production serves" there is as reliable as that record.
-- **Telemetry here is one question**: which commit does production serve. A rollout judged on error rates adds data that can be missing in more ways, and inherits the rule T41 tests: no answer never promotes. That model is [`rollout-model.md`](rollout-model.md), for the lab lane's mock production on the local stand-in.
+- **`reset` is not changed.** A reset that meets the platform failing stops with an error and moves nothing, as before. A control is a staging run on the lane's own head, so it leaves green checks on that commit; a reset whose commit is that same commit would then find two green runs on it and refuse.
+- **The real adapter is exercised in the main lane only.** The lab lane's production is asked by reading GitHub's record of its runs, and the stand-in does not answer that yet.
 
 ## 14. Beside GitHub's own contracts
 

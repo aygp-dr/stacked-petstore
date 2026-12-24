@@ -47,6 +47,7 @@ flowchart LR
 | `queue:conflict`, comment naming paths and `main` | it does not merge onto `main` | merge `main` into your branch, resolve, push, add `queue` again |
 | `queue:conflict`, comment naming paths and another pull request | it does not merge onto a change ahead of it in the group | wait for that pull request's outcome; if it landed, merge `main` and resolve; either way add `queue` again |
 | `queue:needs-owner` | it changes `.github/` or `queue/`; the queue never lands those | tell the owner; they land it by hand |
+| `queue:held`, comment "Set aside for a person" | lab lane, in a rollout judged on telemetry only: its error rate was fine and a business metric was lower than the stable build's over the same minutes. Nothing landed; the queue went on without it | a person decides ([`docs/rollout-model.md`](docs/rollout-model.md), section 5). Add `queue` again and it is rolled out again from the start |
 | `queue:ejected`, comment "contains commits of #N" | your branch carries commits of another open pull request, whether or not that one has moved since; landing yours would land them unseen | land that one first, or take its commits out; then add `queue` again |
 | open, no queue label, comment "the branch moved" | you (or someone) pushed while it was queued | wait for green, get approvals on the new head, add `queue` again |
 
@@ -58,7 +59,9 @@ A revert goes through the same queue. Title it `revert: ...` and add `queue:firs
 
 A halt means the queue found something it cannot explain (`main` moved without it, production serving something else, a rollback that did not verify) and stopped admitting and landing. `gmake queue-status` says so and why. You cannot clear it and should not try to repair it: tell the owner, with the halt's reason. Your pull request keeps its label and its place.
 
-A run of the queue that ends red without a halt (exit 4, `queue: INFRA ...` in its output) means the platform failed under it: the forge, a runner, a workflow that would not start. Nothing was ejected for it and your pull request is where it was; the next run tries again. Do not take the label off and put it back: that gives up your place. Three such runs in a row halt the queue with the reason `infra`.
+A run of the queue that ends red without a halt (exit 4, `queue: INFRA ...` in its output) means the platform failed under it: the forge, a runner, a workflow that would not start. Nothing was ejected for it and your pull request is where it was; the next run tries again. Do not take the label off and put it back: that gives up your place. Three such runs, one after another, halt the queue with the reason `infra`.
+
+If your pull request is ejected with "its staging run ends before any gate reports", no gate gave a verdict on it: the queue ran it alone, twice, between two runs of `main` alone that passed, and it did not get through either time. The comment names the four runs. Look at what the change does to its runner (memory, a process that never exits, something that kills the job) before adding `queue` again.
 
 ## The lab lane
 

@@ -43,3 +43,26 @@ test('a fetch from a remote that is not there is tried four times, then fails; a
   assert.equal(calls(), 1);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('a push to a remote that is not there is tried four times; a refusal and a push cut off part way are tried once', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-git-'));
+  const tries = path.join(dir, 'tries');
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  // The stand-in speaks as the remote named in the ref being pushed: unreachable, refused, or cut off.
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho x >> "${tries}"\ncase "$*" in\n  *refused*) echo " ! [rejected] main -> main (stale info)" >&2; exit 1;;\n  *cutoff*) echo "fatal: the remote end hung up unexpectedly" >&2; exit 128;;\nesac\necho "fatal: unable to access 'https://github.com/o/r/': Failed to connect to github.com port 443 after 14 ms: Couldn't connect to server" >&2\nexit 128\n`, { mode: 0o755 });
+  const git = new Git(dir, { ...process.env, PATH: `${bin}:${process.env.PATH}`, QUEUE_NETWORK_PAUSE_MS: '1' });
+  const calls = () => fs.readFileSync(tries, 'utf8').split('\n').filter(Boolean).length;
+  const main = git.lane.refs.branch;
+  assert.equal(git.push([{ ref: main, to: 'a'.repeat(40) }]).ok, false);
+  assert.equal(calls(), 4, 'unreachable: four tries');
+  fs.rmSync(tries);
+  assert.equal(git.push([{ ref: `${git.lane.refs.groupPrefix}refused`, to: 'a'.repeat(40) }]).ok, false);
+  assert.equal(calls(), 1, 'a refusal is an answer');
+  fs.rmSync(tries);
+  const cut = git.push([{ ref: `${git.lane.refs.groupPrefix}cutoff`, to: 'a'.repeat(40) }]);
+  assert.equal(cut.ok, false);
+  assert.match(cut.text, /hung up/);
+  assert.equal(calls(), 1, 'cut off part way: the remote may have acted, so it is not sent again');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

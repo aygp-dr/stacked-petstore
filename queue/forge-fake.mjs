@@ -9,20 +9,38 @@
 //   plant/flaky-ID               contents N: staging fails at e2e the first N times it sees ID
 //   plant/weight-ID              two or more in one tree fail staging at budget (fine alone)
 //
-// Those are verdicts on a change. The platform failing is planted on the forge instead, with
-// plant(): it has nothing to do with what any tree contains, which is the point of it.
+//   plant/dies-ID                the staging run of any tree that holds one ends with no verdict: the
+//                                change ends its runner, and no gate ever says so
+//   plant/dies-with-ID           two or more in one tree end the staging run with no verdict (fine alone)
 //
-// Each lane's production is a queue/production-fake.mjs: one slot when it is deployed to as it
-// always was, two when a rollout is judged on telemetry (queue/rollout.mjs). What a build does
-// to the telemetry also travels in its tree (plant/errors-ID, plant/adoptions-ID,
-// plant/migration-ID); what the provider and the router do wrong is rigged on the production.
+// Those are about a change. The platform failing is planted on the forge instead, with plant(): it has
+// nothing to do with what any tree contains, which is the point of it.
+//
+// Each lane's production is a queue/production-fake.mjs: one slot when it is deployed to as it always
+// was, two when a rollout is judged on telemetry (queue/rollout.mjs). What a build does to the telemetry
+// also travels in its tree (plant/errors-ID, plant/adoptions-ID, plant/migration-ID); what the provider
+// and the router do wrong is rigged on the production, or planted with plant() like any other failure.
+//
+// TWO WAYS IN, ONE WORLD. The driver can be handed this object as its forge (the methods under "what the
+// driver asks of a forge"), or the real adapter, queue/forge-github.mjs, with queue/github-stub.mjs under
+// it answering its `gh` calls from this same object (the methods named raw...). Everything that happens,
+// and every planted failure, is decided in the raw methods, in GitHub's terms: an HTTP status, a run's
+// conclusion, its jobs and steps, an artifact that is or is not there. What that MEANS is decided by the
+// same functions for both (queue/failure.mjs). queue/conformance.mjs runs one script through both ways
+// in and fails on any difference in what the driver ends up having done.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LANES } from './lanes.mjs';
-import { CLASS, InfraError } from './failure.mjs';
+import { CLASS, InfraError, classifyStaging, classifyDeploy, checkWord, readRisk } from './failure.mjs';
 import { Production } from './production-fake.mjs';
+import { WORKFLOWS, VERDICTS } from './names.mjs';
+
+// What GitHub answered when it did not answer the question: a status and its words.
+export class Http extends Error { constructor(status, words) { super(`HTTP ${status}: ${words}`); this.status = status; this.words = words; } }
+const WORDS = { 404: 'Not Found', 422: 'Unprocessable Entity', 502: 'Bad Gateway', 503: 'Service Unavailable' };
+const ACTIONS = { id: 15368, slug: 'github-actions' };
 
 export const STAGE_OF = {
   'bad-data': 'lint-src', 'age-plural': 'unit', 'build-crash': 'build', 'leaked-key': 'secrets',
@@ -84,6 +102,9 @@ export class FakeForge {
     this.planted = [];               // planted: statuses something other than the queue set
     this.infra = [];                 // planted: the platform failing (plant()), each used up as it fires
     this.calls.infra = [];           // every planted platform failure that fired: { op, what }
+    this.records = new Map();        // run id -> { record, jobs, artifacts, hidden }: every workflow run there has been
+    this.stamps = Object.fromEntries(Object.keys(LANES).map((name) => [name, { run: 'deploy-0', attempt: 1 }]));   // which run put there what each production serves
+    this.lastDeploy = null;          // { mode, lane, sha } of the last production run that got as far as deploying
     fs.writeFileSync(path.join(origin, 'hooks', 'update'), RULESET_HOOK, { mode: 0o755 });
   }
 
@@ -100,6 +121,7 @@ export class FakeForge {
 
   open({ number, title, ref, labels = ['queue'], checks = { gate: 'success', selftest: 'success' }, draft = false, approvals = 2, tier = 0, base = this.lane.branch }) {
     const head = readRef(this.origin, `refs/heads/${ref}`);
+    this.git(['update-ref', `refs/pull/${number}/head`, head]);   // GitHub keeps every pull request's head under this name
     this.prs.set(number, { number, title, ref, base, head, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], commentKeys: [], closed: false, opened: head, replaced: [] });
     return this.prs.get(number);
   }
@@ -109,6 +131,7 @@ export class FakeForge {
     const pr = this.prs.get(number);
     const was = pr.head;
     pr.head = readRef(this.origin, `refs/heads/${pr.ref}`);
+    this.git(['update-ref', `refs/pull/${number}/head`, pr.head]);
     // GitHub records a head that was force-pushed away, and only that: a head that was pushed over is
     // still inside the new one, and nothing says it was ever the head.
     if (was !== pr.head && this.git(['merge-base', '--is-ancestor', was, pr.head], [0, 1]).status === 1) pr.replaced.push(was);
@@ -151,23 +174,32 @@ export class FakeForge {
   }
 
   // The platform fails: the next `times` calls of `op` (after letting `after` of them through) fail as `what`
-  // (queue/failure.mjs). op is a method of this object the driver calls. For most that is a thrown server
-  // error. `validate` and `deploy` take the ways a run of a workflow goes wrong:
+  // (queue/failure.mjs). `when` (a function of this object) makes it fail for as long as that holds instead,
+  // however often it is asked: an adapter that asks six times and one that asks once must see the same thing.
   //
-  //   validate  dispatch-refused   nothing starts                       run-not-started  it starts and no run appears
-  //             runner-lost        the run ends with no verdict         run-timeout      the run never reports
-  //   deploy    dispatch-refused, run-not-started, run-timeout: as above, and production is not touched
-  //             deploy-incomplete  the run ends before verifying; `served: true` if it had already put the
-  //                                commit on production when it ended (half applied, one way)
-  //             deploy-unconfirmed the run reports success and production still serves what it served
-  //                                (half applied, the other way)
-  //   productionServing            nobody can say what production serves (the answer is null)
-  //   comment   `applied: true`    the comment is posted and the answer to the driver is a server error
-  plant(op, { what = 'forge-unavailable', times = 1, after = 0, ...rest } = {}) { this.infra.push({ op, what, times, after, ...rest }); }
+  //   queued, openHeads, pr, checks, statuses, setStatus, label, commented, risk
+  //                               the API answers that call with HTTP 502 (risk: gates/risk.mjs exits 2)
+  //   comment  `applied: true`    the comment is posted and the answer is HTTP 502
+  //   validate dispatch-refused   the workflow cannot be started      run-not-started  it starts; no run appears
+  //            runner-lost        the run ends with no verdict         run-timeout      the run never finishes
+  //   deploy   dispatch-refused, run-not-started, run-timeout: as above, and production is not touched
+  //            deploy-incomplete  the run ends before verifying; `served: true` if the commit was on
+  //                               production by then, else it stopped in the build job
+  //            not-served         the deploy step is green, production still serves the earlier deploy, and
+  //                               the step that asks what production serves fails
+  //            unreadable         the commit is deployed, and that step is never answered
+  //            deploy-unconfirmed the whole run is green and production still serves the earlier deploy
+  //            `mode`: only a group's deploy, or only a rollback
+  //   productionServing           what production serves cannot be read
+  //   candidate, markers, probe, weight, telemetry, promote, slots, abandon
+  //                               a rollout's own calls (below): each is answered with HTTP 502, telemetry with 503
+  plant(op, { what = 'forge-unavailable', times, after = 0, when = null, ...rest } = {}) {
+    this.infra.push({ op, what, times: times ?? (when ? Infinity : 1), after, when, ...rest });
+  }
 
   // The planted failure for this call of `op`, if one is due.
   due(op, match = () => true) {
-    const fault = this.infra.find((each) => each.op === op && each.times > 0 && match(each));
+    const fault = this.infra.find((each) => each.op === op && each.times > 0 && match(each) && (!each.when || each.when(this)));
     if (!fault) return null;
     if (fault.after > 0) { fault.after--; return null; }
     fault.times--;
@@ -175,11 +207,15 @@ export class FakeForge {
     return fault;
   }
 
-  // A plain call to the API: a server error, if one is planted.
+  // A plain call to the API, in GitHub's terms: HTTP 502, if one is planted.
+  rawApi(op) { if (this.due(op)) throw new Http(502, WORDS[502]); }
+
+  // The same call, as the driver's forge: a server error is the platform's failure.
   api(op) {
-    const fault = this.due(op);
-    if (fault) throw new InfraError(fault.what, `planted: ${op} answered HTTP 502`, { where: op });
+    try { this.rawApi(op); } catch (error) { throw this.platform(error, op); }
   }
+
+  platform(error, where) { return error instanceof Http && error.status >= 500 ? new InfraError('forge-unavailable', `${where} answered ${error.message}`, { where }) : error; }
 
   // ---- what the driver asks of a forge
 
@@ -199,35 +235,60 @@ export class FakeForge {
 
   async pr(number) { this.api('pr'); const pr = this.prs.get(number); return { number, state: this.state(number), head: pr.head, labels: [...pr.labels] }; }
 
-  async checks(sha) { this.api('checks'); for (const pr of this.prs.values()) if (pr.checks[sha]) return { ...pr.checks[sha] }; return {}; }
+  // The check runs on a commit, as GitHub lists them. A test writes a check as one word: success, failure
+  // or pending, or any conclusion GitHub has (cancelled, timed_out, stale, ...), which is then a completed run.
+  rawCheckRuns(sha) {
+    this.rawApi('checks');
+    for (const pr of this.prs.values()) {
+      if (pr.checks[sha]) return Object.entries(pr.checks[sha]).map(([name, word], id) => ({ id, name, ...(word === 'pending' ? { status: 'in_progress', conclusion: null } : { status: 'completed', conclusion: word }), app: ACTIONS }));
+    }
+    // A group commit carries the checks its staging run reported, under the names a pull request reports them.
+    return [...this.records.values()].filter((run) => run.staging && run.record.head_sha === sha && run.record.status === 'completed' && !run.hidden)
+      .flatMap((run) => run.jobs.map((job, id) => ({ id, name: job.name, status: 'completed', conclusion: job.conclusion, app: ACTIONS, check_suite: { id: run.record.check_suite_id } })));
+  }
+
+  async checks(sha) {
+    let runs;
+    try { runs = this.rawCheckRuns(sha); } catch (error) { throw this.platform(error, 'checks'); }
+    return Object.fromEntries(runs.map((run) => [run.name, checkWord(run)]));
+  }
   // What a reader that asks by pull request, not by commit, would see: whatever was reported last.
   // Only the planted fault `exercise-3.32` asks this way.
   async lastReported(number) { const pr = this.prs.get(number); return { ...(pr.checks[pr.reportedLast || pr.head] || {}) }; }
 
-  async risk(number, { raise = 0 } = {}) {
-    this.api('risk');
+  // gates/risk.mjs, as a process: what it printed and how it exited. 2: it could not ask the forge.
+  rawRisk(number, raise = 0) {
     const pr = this.prs.get(number);
     this.calls.risk.push({ number, raise });
+    if (this.due('risk')) return { status: 2, stdout: '', stderr: 'gh: Bad Gateway (HTTP 502)' };
     // The real rule: people required = tier (0, 1, 2), and a raise lifts the tier, capped at high.
     const more = Math.min(2, pr.tier + raise) - pr.approvals;
-    return more <= 0 ? { ok: true, text: 'risk: PASS' } : { ok: false, text: `risk: FAIL, ${more} more ${more === 1 ? 'person' : 'people'} must approve commit ${pr.head.slice(0, 7)}` };
+    return more <= 0 ? { status: 0, stdout: 'risk: PASS' } : { status: 1, stdout: `risk: FAIL, ${more} more ${more === 1 ? 'person' : 'people'} must approve commit ${pr.head.slice(0, 7)}` };
   }
 
-  async label(number, { add = [], remove = [] }) {
-    this.api('label');
+  async risk(number, { raise = 0 } = {}) { return readRisk(this.rawRisk(number, raise)); }
+
+  rawLabel(number, { add = [], remove = [] }) {
+    this.rawApi('label');
     const pr = this.prs.get(number);
     pr.labels = [...new Set([...pr.labels.filter((label) => !remove.includes(label)), ...add])];
   }
 
   // `key` says what the comment is, so that whoever posts it can ask afterwards whether it arrived.
-  async comment(number, body, key = '') {
+  rawComment(number, body, key = '') {
     const fault = this.due('comment');
     const pr = this.prs.get(number);
     if (!fault || fault.applied) { pr.comments.push(body); pr.commentKeys.push(key); }
-    if (fault) throw new InfraError(fault.what, `planted: the comment on #${number} answered HTTP 502${fault.applied ? ' after it was posted' : ''}`, { where: 'comment' });
+    if (fault) throw new Http(502, WORDS[502]);
   }
 
-  async commented(number, key) { this.api('commented'); return Boolean(key) && this.prs.get(number).commentKeys.includes(key); }
+  rawCommentKeys(number) { this.rawApi('commented'); return [...this.prs.get(number).commentKeys]; }
+
+  async label(number, change) { try { this.rawLabel(number, change); } catch (error) { throw this.platform(error, 'label'); } }
+
+  async comment(number, body, key = '') { try { this.rawComment(number, body, key); } catch (error) { throw this.platform(error, 'comment'); } }
+
+  async commented(number, key) { try { return Boolean(key) && this.rawCommentKeys(number).includes(key); } catch (error) { throw this.platform(error, 'commented'); } }
 
   // Something that is not the queue posts a status: it reaches the ruleset like any other.
   plantStatus(sha, context, by = 'another-workflow') {
@@ -244,8 +305,10 @@ export class FakeForge {
     return [...own, ...others];
   }
 
-  async setStatus(sha, context, state) {
-    this.api('setStatus');
+  async setStatus(sha, context, state) { this.api('setStatus'); this.status(sha, context, state); }
+
+  // The status is recorded as asked for; whether it reaches the ruleset is another matter (dropStatus).
+  status(sha, context, state) {
     this.calls.status.push({ sha, context, state });
     if (this.dropStatus === context) return;   // planted: the status never reaches the ruleset
     const dir = path.join(this.origin, 'fake-status', sha);
@@ -275,24 +338,53 @@ export class FakeForge {
     return this.traitsOf.get(sha);
   }
 
-  // The staging run: the gate, on the commit the group ref points at.
-  async validate({ ref, sha, prs, lane = this.lane }) {
+  // ---- workflow runs, in GitHub's terms. Each returns { record, jobs, artifacts } as the API would give
+  // them, or throws Http when the workflow could not be started. `hidden`: the run never shows up in a list.
+  // A record whose status stays `in_progress` never finishes.
+
+  // The pull requests in a group commit, oldest first, read from the commits themselves.
+  membersOf(sha, lane) {
+    const base = readRef(this.origin, lane.refs.branch);
+    if (!base || sha === base) return [];
+    return this.git(['log', '--first-parent', '--reverse', '--format=%B%x01', `${base}..${sha}`]).out.split('\x01')
+      .map((body) => (body.match(/^Queue-PR: (\d+)$/m) || [])[1]).filter(Boolean).map(Number);
+  }
+
+  // One run of the staging workflow on a ref: the gate, on the commit the ref points at.
+  rawStaging({ ref, lane = this.lane, nonce = '', prs = null }) {
+    const sha = readRef(this.origin, ref);
+    const members = prs || (sha ? this.membersOf(sha, lane) : []);
+    // The base alone, with no change on it: a control (docs/queue-model.md, section 13).
+    const control = Boolean(sha) && sha === readRef(this.origin, lane.refs.branch) && !members.length;
     const lost = this.due('validate');
-    // Nothing started, or nothing anybody can find: there is no run to name.
-    if (lost && ['dispatch-refused', 'run-not-started', 'forge-unavailable'].includes(lost.what)) {
-      this.calls.validate.push({ run: null, sha, prs: [...prs], ok: false, infra: lost.what, ref, lane: lane.name });
-      throw new InfraError(lost.what, `planted: ${lost.what} for staging on ${ref}`, { where: 'staging' });
+    const call = { sha, prs: [...members], ref, lane: lane.name, ...(control ? { control: true } : {}) };
+    // For a test that changes the estate while staging runs, whichever way in the driver came by.
+    this.hooks.onRawStaging?.(call);
+    if (lost && lost.what === 'dispatch-refused') {
+      this.calls.validate.push({ ...call, run: null, ok: false, infra: lost.what });
+      // The words seen on 2026-12-21, when a workflow that had just been renamed was started in the same second.
+      throw new Http(lost.status || 404, lost.words || `workflow ${WORKFLOWS.staging} not found on the default branch`);
     }
-    const run = `staging-${++this.runs}`;
-    const at = readRef(this.origin, ref);
-    if (at !== sha) throw new Error(`fake forge: ${ref} is ${at || 'absent'}, asked to validate ${sha}`);
-    await this.hooks.onValidate?.({ sha, prs });
-    // A run that exists and gave no verdict: its runner was lost, or it never reported.
-    if (lost) {
-      this.calls.validate.push({ run, sha, prs: [...prs], ok: false, infra: lost.what, ref, lane: lane.name });
-      return { ok: false, class: CLASS.infra, what: lost.what, run, detail: `planted: staging run ${run} ended with no verdict (${lost.what})` };
-    }
+    if (!sha) throw new Http(422, `No ref found for: ${ref}`);
+    const id = `staging-${++this.runs}`;
+    const branch = ref.replace(/^refs\/heads\//, '');
+    const record = { id, path: `.github/workflows/${WORKFLOWS.staging}`, event: 'workflow_dispatch', head_branch: branch, head_sha: sha, run_attempt: 1, check_suite_id: id,
+      status: 'completed', conclusion: 'success', triggering_actor: { login: 'github-actions[bot]' }, display_title: `staging ${sha} ${nonce}` };
+    const S = VERDICTS.staging;
+    const run = { staging: true, record, jobs: [], artifacts: {}, hidden: false };
+    this.records.set(id, run);
+    if (lost && lost.what === 'run-not-started') { run.hidden = true; this.calls.validate.push({ ...call, run: null, ok: false, infra: lost.what }); return run; }
+    if (lost && lost.what === 'run-timeout') { record.status = 'in_progress'; record.conclusion = null; this.calls.validate.push({ ...call, run: id, ok: false, infra: lost.what }); return run; }
     const files = this.files(sha);
+    const dies = files.some((name) => name.startsWith('plant/dies-') && !name.startsWith('plant/dies-with-')) || files.filter((name) => name.startsWith('plant/dies-with-')).length > 1;
+    if (lost || dies) {
+      // The runner was lost, or the change ended it: no step concluded, no report was uploaded. (A shape
+      // written from the documented fields; a lost runner has not been seen here.)
+      record.conclusion = 'failure';
+      run.jobs = [{ name: 'exec / gate', status: 'completed', conclusion: 'failure', steps: [{ name: 'Run ./.github/actions/validate-group', conclusion: null }] }, { name: S.selftestJob, status: 'completed', conclusion: 'cancelled', steps: [] }];
+      this.calls.validate.push({ ...call, run: id, ok: false, infra: lost ? lost.what : 'runner-lost', ...(dies && !lost ? { dies: true } : {}) });
+      return run;
+    }
     let stage = STAGE_OF[this.fault(sha)] || '';
     for (const file of files.filter((name) => name.startsWith('plant/flaky-'))) {
       const seen = this.flaky.get(file) || 0;
@@ -302,163 +394,279 @@ export class FakeForge {
     if (!stage && files.filter((name) => name.startsWith('plant/weight-')).length > 1) stage = 'budget';
     const tree = this.git(['rev-parse', `${sha}^{tree}`]).out;
     const digest = crypto.createHash('sha256').update(tree).digest('hex');
-    this.calls.validate.push({ run, sha, prs: [...prs], ok: !stage, stage, ref, lane: lane.name });
-    if (stage) return { ok: false, class: CLASS.change, stage, run };
+    this.calls.validate.push({ ...call, run: id, ok: !stage, stage });
+    run.artifacts.verdict = { sha, tree, verdict: stage ? 'FAIL' : 'PASS', stage: stage || null, digest: stage ? null : digest };
+    if (stage) {
+      // As staging runs 50380411747 and 50383274094 of this repository ended: report FAIL, both jobs failed.
+      record.conclusion = 'failure';
+      run.jobs = [{ name: 'exec / gate', status: 'completed', conclusion: 'failure', steps: [{ name: 'Run ./.github/actions/validate-group', conclusion: 'failure' }] }, { name: S.selftestJob, status: 'completed', conclusion: 'failure', steps: [{ name: S.selftestStep, conclusion: 'failure' }] }];
+      return run;
+    }
+    run.jobs = [{ name: 'exec / gate', status: 'completed', conclusion: 'success', steps: [] }, { name: S.selftestJob, status: 'completed', conclusion: 'success', steps: [{ name: S.selftestStep, conclusion: 'success' }] }];
     // The staging workflow reports its checks on the commit it ran on.
-    await this.setStatus(sha, 'gate', 'success');
-    await this.setStatus(sha, 'selftest', 'success');
-    this.validated.set(run, { sha, digest, attempt: 1, lane: lane.name });
-    // GitHub's record names the branch a run was on, and a group ref of another lane is not this lane's.
-    const elsewhere = ref.startsWith(lane.refs.groupPrefix) ? [] : [`run ${run} ran on ${ref}, which is not a group ref of the ${lane.name} lane`];
-    return { ok: true, run, attempt: 1, digest, sha, tree, unattested: [...this.unattested, ...elsewhere] };
+    this.status(sha, 'gate', 'success');
+    this.status(sha, 'selftest', 'success');
+    this.validated.set(id, { sha, digest, attempt: 1, lane: lane.name });
+    return run;
   }
 
-  // The production deploy, to the production of one lane. `group` takes only the build a staging
-  // run validated, and only one validated for that lane.
-  async deploy({ sha, mode, run, attempt, digest, lane = this.lane }) {
+  // The staging run, as the driver's forge gives it: what GitHub's record of the run says, read by the
+  // same function the real adapter uses.
+  async validate({ ref, sha, prs, lane = this.lane }) {
+    const at = readRef(this.origin, ref);
+    if (at !== sha) throw new Error(`fake forge: ${ref} is ${at || 'absent'}, asked to validate ${sha}`);
+    await this.hooks.onValidate?.({ sha, prs });
+    let run;
+    try { run = this.rawStaging({ ref, lane, prs }); } catch (error) {
+      if (error instanceof Http) throw new InfraError('dispatch-refused', `the staging workflow could not be started on ${ref}: ${error.message}`, { where: 'staging' });
+      throw error;
+    }
+    if (run.hidden) throw new InfraError('run-not-started', `the staging workflow was started on ${ref} and no run appeared; it may still appear`, { where: 'staging' });
+    const record = run.record.status === 'completed' ? run.record : { ...run.record, conclusion: 'timed-out' };
+    const said = classifyStaging({ run: record, jobs: run.jobs, verdict: run.artifacts.verdict || null, names: VERDICTS.staging });
+    if (!said.ok) return said;
+    const { digest, tree } = run.artifacts.verdict;
+    // GitHub's record names the branch a run was on, and a group ref of another lane is not this lane's.
+    const elsewhere = ref.startsWith(lane.refs.groupPrefix) ? [] : [`run ${record.id} ran on ${ref}, which is not a group ref of the ${lane.name} lane`];
+    return { ok: true, run: record.id, attempt: 1, digest, sha: record.head_sha, tree, unattested: [...this.unattested, ...elsewhere] };
+  }
+
+  // One run of a lane's production workflow. `group` takes only the build a staging run validated, and
+  // only one validated for that lane. artifacts.served is what the step that asks production wrote down.
+  rawProduction({ sha, mode, run, attempt, digest, lane = this.lane, nonce = '' }) {
     const production = this.productions[lane.name];
+    const names = lane.name === 'main' ? VERDICTS.production : VERDICTS.labProduction;
     // A planted failure may be for one mode only (`mode`): a group's deploy, or the rollback after it.
     const lost = this.due('deploy', (fault) => !fault.mode || fault.mode === mode);
-    if (lost && ['dispatch-refused', 'run-not-started', 'forge-unavailable'].includes(lost.what)) {
-      this.calls.deploy.push({ run: null, sha, mode, ok: false, infra: lost.what, lane: lane.name });
-      throw new InfraError(lost.what, `planted: ${lost.what} for the ${mode} deploy of ${sha}`, { where: 'production' });
+    const call = { sha, mode, lane: lane.name };
+    if (lost && lost.what === 'dispatch-refused') {
+      this.calls.deploy.push({ ...call, run: null, ok: false, infra: lost.what });
+      throw new Http(lost.status || 404, lost.words || `workflow ${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction} not found on the default branch`);
     }
     const id = `deploy-${++this.runs}`;
-    await this.hooks.onDeploy?.({ sha, mode, lane: lane.name });
-    if (lost && lost.what === 'deploy-unconfirmed') {
-      // The run is green and production was never given the commit.
-      this.calls.deploy.push({ run: id, sha, mode, ok: true, infra: lost.what, lane: lane.name });
-      return { ok: true, run: id, attempt: 1 };
+    const record = { id, path: `.github/workflows/${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction}`, event: 'workflow_dispatch', head_branch: lane.name === 'main' ? 'main' : lane.branch, head_sha: sha,
+      run_attempt: 1, status: 'completed', conclusion: 'success', display_title: `deploy ${mode} ${sha} ${nonce}` };
+    const made = { production: true, record, jobs: [], artifacts: {}, hidden: false };
+    this.records.set(id, made);
+    const job = (name, conclusion, steps = []) => ({ name, status: 'completed', conclusion, steps });
+    const jobs = (build, deploy, verify, step) => [job(names.buildJob, build, build === 'failure' ? [{ name: 'this commit is what the mode is for', conclusion: 'failure' }] : []), job(names.deployJob, deploy),
+      job(names.verifyJob, verify, step ? [{ name: step, conclusion: 'failure' }] : [])];
+    const want = `${sha} ${id} 1`;
+    const was = `${production.serving} ${this.stamps[lane.name].run} ${this.stamps[lane.name].attempt}`;
+    // A deployment replaces whatever was in either slot, and takes back out each migration that has a down
+    // (queue/production-fake.mjs): this is the way back once the quick one is gone.
+    const put = (serving) => { Object.assign(made, production.deploy(serving)); this.stamps[lane.name] = { run: id, attempt: 1 }; this.lastDeploy = { mode, lane: lane.name, sha }; };
+    const ends = (conclusion, shape, fields) => { record.conclusion = conclusion; made.jobs = shape; this.calls.deploy.push({ ...call, run: id, ...fields }); return made; };
+    if (lost && lost.what === 'run-not-started') { made.hidden = true; this.calls.deploy.push({ ...call, run: null, ok: false, infra: lost.what }); return made; }
+    if (lost && lost.what === 'run-timeout') { record.status = 'in_progress'; record.conclusion = null; this.calls.deploy.push({ ...call, run: id, ok: false, infra: lost.what }); return made; }
+    // Green, and production was never given the commit.
+    if (lost && lost.what === 'deploy-unconfirmed') return ends('success', jobs('success', 'success', 'success'), { ok: true, infra: lost.what });
+    if (lost && lost.what === 'deploy-incomplete') {
+      // It ended without verifying anything: in the build job, or, with `served`, after the commit was put there.
+      if (lost.served) { put(sha); return ends('failure', jobs('success', 'success', 'failure', 'Run npm ci'), { ok: false, infra: lost.what }); }
+      return ends('failure', jobs('failure', 'skipped', 'skipped'), { ok: false, infra: lost.what });
     }
-    if (lost) {
-      // The run ended without verifying anything. `served`: it had got as far as putting the commit there.
-      if (lost.served) production.serving = sha;
-      this.calls.deploy.push({ run: id, sha, mode, ok: false, infra: lost.what, lane: lane.name });
-      return { ok: false, class: CLASS.infra, what: lost.what, run: id, attempt: 1, detail: `planted: deploy run ${id} ended before its verification gave a verdict (${lost.what})` };
+    if (lost && lost.what === 'not-served') {
+      // The deploy step is green and the edge still serves the earlier deploy: as deploy run 50382350741 of
+      // this repository ended (2026-12-18), verify failed at its first question. What it was answered is written down.
+      made.artifacts.served = { want, served: was };
+      return ends('failure', jobs('success', 'success', 'failure', names.servedStep), { ok: false, infra: lost.what });
+    }
+    if (lost && lost.what === 'unreadable') {
+      put(sha);
+      made.artifacts.served = { want, served: 'unreadable' };
+      return ends('failure', jobs('success', 'success', 'failure', names.servedStep), { ok: false, infra: lost.what });
     }
     if (mode === 'group') {
       const built = this.validated.get(run);
       if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt || built.lane !== lane.name) {
-        // The production workflow refuses a build no staging run vouches for. That is the pipeline
-        // refusing, before anything is deployed: not a verdict on a change.
-        this.calls.deploy.push({ run: id, sha, mode, ok: false, why: 'not the validated build', lane: lane.name });
-        return { ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, attempt: 1, detail: `deploy run ${id} refused ${sha}: not the validated build` };
+        // The production workflow refuses a build no staging run vouches for, in its build job, before anything
+        // is deployed: as deploy run 50670043332 of this repository ended (2026-12-20). Not a verdict on a change.
+        return ends('failure', jobs('failure', 'skipped', 'skipped'), { ok: false, why: 'not the validated build' });
       }
-      const ok = this.fault(sha) !== 'wrong-sha';
-      const { took } = production.deploy(sha);
-      if (!ok) production.serving = `0000000-not-${sha}`;
-      this.calls.deploy.push({ run: id, sha, mode, ok, lane: lane.name });
-      return ok ? { ok, run: id, attempt: 1, took } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
+      if (this.fault(sha) === 'wrong-sha') {
+        // The build this run deployed is what production serves, and it says it is another commit.
+        put(`0000000-not-${sha}`);
+        made.artifacts.served = { want, served: `0000000-not-${sha} ${id} 1` };
+        return ends('failure', jobs('success', 'success', 'failure', names.servedStep), { ok: false });
+      }
+      put(sha);
+      return ends('success', jobs('success', 'success', 'success'), { ok: true });
     }
-    const ok = !this.failRollback;
-    // A deployment replaces whatever was in either slot: this is the way back once the quick one is gone.
-    const { took, down } = production.deploy(sha);
-    if (!ok) production.serving = 'unknown';
-    this.calls.deploy.push({ run: id, sha, mode, ok, lane: lane.name });
-    return ok ? { ok, run: id, attempt: 1, took, down } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
+    if (this.failRollback) {
+      put('unknown');
+      made.artifacts.served = { want, served: `unknown ${id} 1` };
+      return ends('failure', jobs('success', 'success', 'failure', names.servedStep), { ok: false });
+    }
+    put(sha);
+    return ends('success', jobs('success', 'success', 'success'), { ok: true });
   }
 
-  // null: nobody can say (the one answer that is not a commit). In the middle of a rollout the answer is
-  // not a commit either: it names both slots and the weight.
-  async productionServing(lane = this.lane) { return this.due('productionServing') ? null : this.productions[lane.name].answer(); }
+  // The production deploy, as the driver's forge gives it.
+  async deploy({ sha, mode, run, attempt, digest, lane = this.lane }) {
+    await this.hooks.onDeploy?.({ sha, mode, lane: lane.name });
+    let made;
+    try { made = this.rawProduction({ sha, mode, run, attempt, digest, lane }); } catch (error) {
+      if (error instanceof Http) throw new InfraError('dispatch-refused', `the ${mode} deploy of ${sha} could not be started: ${error.message}`, { where: 'production' });
+      throw error;
+    }
+    if (made.hidden) throw new InfraError('run-not-started', `the ${mode} deploy of ${sha} was started and no run appeared; it may still appear`, { where: 'production' });
+    const record = made.record.status === 'completed' ? made.record : { ...made.record, conclusion: 'timed-out' };
+    return { ...classifyDeploy({ run: record, jobs: made.jobs, names: lane.name === 'main' ? VERDICTS.production : VERDICTS.labProduction, report: made.artifacts.served || null }), attempt: 1, took: made.took ?? null, down: made.down || [] };
+  }
 
-  // ---- a rollout judged on telemetry (queue/rollout.mjs). Every one of these can be made to fail as the
-  // platform with plant(op): candidate, markers, probe, weight, telemetry, promote, slots, abandon.
+  // What production answers when asked which build it serves, as version.json has it. Throws when nobody answers.
+  rawServing(lane = this.lane) {
+    if (this.due('productionServing')) throw new Http(503, WORDS[503]);
+    const stamp = this.stamps[lane.name];
+    // At rest that is a commit. In the middle of a rollout it names both slots and the weight, and is not one.
+    return { sha: this.productions[lane.name].answer(), deploy: { run_id: stamp.run, run_attempt: stamp.attempt } };
+  }
+
+  // null: nobody can say (the one answer that is not a commit).
+  async productionServing(lane = this.lane) { try { return this.rawServing(lane).sha; } catch (error) { if (error instanceof Http) return null; throw error; } }
+
+  // ---- a rollout judged on telemetry (queue/rollout.mjs). The calls exist on this stand-in only: the real
+  // adapter answers that its productions cannot roll out, and the driver stops there. They are still in two
+  // layers, as everything else here is. What happens, and every planted failure, is decided in the raw
+  // methods, in the terms of what is being talked to (a router, a telemetry provider: an HTTP status). What
+  // that means to the driver is decided above them. An adapter written later for a real router and a real
+  // provider would sit where the methods without `raw` sit, and meet the same failures.
 
   // Can this lane's production hold two builds and split traffic between them?
   rollsOut(lane = this.lane) { return Boolean(lane.rollout); }
 
   step(op, lane, fields = {}) { this.calls.rollout.push({ op, lane: lane.name, ...fields }); }
 
-  // The platform failing at one of the rollout's own calls.
-  lose(op, lane, what) {
-    const fault = this.due(op);
-    if (!fault) return;
-    this.step(op, lane, { infra: fault.what });
-    throw new InfraError(fault.what, `planted: ${what} (${fault.what})`, { where: 'production' });
+  // One of the rollout's calls, in the callee's terms: HTTP 502 (503 from the telemetry provider) if one is planted.
+  rawCall(op, lane) {
+    if (!this.due(op)) return;
+    this.step(op, lane, { failed: true });
+    throw new Http(op === 'telemetry' ? 503 : 502, WORDS[op === 'telemetry' ? 503 : 502]);
   }
 
-  // The validated build into the candidate slot, taking no traffic. As for a deploy: only the build a
-  // staging run of this lane validated. Its migrations are applied, and a marker carrying the commit is written.
-  async candidate({ sha, run, attempt, digest, lane = this.lane }) {
-    this.lose('candidate', lane, `the candidate deployment of ${sha} could not be started`);
+  // The validated build into the candidate slot, taking no traffic. As for a deploy: only the build a staging
+  // run of this lane validated. Its migrations are applied, and a marker carrying the commit is written.
+  rawCandidate({ sha, run, attempt, digest, lane = this.lane }) {
+    this.rawCall('candidate', lane);
     const production = this.productions[lane.name];
     const id = `candidate-${++this.runs}`;
-    // The group's deployment, in another form: whatever a test plants while a group is deployed happens here too.
-    await this.hooks.onDeploy?.({ sha, mode: 'group', lane: lane.name });
     const built = this.validated.get(run);
     if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt || built.lane !== lane.name) {
       this.step('candidate', lane, { sha, ok: false, why: 'not the validated build' });
-      return { ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, attempt: 1, detail: `candidate deployment ${id} refused ${sha}: not the validated build` };
+      throw new Http(422, `candidate deployment ${id} refused ${sha}: not the validated build`);
     }
     const { migrations } = production.place(sha);
     this.step('candidate', lane, { sha, ok: true, run: id, migrations });
-    return { ok: true, run: id, attempt: 1, migrations };
+    return { id, migrations };
   }
 
-  async markers(lane = this.lane) {
-    this.lose('markers', lane, 'the deployment markers could not be read');
-    return this.productions[lane.name].markers.map((marker) => ({ ...marker }));
-  }
+  rawMarkers(lane = this.lane) { this.rawCall('markers', lane); return this.productions[lane.name].markers.map((marker) => ({ ...marker })); }
 
   // Verification traffic to the candidate, labelled as such. `serves`: the commit the candidate answers with.
-  async probe({ sha, lane = this.lane }) {
-    this.lose('probe', lane, 'the verification of the candidate could not be run');
+  rawProbe({ sha, lane = this.lane }) {
+    this.rawCall('probe', lane);
     const production = this.productions[lane.name];
     const sent = production.probe();
     const serves = this.fault(sha) === 'wrong-sha' ? `0000000-not-${sha}` : production.candidate;
     this.step('probe', lane, { sha, serves, ...sent });
-    return { ok: serves === sha, serves, ...sent };
+    return { serves, ...sent };
   }
 
-  async weight({ to, lane = this.lane }) {
-    this.lose('weight', lane, `the traffic weight could not be set to ${to}`);
-    this.productions[lane.name].weight = to;
-    this.step('weight', lane, { to });
-  }
+  rawWeight({ to, lane = this.lane }) { this.rawCall('weight', lane); this.productions[lane.name].weight = to; this.step('weight', lane, { to }); }
 
-  // Wait, while people visit. Here the minutes are made, not waited for.
-  async bake({ minutes, lane = this.lane }) { this.productions[lane.name].bake(minutes); this.step('bake', lane, { minutes }); }
-
-  // What the telemetry provider has for each slot since a minute. It can be unreadable (plant('telemetry')):
-  // that is the provider failing, and is not the same as its answering with nothing for a slot.
-  async telemetry({ since, lane = this.lane }) {
-    this.lose('telemetry', lane, 'the telemetry provider could not be read');
-    const data = this.productions[lane.name].telemetry(since);
+  // What the telemetry provider has for each slot since a minute. Unreadable (plant('telemetry')) is the
+  // provider failing, and is not the same as its answering with nothing for a slot (rig.missing).
+  rawTelemetry({ since, lane = this.lane }) {
+    this.rawCall('telemetry', lane);
     this.step('telemetry', lane, { since });
-    return data;
+    return this.productions[lane.name].telemetry(since);
   }
 
-  async promote({ sha, lane = this.lane }) {
-    this.lose('promote', lane, `the candidate ${sha} could not be promoted`);
+  rawPromote({ sha, lane = this.lane }) {
+    this.rawCall('promote', lane);
     const production = this.productions[lane.name];
-    if (production.candidate !== sha) return { ok: false, class: CLASS.infra, what: 'deploy-unconfirmed', detail: `the candidate slot holds ${production.candidate || 'nothing'}, not ${sha}` };
+    if (production.candidate !== sha) throw new Http(422, `the candidate slot holds ${production.candidate || 'nothing'}, not ${sha}`);
     production.promote();
-    await this.hooks.onPromote?.({ sha, lane: lane.name });
+    const id = `promote-${++this.runs}`;
+    this.stamps[lane.name] = { run: id, attempt: 1 };
     // Production has now served the commit, all of it: the same fact a verified deploy records.
-    this.calls.deploy.push({ run: `promote-${++this.runs}`, sha, mode: 'group', ok: true, lane: lane.name, rollout: true });
+    this.calls.deploy.push({ run: id, sha, mode: 'group', ok: true, lane: lane.name, rollout: true });
     this.step('promote', lane, { sha });
-    return { ok: true, run: this.calls.deploy.at(-1).run, attempt: 1 };
+    return { id };
   }
 
-  async slots(lane = this.lane) {
-    this.lose('slots', lane, 'the slots of production could not be read');
-    return this.productions[lane.name].slots();
-  }
+  rawSlots(lane = this.lane) { this.rawCall('slots', lane); return this.productions[lane.name].slots(); }
 
   // The quick way back: all traffic to the stable slot, the candidate dropped, each migration with a down
-  // taken out. `failRollback`: it is carried out and does not verify.
-  async abandon({ lane = this.lane } = {}) {
-    this.lose('abandon', lane, 'the traffic could not be moved back to the stable slot');
+  // taken out. Asked twice it does nothing the second time. `failRollback`: it is carried out and what the
+  // stable slot then serves is not what it should be.
+  rawAbandon({ lane = this.lane } = {}) {
+    this.rawCall('abandon', lane);
     const production = this.productions[lane.name];
     const id = `abandon-${++this.runs}`;
     const from = production.candidate;
     const { down, took } = production.abandon();
     const ok = !this.failRollback;
     if (!ok) production.serving = 'unknown';
+    this.stamps[lane.name] = { run: id, attempt: 1 };
     this.calls.deploy.push({ run: id, sha: production.serving, mode: 'rollback', ok, lane: lane.name, rollout: true });
     this.step('abandon', lane, { from, down, ok });
-    return ok ? { ok, run: id, attempt: 1, took, down } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
+    return { id, ok, took, down };
+  }
+
+  // The same calls, as the driver's forge. A server error is the platform's failure; from the telemetry
+  // provider it has its own name, because what follows from it is the rollout's to decide.
+  asked(where, work, what = 'forge-unavailable') {
+    try { return work(); } catch (error) {
+      if (error instanceof Http && error.status >= 500) throw new InfraError(what, `${where} answered ${error.message}`, { where: 'production' });
+      throw error;
+    }
+  }
+
+  async candidate({ sha, run, attempt, digest, lane = this.lane }) {
+    // The group's deployment, in another form: whatever a test plants while a group is deployed happens here too.
+    await this.hooks.onDeploy?.({ sha, mode: 'group', lane: lane.name });
+    try {
+      const made = this.asked('the candidate deployment', () => this.rawCandidate({ sha, run, attempt, digest, lane }));
+      return { ok: true, run: made.id, attempt: 1, migrations: made.migrations };
+    } catch (error) {
+      // Refused before anything was placed: the pipeline refusing, not a verdict on a change.
+      if (error instanceof Http) return { ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: null, attempt: 1, detail: error.words };
+      throw error;
+    }
+  }
+
+  async markers(lane = this.lane) { return this.asked('the deployment markers', () => this.rawMarkers(lane)); }
+
+  async probe({ sha, lane = this.lane }) {
+    const sent = this.asked('the verification of the candidate', () => this.rawProbe({ sha, lane }));
+    return { ok: sent.serves === sha, ...sent };
+  }
+
+  async weight({ to, lane = this.lane }) { return this.asked('the router', () => this.rawWeight({ to, lane })); }
+
+  // Wait, while people visit. Here the minutes are made, not waited for.
+  async bake({ minutes, lane = this.lane }) { this.productions[lane.name].bake(minutes); this.step('bake', lane, { minutes }); }
+
+  async telemetry({ since, lane = this.lane }) { return this.asked('the telemetry provider', () => this.rawTelemetry({ since, lane }), 'telemetry-unavailable'); }
+
+  async promote({ sha, lane = this.lane }) {
+    try {
+      const made = this.asked('the promotion', () => this.rawPromote({ sha, lane }));
+      await this.hooks.onPromote?.({ sha, lane: lane.name });
+      return { ok: true, run: made.id, attempt: 1 };
+    } catch (error) {
+      if (error instanceof Http) return { ok: false, class: CLASS.infra, what: 'deploy-unconfirmed', detail: error.words };
+      throw error;
+    }
+  }
+
+  async slots(lane = this.lane) { return this.asked('the slots of production', () => this.rawSlots(lane)); }
+
+  async abandon({ lane = this.lane } = {}) {
+    const made = this.asked('the router', () => this.rawAbandon({ lane }));
+    return made.ok ? { ok: true, run: made.id, attempt: 1, took: made.took, down: made.down } : { ok: false, class: CLASS.change, stage: 'production', run: made.id, attempt: 1 };
   }
 
   async continueLater() { this.continued = true; }

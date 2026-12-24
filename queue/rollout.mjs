@@ -8,31 +8,42 @@
 // the stable slot OVER THE SAME MINUTES. Not with a fixed threshold, and not with last week:
 // if the platform is having a bad hour, both slots are having it.
 //
-//   pass          the candidate is not worse. The next step, or promotion.
-//   fail          the candidate is worse on the technical metric (its error rate). That is a
-//                 verdict on the change: traffic goes back, the change is ejected.
-//   inconclusive  there is not enough to say. Too few visits, no data for a slot, or a
-//                 difference between "not worse" and "worse". More minutes may settle it, so
-//                 the step is extended a bounded number of times; then a person is asked.
+// THREE VALUES, AS EVERYWHERE IN THE QUEUE (queue/failure.mjs), AND ONLY ONE OF THEM BLAMES.
 //
-// One more thing asks for a person and never ejects: the candidate is worse on the business
-// metric only (adoption requests per visit). A business metric moves for reasons that are not
-// the change, and every extra guardrail that can roll back on its own adds false alarms.
+//   pass      the candidate is not worse. The next step, or promotion.
+//   fail      the candidate is worse, and that was read from telemetry about both slots. A
+//             verdict on the change. On the technical metric (its error rate) traffic goes
+//             back and the change is ejected. On the business metric alone (adoption requests
+//             per visit) traffic goes back and the change is SET ASIDE for a person: out of the
+//             queue under its own label, and the queue goes on. (ROLLOUT_HOLD=halt stops the
+//             queue instead, with the change still in it.)
+//   unknown   nobody could say: the provider could not be read, it has no visits for a slot,
+//             too few, or a difference between "not worse" and "worse". More minutes may
+//             settle all but the first, so the step is given its minutes again a bounded
+//             number of times. Still unknown: nothing is promoted and nobody is blamed. That
+//             is the platform's (the infra class): traffic goes back, the run ends, the
+//             change keeps its label and its place.
 //
-// MISSING DATA NEVER PROMOTES. No visits recorded for the candidate is not "no errors".
+// MISSING DATA NEVER PROMOTES, AND NEVER BLAMES. No visits recorded for the candidate is not
+// "no errors", and it is not "errors" either.
+//
+// A business metric moves for reasons that are not the change, and every extra guardrail
+// that can take a change out on its own adds false alarms. That is why it asks a person, and
+// why it does not ask the whole queue to wait unless told to.
 //
 // The numbers a slot reports are of organic traffic. The verification traffic the pipeline
 // sends is labelled where it is sent and reported apart (`synthetic`), so that the candidate
 // is not judged on the pipeline's own probes: they visit and never adopt.
-
-export const OUTCOME = Object.freeze({ pass: 'pass', fail: 'fail', inconclusive: 'inconclusive' });
+import { VERDICT, verdictOf, pass, fail, unknown } from './failure.mjs';
 
 // What the driver does about an analysis.
 //   promote   go on: the next step, or promotion after the last
 //   wait      stay at this weight for the step's minutes again (bounded by `extends`)
-//   eject     a verdict on the change: roll back, then the queue's ordinary path for a failure
-//   hold      roll traffic back and stop for a person: neither promoted nor ejected
-export const ACTION = Object.freeze({ promote: 'promote', wait: 'wait', eject: 'eject', hold: 'hold' });
+//   eject     a verdict on the technical metric: roll back, then the queue's path for a production verdict
+//   aside     a verdict on the business metric: roll back, set this one change aside, and go on
+//   halt      the same verdict with ROLLOUT_HOLD=halt: roll back and stop the queue for a person
+//   stop      still unknown: roll back and end the run for the platform; nothing ejected
+export const ACTION = Object.freeze({ promote: 'promote', wait: 'wait', eject: 'eject', aside: 'aside', halt: 'halt', stop: 'stop' });
 
 const whole = (name, text, fallback, least = 0) => {
   if (text === undefined || text === '') return fallback;
@@ -60,6 +71,8 @@ export function settings(env = {}) {
   const failZ = Number(env.ROLLOUT_FAIL_Z ?? 3);
   const marginZ = Number(env.ROLLOUT_MARGIN_Z ?? 2);
   if (!(failZ > 0) || !(marginZ > 0) || marginZ > failZ) throw new Error(`ROLLOUT_MARGIN_Z (${marginZ}) and ROLLOUT_FAIL_Z (${failZ}) must be positive, the margin not above the failure`);
+  const hold = env.ROLLOUT_HOLD || 'aside';
+  if (!['aside', 'halt'].includes(hold)) throw new Error(`ROLLOUT_HOLD must be aside or halt, got ${JSON.stringify(hold)}`);
   return {
     steps: parseSteps(env.ROLLOUT_STEPS ?? '10:10,50:10'),
     // Minutes after the deployment marker that are not judged: a build that has just started is not what is being asked about.
@@ -68,6 +81,9 @@ export function settings(env = {}) {
     minSample: whole('ROLLOUT_MIN_SAMPLE', env.ROLLOUT_MIN_SAMPLE, 200, 1),
     // How many times a step that is inconclusive is given its minutes again before a person is asked.
     extends: whole('ROLLOUT_EXTENDS', env.ROLLOUT_EXTENDS, 2),
+    // What a verdict on the business metric alone does: `aside` sets the one change aside and the queue
+    // goes on; `halt` stops the queue with the change still in it. docs/rollout-model.md has the cost of each.
+    hold,
     failZ,
     marginZ,
   };
@@ -87,8 +103,9 @@ export function zScore(x1, n1, x2, n2) {
 const organic = (slot) => ({ visits: slot?.visits ?? 0, errors: slot?.errors ?? 0, adoptions: slot?.adoptions ?? 0 });
 const rate = (part, all) => (all > 0 ? Number((part / all).toFixed(4)) : null);
 
-// The candidate against the stable slot over the same window. `data` is { candidate, stable }, each
-// { visits, errors, adoptions, synthetic: { visits, errors } } or absent.
+// The candidate against the stable slot over the same window, as one answer: pass, fail or unknown.
+// `data` is { candidate, stable }, each { visits, errors, adoptions, synthetic: { visits, errors } } or
+// absent; or null when the provider could not be read at all.
 //
 // `planted` is for queue/selftest.mjs only: the mutations of this function that the cases must catch.
 export function analyse(data, cfg, planted = '') {
@@ -103,34 +120,40 @@ export function analyse(data, cfg, planted = '') {
     candidate: { ...candidate, error_rate: rate(candidate.errors, candidate.visits), adoption_rate: rate(candidate.adoptions, candidate.visits), synthetic_visits: data?.candidate?.synthetic?.visits ?? 0 },
     stable: { ...stable, error_rate: rate(stable.errors, stable.visits), adoption_rate: rate(stable.adoptions, stable.visits) },
   };
-  const say = (outcome, reason, more = {}) => ({ outcome, reason, ...more, ...seen });
-  const empty = ['candidate', 'stable'].filter((slot) => !data?.[slot] || seen[slot].visits === 0);
+  // Planted: no answer is read as the worst answer about the change.
+  const none = (fields) => (planted === 'rollout-fail-on-unknown' ? fail({ ...fields, metric: 'technical', ...seen }) : unknown({ ...fields, ...seen }));
+  if (data === null || data === undefined) return none({ reason: 'unreadable' });
+  const empty = ['candidate', 'stable'].filter((slot) => !data[slot] || seen[slot].visits === 0);
   if (empty.length) {
-    if (planted === 'rollout-promote-on-no-data') return say(OUTCOME.pass, 'no-data');
-    return say(OUTCOME.inconclusive, 'no-data', { slots: empty });
+    // Planted: a candidate nobody has visits for has no errors, so it passes.
+    if (planted === 'rollout-promote-on-no-data') return pass({ reason: 'no-data', ...seen });
+    return none({ reason: 'no-data', slots: empty });
   }
-  if (Math.min(candidate.visits, stable.visits) < cfg.minSample) return say(OUTCOME.inconclusive, 'below-minimum', { minimum: cfg.minSample });
+  if (Math.min(candidate.visits, stable.visits) < cfg.minSample) return none({ reason: 'below-minimum', minimum: cfg.minSample });
   const errors = planted === 'rollout-absolute-threshold'
     // Planted: the candidate against a fixed error rate instead of against the stable slot now.
     ? (seen.candidate.error_rate > 0.05 ? cfg.failZ : 0)
     : zScore(candidate.errors, candidate.visits, stable.errors, stable.visits);
   const z = { errors: Number(errors.toFixed(2)) };
-  if (errors >= cfg.failZ) return say(OUTCOME.fail, 'errors', { metric: 'technical', z });
-  if (errors >= cfg.marginZ) return say(OUTCOME.inconclusive, 'marginal', { metric: 'technical', z });
+  if (errors >= cfg.failZ) return fail({ reason: 'errors', metric: 'technical', z, ...seen });
+  if (errors >= cfg.marginZ) return unknown({ reason: 'marginal', metric: 'technical', z, ...seen });
   z.adoptions = Number(zScore(candidate.adoptions, candidate.visits, stable.adoptions, stable.visits).toFixed(2));
-  if (z.adoptions <= -cfg.failZ) return say(OUTCOME.fail, 'adoptions', { metric: 'business', z });
-  return say(OUTCOME.pass, 'not-worse', { z });
+  if (z.adoptions <= -cfg.failZ) return fail({ reason: 'adoptions', metric: 'business', z, ...seen });
+  return pass({ reason: 'not-worse', z, ...seen });
 }
 
-// What follows from an analysis. `extended`: how many times this step has already been given its minutes again.
-export function decide(analysis, { extended = 0, limit = 0 } = {}, planted = '') {
-  if (analysis.outcome === OUTCOME.pass) return ACTION.promote;
-  if (analysis.outcome === OUTCOME.fail) {
+// What follows from an analysis. `extended`: how many times this step has already been given its minutes
+// again. Only a fail takes a change out, and nothing but an explicit fail reads as one (queue/failure.mjs).
+export function decide(analysis, { extended = 0, limit = 0, hold = 'aside' } = {}) {
+  const verdict = verdictOf(analysis);
+  if (verdict === VERDICT.pass) return ACTION.promote;
+  if (verdict === VERDICT.fail) {
     if (analysis.metric === 'technical') return ACTION.eject;
-    // Planted: a business metric rolls back and ejects on its own.
-    return planted === 'rollout-eject-on-business' ? ACTION.eject : ACTION.hold;
+    return hold === 'halt' ? ACTION.halt : ACTION.aside;
   }
-  return extended < limit ? ACTION.wait : ACTION.hold;
+  // A provider that cannot be read is not helped by more minutes of traffic nobody can watch.
+  if (analysis?.reason === 'unreadable') return ACTION.stop;
+  return extended < limit ? ACTION.wait : ACTION.stop;
 }
 
 // One line a person can read, for a comment, a halt or the log.
@@ -139,6 +162,7 @@ export function describe(analysis) {
   const pct = (value) => (value === null ? 'no data' : `${(value * 100).toFixed(1)}%`);
   const counts = `candidate ${candidate.visits} visits, stable ${stable.visits}`;
   switch (analysis.reason) {
+    case 'unreadable': return 'the telemetry provider could not be read, so nothing can be said about the candidate';
     case 'no-data': return `no visits were recorded for ${(analysis.slots || []).join(' and ') || 'a slot'} in the window (${counts}); missing data is not a pass`;
     case 'below-minimum': return `too few visits to say (${counts}; each slot needs ${analysis.minimum})`;
     case 'marginal': return `the candidate's error rate is ${pct(candidate.error_rate)} against ${pct(stable.error_rate)} for the stable slot over the same minutes (z ${z.errors}): more than chance would explain easily, less than a verdict`;
@@ -150,7 +174,7 @@ export function describe(analysis) {
 
 // What of an analysis goes into the log: enough to check the verdict by hand.
 export const summary = (weight, analysis) => ({
-  weight, outcome: analysis.outcome, reason: analysis.reason, ...(analysis.metric ? { metric: analysis.metric } : {}), ...(analysis.z ? { z: analysis.z } : {}),
+  weight, verdict: verdictOf(analysis), reason: analysis.reason, ...(analysis.metric ? { metric: analysis.metric } : {}), ...(analysis.z ? { z: analysis.z } : {}),
   candidate: { visits: analysis.candidate.visits, errors: analysis.candidate.errors, adoptions: analysis.candidate.adoptions, synthetic_visits: analysis.candidate.synthetic_visits },
   stable: { visits: analysis.stable.visits, errors: analysis.stable.errors, adoptions: analysis.stable.adoptions },
 });

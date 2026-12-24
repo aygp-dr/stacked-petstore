@@ -190,14 +190,28 @@ jobs:
         env:
           URL: ${{ needs.deploy.outputs.url }}
         run: |
+          # What was asked for and what was answered is written down, whatever the answer: this step can
+          # fail because the build is wrong, because the deploy never took, or because nobody answered, and
+          # only the first is a verdict on the change (queue/failure.mjs reads served.json to tell them apart).
           want="$SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+          served=unreadable
           for try in $(seq 1 18); do
             served=$(curl -fsS "${URL%/}/version.json?$(date +%s)$try" | jq -r '"\(.sha) \(.deploy.run_id) \(.deploy.run_attempt)"' 2>/dev/null || echo unreadable)
-            [ "$served" = "$want" ] && { echo "served: $served"; exit 0; }
+            [ -n "$served" ] || served=unreadable
+            [ "$served" = "$want" ] && break
             sleep 10
           done
+          jq -n --arg want "$want" --arg served "$served" '{want: $want, served: $served}' > served.json
+          [ "$served" = "$want" ] && { echo "served: $served"; exit 0; }
           echo "::error::the public URL serves ($served), expected ($want): commit, run id, run attempt"
           exit 1
+      - name: what production answered, for whoever started this run
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: served
+          path: served.json
+          if-no-files-found: ignore
       - name: the commit's own smoke test
         env:
           URL: ${{ needs.deploy.outputs.url }}

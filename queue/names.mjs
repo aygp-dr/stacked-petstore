@@ -31,6 +31,8 @@ export const CHECKS = {
 // renamed step would otherwise turn every real verdict into "the platform failed".
 export const VERDICTS = {
   staging: { selftestJob: 'exec / selftest', selftestStep: 'every planted fault is caught by the stage that should catch it' },
-  production: { verifyJob: 'production / verify', verdictSteps: ['the public URL serves this commit, from this run and attempt', 'the commit\'s own smoke test', 'e2e against the public URL'] },
-  labProduction: { verifyJob: 'lab production / verify', verdictSteps: ['it serves this commit, from this run and attempt', 'the commit\'s own smoke test', 'e2e against the mock production'] },
+  // servedStep: the step that asks what production serves. It leaves a report (the artifact `served`), and
+  // the report, not the step's conclusion, says whether its failing is a verdict.
+  production: { verifyJob: 'production / verify', servedStep: 'the public URL serves this commit, from this run and attempt', verdictSteps: ['the public URL serves this commit, from this run and attempt', 'the commit\'s own smoke test', 'e2e against the public URL'], buildJob: 'production / build', deployJob: 'production / deploy' },
+  labProduction: { verifyJob: 'lab production / verify', servedStep: 'it serves this commit, from this run and attempt', verdictSteps: ['it serves this commit, from this run and attempt', 'the commit\'s own smoke test', 'e2e against the mock production'], buildJob: 'lab production / build', deployJob: 'lab production / deploy' },
 };

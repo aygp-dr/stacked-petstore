@@ -13,6 +13,8 @@ import { Git } from './git.mjs';
 import { Driver, config } from './driver.mjs';
 import { LANES, laneNamed, otherLanes } from './lanes.mjs';
 import { FakeForge, readRef } from './forge-fake.mjs';
+import { GitHubForge } from './forge-github.mjs';
+import { GitHubStub } from './github-stub.mjs';
 
 // No global or system git configuration, fixed identities: the same hashes for anyone.
 export const GIT_ENV = {
@@ -33,7 +35,11 @@ export function workDir() {
 const LAB_CHECKS = { REQUIRED_CHECKS: 'gate,selftest', IGNORED_CHECKS: 'queue-kick,risk' };
 
 export class Lab {
-  constructor(work, name, { fault = '', lane = laneNamed(process.env.QUEUE_LANE) } = {}) {
+  // adapter: what the driver is handed as its forge. `fake`: the stand-in estate itself. `github`: the real
+  // adapter (queue/forge-github.mjs) with a stand-in for GitHub under it that answers from that same estate.
+  constructor(work, name, { fault = '', lane = laneNamed(process.env.QUEUE_LANE), adapter = process.env.QUEUE_ADAPTER || 'fake' } = {}) {
+    if (!['fake', 'github'].includes(adapter)) throw new Error(`unknown adapter: ${adapter}`);
+    this.adapter = adapter;
     this.lane = lane;
     this.other = otherLanes(lane)[0];
     this.root = path.join(work, name);
@@ -164,9 +170,17 @@ export class Lab {
     return this.ref(lane.refs.branch);
   }
 
+  // The driver's forge: the estate, or the real adapter over a stand-in for GitHub that answers from it.
+  forgeFor(lane) {
+    if (this.adapter === 'fake') return this.forge;
+    this.stub ||= new GitHubStub(this.forge, this.driverDir);
+    return new GitHubForge({ GITHUB_REPOSITORY: 'o/r', GITHUB_REF_NAME: 'main', GITHUB_ACTOR: 'owner', PRODUCTION_URL: 'https://production.invalid/' }, lane, { transport: this.stub, cwd: this.driverDir });
+  }
+
   driver({ env = {}, hooks = {}, fault, lane = this.lane, clock } = {}) {
     return new Driver({
-      git: new Git(this.driverDir, GIT_ENV, lane), forge: this.forge, cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane, clock,
+      // dates: a test may stop the clock git stamps commits with (GIT_AUTHOR_DATE, GIT_COMMITTER_DATE).
+      git: new Git(this.driverDir, { ...GIT_ENV, ...(this.dates || {}) }, lane), forge: this.forgeFor(lane), cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane, clock,
       fault: fault === undefined ? this.fault : fault, say: (line) => this.lines.push(line),
     });
   }
@@ -190,7 +204,8 @@ export class Lab {
 
   comments(number) { return this.forge.prs.get(number).comments.join('\n---\n'); }
 
-  validations() { return this.forge.calls.validate.map((call) => call.prs.join('+')); }
+  // One word a staging run: its members, or `control` for the base alone.
+  validations() { return this.forge.calls.validate.map((call) => (call.control ? 'control' : call.prs.join('+'))); }
 
   deploys() { return this.forge.calls.deploy.map((call) => `${call.mode}:${call.ok ? 'ok' : 'fail'}`); }
 }

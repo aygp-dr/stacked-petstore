@@ -2,7 +2,8 @@
 // written by hand. The stand-in production generates tidy numbers; these do not come from it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ACTION, OUTCOME, analyse, decide, describe, parseSteps, settings, summary, zScore } from '../queue/rollout.mjs';
+import { ACTION, analyse, decide, describe, parseSteps, settings, summary, zScore } from '../queue/rollout.mjs';
+import { VERDICT, verdictOf, blames } from '../queue/failure.mjs';
 import { NORMAL, Production, TAKES } from '../queue/production-fake.mjs';
 
 const cfg = settings({});
@@ -16,6 +17,9 @@ test('settings: the steps rise, stay below all of the traffic, and every number 
   assert.throws(() => settings({ ROLLOUT_MIN_SAMPLE: '0' }), /ROLLOUT_MIN_SAMPLE/);
   assert.throws(() => settings({ ROLLOUT_EXTENDS: '-1' }), /ROLLOUT_EXTENDS/);
   assert.throws(() => settings({ ROLLOUT_MARGIN_Z: '4' }), /ROLLOUT_MARGIN_Z/);
+  assert.equal(cfg.hold, 'aside');
+  assert.equal(settings({ ROLLOUT_HOLD: 'halt' }).hold, 'halt');
+  assert.throws(() => settings({ ROLLOUT_HOLD: 'wait' }), /ROLLOUT_HOLD/);
 });
 
 test('z: how far apart two rates are; no visits is no answer, not zero', () => {
@@ -26,69 +30,77 @@ test('z: how far apart two rates are; no visits is no answer, not zero', () => {
   assert.equal(zScore(0, 1000, 0, 9000), 0);
 });
 
-test('the candidate is compared with the stable slot over the same window: pass, fail, inconclusive', () => {
-  const pass = analyse({ candidate: slot(1000, 20, 98), stable }, cfg);
-  assert.deepEqual([pass.outcome, pass.reason, decide(pass)], [OUTCOME.pass, 'not-worse', ACTION.promote]);
+test('the candidate is compared with the stable slot over the same window, and the answer is one of three', () => {
+  const good = analyse({ candidate: slot(1000, 20, 98), stable }, cfg);
+  assert.deepEqual([verdictOf(good), good.reason, decide(good)], [VERDICT.pass, 'not-worse', ACTION.promote]);
   const worse = analyse({ candidate: slot(1000, 200, 80), stable }, cfg);
-  assert.deepEqual([worse.outcome, worse.metric, worse.reason, decide(worse)], [OUTCOME.fail, 'technical', 'errors', ACTION.eject]);
+  assert.deepEqual([verdictOf(worse), worse.metric, worse.reason, decide(worse)], [VERDICT.fail, 'technical', 'errors', ACTION.eject]);
   const marginal = analyse({ candidate: slot(1000, 30, 97), stable }, cfg);
-  assert.deepEqual([marginal.outcome, marginal.reason], [OUTCOME.inconclusive, 'marginal']);
+  assert.deepEqual([verdictOf(marginal), marginal.reason], [VERDICT.unknown, 'marginal']);
   assert.ok(marginal.z.errors >= cfg.marginZ && marginal.z.errors < cfg.failZ);
 });
 
 test('not a fixed threshold: an error rate that would look terrible alone passes when the stable slot has it too', () => {
-  const both = analyse({ candidate: slot(1000, 120, 88), stable: slot(9000, 1080, 792) }, cfg);
-  assert.equal(both.outcome, OUTCOME.pass);
-  assert.equal(analyse({ candidate: slot(1000, 120, 88), stable: slot(9000, 1080, 792) }, cfg, 'rollout-absolute-threshold').outcome, OUTCOME.fail);
+  const both = { candidate: slot(1000, 120, 88), stable: slot(9000, 1080, 792) };
+  assert.equal(verdictOf(analyse(both, cfg)), VERDICT.pass);
+  assert.equal(verdictOf(analyse(both, cfg, 'rollout-absolute-threshold')), VERDICT.fail);
 });
 
-test('missing data never promotes: no slot, no visits, or too few', () => {
-  for (const data of [{ stable }, { candidate: slot(0, 0, 0), stable }, {}, undefined, { candidate: slot(1000, 20, 98) }]) {
+test('telemetry that is not there, or cannot be read, is unknown: it never promotes and it never blames', () => {
+  for (const data of [null, undefined, {}, { stable }, { candidate: slot(0, 0, 0), stable }, { candidate: slot(1000, 20, 98) }, { candidate: slot(199, 4, 20), stable }]) {
     const seen = analyse(data, cfg);
-    assert.deepEqual([seen.outcome, seen.reason], [OUTCOME.inconclusive, 'no-data'], JSON.stringify(data));
-    assert.notEqual(decide(seen, { extended: 0, limit: 2 }), ACTION.promote);
-    assert.notEqual(decide(seen, { extended: 2, limit: 2 }), ACTION.promote);
+    assert.equal(verdictOf(seen), VERDICT.unknown, JSON.stringify(data));
+    assert.equal(blames(seen), false, JSON.stringify(data));
+    for (const extended of [0, 1, 2, 3]) {
+      for (const hold of ['aside', 'halt']) assert.ok([ACTION.wait, ACTION.stop].includes(decide(seen, { extended, limit: 2, hold })), `${JSON.stringify(data)} after ${extended}`);
+    }
   }
-  assert.deepEqual(analyse({ stable }, cfg).slots, ['candidate']);
-  assert.deepEqual(analyse({ candidate: slot(1000, 20, 98) }, cfg).slots, ['stable']);
+  assert.deepEqual([analyse(null, cfg).reason, analyse({}, cfg).reason, analyse({ stable }, cfg).slots, analyse({ candidate: slot(1000, 20, 98) }, cfg).slots], ['unreadable', 'no-data', ['candidate'], ['stable']]);
   const thin = analyse({ candidate: slot(199, 4, 20), stable }, cfg);
-  assert.deepEqual([thin.outcome, thin.reason, thin.minimum], [OUTCOME.inconclusive, 'below-minimum', 200]);
-  assert.equal(analyse({ candidate: slot(200, 4, 20), stable }, cfg).outcome, OUTCOME.pass);
-  // A candidate with no visits and "no errors" is the case the rule exists for.
-  assert.equal(analyse({ candidate: slot(0, 0, 0), stable }, cfg, 'rollout-promote-on-no-data').outcome, OUTCOME.pass);
+  assert.deepEqual([thin.reason, thin.minimum], ['below-minimum', 200]);
+  assert.equal(verdictOf(analyse({ candidate: slot(200, 4, 20), stable }, cfg)), VERDICT.pass);
+  // The two mutations the cases must catch: no visits read as "no errors", and no answer read as the worst one.
+  assert.equal(verdictOf(analyse({ candidate: slot(0, 0, 0), stable }, cfg, 'rollout-promote-on-no-data')), VERDICT.pass);
+  assert.equal(verdictOf(analyse(null, cfg, 'rollout-fail-on-unknown')), VERDICT.fail);
 });
 
-test('inconclusive waits a bounded number of times, then a person is asked; it never ejects', () => {
+test('unknown waits a bounded number of times and then stops for the platform; a provider that cannot be read is not waited on', () => {
   const thin = analyse({ candidate: slot(50, 1, 5), stable }, cfg);
   assert.equal(decide(thin, { extended: 0, limit: 2 }), ACTION.wait);
   assert.equal(decide(thin, { extended: 1, limit: 2 }), ACTION.wait);
-  assert.equal(decide(thin, { extended: 2, limit: 2 }), ACTION.hold);
-  assert.equal(decide(thin, { extended: 0, limit: 0 }), ACTION.hold);
+  assert.equal(decide(thin, { extended: 2, limit: 2 }), ACTION.stop);
+  assert.equal(decide(thin, { extended: 0, limit: 0 }), ACTION.stop);
+  assert.equal(decide(analyse(null, cfg), { extended: 0, limit: 2 }), ACTION.stop);
+  // An answer of no shape anybody knows is unknown as well.
+  for (const odd of [undefined, {}, { verdict: 'a-new-word' }, { ok: false }]) assert.equal(decide(odd, { extended: 5, limit: 2 }), ACTION.stop, JSON.stringify(odd));
 });
 
-test('the business metric alone holds for a person: it does not roll back and eject on its own', () => {
+test('a fail on the business metric alone sets the one change aside; asked to, it halts instead; it is never the error-rate verdict', () => {
   const dull = analyse({ candidate: slot(1000, 20, 49), stable }, cfg);
-  assert.deepEqual([dull.outcome, dull.metric, dull.reason], [OUTCOME.fail, 'business', 'adoptions']);
-  assert.equal(decide(dull, { extended: 0, limit: 2 }), ACTION.hold);
-  assert.equal(decide(dull, {}, 'rollout-eject-on-business'), ACTION.eject);
+  assert.deepEqual([verdictOf(dull), dull.metric, dull.reason, blames(dull)], [VERDICT.fail, 'business', 'adoptions', true]);
+  assert.equal(decide(dull, { extended: 0, limit: 2 }), ACTION.aside);
+  assert.equal(decide(dull, { extended: 0, limit: 2, hold: 'aside' }), ACTION.aside);
+  assert.equal(decide(dull, { extended: 0, limit: 2, hold: 'halt' }), ACTION.halt);
   // Better on the business metric is not a finding, and worse on both is the technical verdict.
-  assert.equal(analyse({ candidate: slot(1000, 20, 200), stable }, cfg).outcome, OUTCOME.pass);
-  assert.equal(analyse({ candidate: slot(1000, 200, 20), stable }, cfg).metric, 'technical');
+  assert.equal(verdictOf(analyse({ candidate: slot(1000, 20, 200), stable }, cfg)), VERDICT.pass);
+  const both = analyse({ candidate: slot(1000, 200, 20), stable }, cfg);
+  assert.deepEqual([both.metric, decide(both, { hold: 'halt' })], ['technical', ACTION.eject]);
 });
 
 test('verification traffic is reported apart and is not in the rates; counted in, it changes the verdict', () => {
   const data = { candidate: slot(900, 18, 88, 400), stable: slot(8100, 162, 794) };
   const apart = analyse(data, cfg);
-  assert.deepEqual([apart.outcome, apart.candidate.visits, apart.candidate.synthetic_visits], [OUTCOME.pass, 900, 400]);
+  assert.deepEqual([verdictOf(apart), apart.candidate.visits, apart.candidate.synthetic_visits], [VERDICT.pass, 900, 400]);
   const counted = analyse(data, cfg, 'rollout-count-probes');
-  assert.deepEqual([counted.outcome, counted.metric, counted.candidate.visits], [OUTCOME.fail, 'business', 1300]);
+  assert.deepEqual([verdictOf(counted), counted.metric, counted.candidate.visits], [VERDICT.fail, 'business', 1300]);
 });
 
 test('what is said and what is logged can be checked by hand', () => {
   const worse = analyse({ candidate: slot(1000, 200, 80), stable }, cfg);
   assert.match(describe(worse), /20\.0% against 2\.0% for the stable slot over the same minutes/);
   assert.match(describe(analyse({ stable }, cfg)), /no visits were recorded for candidate.*missing data is not a pass/);
-  assert.deepEqual(summary(10, worse), { weight: 10, outcome: 'fail', reason: 'errors', metric: 'technical', z: worse.z, candidate: { visits: 1000, errors: 200, adoptions: 80, synthetic_visits: 0 }, stable: { visits: 9000, errors: 180, adoptions: 882 } });
+  assert.match(describe(analyse(null, cfg)), /could not be read/);
+  assert.deepEqual(summary(10, worse), { weight: 10, verdict: 'fail', reason: 'errors', metric: 'technical', z: worse.z, candidate: { visits: 1000, errors: 200, adoptions: 80, synthetic_visits: 0 }, stable: { visits: 9000, errors: 180, adoptions: 882 } });
 });
 
 // ---- the stand-in production (queue/production-fake.mjs)

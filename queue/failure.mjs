@@ -20,6 +20,33 @@
 
 export const CLASS = Object.freeze({ change: 'change', infra: 'infra' });
 
+// THREE VALUES, AND ONLY ONE OF THEM BLAMES. Every answer the driver judges (a head's checks, the
+// risk rule, a staging run, a production run, what a branch carries) is one of:
+//
+//   pass      it is as it should be
+//   fail      the thing asked about said no, or is wrong, and that was read: a verdict
+//   unknown   nobody could say: the question was not answered, or the answer has no shape the
+//             driver knows
+//
+// Only `fail` may cost a change anything. `unknown` is the platform's, whatever produced it.
+// Driver.eject refuses a blaming reason that does not come with a `fail` answer, and
+// test/queue-blame.test.mjs lists every place the driver ejects and fails when one appears
+// that is not on the list.
+export const VERDICT = Object.freeze({ pass: 'pass', fail: 'fail', unknown: 'unknown' });
+
+export function verdictOf(answer) {
+  if (!answer || typeof answer !== 'object') return VERDICT.unknown;
+  if (answer.verdict !== undefined) return VERDICT[answer.verdict] || VERDICT.unknown;
+  if (answer.unknown) return VERDICT.unknown;
+  if (answer.ok === true) return VERDICT.pass;
+  if (answer.ok === false && answer.class === CLASS.change) return VERDICT.fail;
+  return VERDICT.unknown;
+}
+export const pass = (fields = {}) => ({ ...fields, verdict: VERDICT.pass });
+export const fail = (fields = {}) => ({ ...fields, verdict: VERDICT.fail });
+export const unknown = (fields = {}) => ({ ...fields, verdict: VERDICT.unknown });
+export const blames = (answer) => verdictOf(answer) === VERDICT.fail;
+
 // Every way the platform fails that the driver knows by name. `again`: may the same step be
 // tried again in the same run? Only where trying again cannot act twice.
 export const INFRA = Object.freeze({
@@ -27,14 +54,20 @@ export const INFRA = Object.freeze({
   'dispatch-refused': { again: true, what: 'a workflow could not be started; nothing was started' },
   'run-not-started': { again: false, what: 'a workflow was started and no run of it appeared in time; it may still appear' },
   'run-timeout': { again: false, what: 'a run did not finish in time: a status that never arrives' },
-  'runner-lost': { again: true, what: 'a run ended before a gate gave a verdict' },
+  // suspect: a run existed on the group's own commit and gave no verdict, so what the group holds could
+  // be what ended it. Only such a failure starts the attribution of section 13 (a control, then halves).
+  'runner-lost': { again: true, suspect: true, what: 'a run ended before a gate gave a verdict' },
+  'rule-unavailable': { again: false, what: 'the risk rule could not be run, so nobody can say who has approved' },
   'deploy-incomplete': { again: false, what: 'a deploy ended before its verification gave a verdict' },
   'deploy-unconfirmed': { again: false, what: 'a deploy reported success and production does not serve the commit' },
   'observation-unavailable': { again: false, what: 'what production serves could not be read' },
   'status-missing': { again: false, what: 'a required check has not reported on a queued head for longer than the limit' },
-  // A rollout judged on telemetry (queue/rollout.mjs).
-  'telemetry-unavailable': { again: false, what: 'the telemetry provider could not be read, so the candidate could not be judged' },
-  'marker-missing': { again: false, what: 'no deployment marker names the candidate, so there is no window to judge' },
+  // A rollout judged on telemetry (queue/rollout.mjs). Each is an answer that is `unknown`: nothing is
+  // promoted on it and nobody is blamed for it. `rollout`: only a production that can hold two builds has
+  // these, which today is the stand-in's; the real adapter cannot meet them.
+  'telemetry-unavailable': { rollout: true, again: true, what: 'the telemetry provider could not be read, so the candidate could not be judged' },
+  'telemetry-inconclusive': { rollout: true, again: false, what: 'the telemetry provider answered, and there was not enough to say whether the candidate is worse' },
+  'marker-missing': { rollout: true, again: false, what: 'no deployment marker names the candidate, so there is no window to judge' },
   unclassified: { again: false, what: 'a failure nobody classified' },
 });
 
@@ -42,7 +75,7 @@ export class InfraError extends Error {
   constructor(what, detail, { where = '', run = null } = {}) {
     super(`${what}: ${detail}`);
     if (!INFRA[what]) throw new Error(`unknown infra failure: ${what}`);
-    Object.assign(this, { class: CLASS.infra, what, detail, where, run, again: INFRA[what].again });
+    Object.assign(this, { class: CLASS.infra, what, detail, where, run, again: INFRA[what].again, suspect: Boolean(INFRA[what].suspect) });
   }
 }
 
@@ -75,8 +108,12 @@ const failedStep = (job) => (job?.steps || []).find((step) => step.conclusion ==
 export function classifyStaging({ run, jobs = [], verdict, names }) {
   const id = run.id;
   if (run.conclusion === 'timed-out') return { ok: false, class: CLASS.infra, what: 'run-timeout', run: id, detail: `staging run ${id} did not finish in time and was cancelled` };
-  if (verdict && verdict.verdict !== 'PASS') return { ok: false, class: CLASS.change, stage: verdict.stage || 'unknown', run: id };
-  if (!verdict) return { ok: false, class: CLASS.infra, what: 'runner-lost', run: id, detail: `staging run ${id} ended (${run.conclusion}) before the gate gave a verdict` };
+  // A verdict is a report that says FAIL and names the stage that failed. A report that says anything
+  // else (nothing; `no-verdict`, which queue/verdict.mjs writes when the gate printed no result; a word
+  // this file does not know) is a gate that did not finish, and that is not a verdict.
+  const staged = typeof verdict?.stage === 'string' && verdict.stage !== '' && verdict.stage !== 'no-verdict';
+  if (verdict?.verdict === 'FAIL' && staged) return { ok: false, class: CLASS.change, stage: verdict.stage, run: id };
+  if (verdict?.verdict !== 'PASS') return { ok: false, class: CLASS.infra, what: 'runner-lost', run: id, detail: `staging run ${id} ended (${run.conclusion}) before the gate gave a verdict` };
   if (run.conclusion === 'success') return { ok: true, run: id };
   const selftest = jobs.find((job) => job.name === names.selftestJob);
   const failed = failedStep(selftest);
@@ -84,18 +121,55 @@ export function classifyStaging({ run, jobs = [], verdict, names }) {
   return { ok: false, class: CLASS.infra, what: 'runner-lost', run: id, detail: `staging run ${id} ended (${run.conclusion}) with the gate passed and no verdict from the selftest` };
 }
 
-// A production run (the public site's, or the lab lane's mock). A verdict is one of the
-// verification steps failing: production was asked and said no. A run that failed anywhere
-// else (the build refused, the deploy step, an install, a lost runner) did not verify
-// anything, and production may or may not hold the commit.
-export function classifyDeploy({ run, jobs = [], names }) {
+// A production run (the public site's, or the lab lane's mock). Production says no in one of three steps.
+//
+//   the first asks what production serves, and wants this commit from this run and attempt. It can fail
+//   because the build is wrong, because the deploy never took, or because nobody answered. Those are
+//   three different things and one step conclusion, so the step writes down what it was answered
+//   (`served.json`: want and served, each "sha run attempt") and the report is what is read here:
+//     this run and attempt, another commit    the build this run deployed says it is another commit: a verdict
+//     another run or attempt                  production still serves an earlier deploy: `deploy-unconfirmed`
+//     unreadable                              nobody answered: `observation-unavailable`
+//     no report                               the step said nothing that can be read: `deploy-incomplete`
+//   the other two are the commit's own smoke test and its e2e tests against production. Their failing is
+//   taken as a verdict, as it always was.
+//
+// A run that failed anywhere else (the build refused, the deploy step, an install, a lost runner) verified
+// nothing, and production may or may not hold the commit.
+export function classifyDeploy({ run, jobs = [], names, report = null }) {
   const id = run.id;
   if (run.conclusion === 'success') return { ok: true, run: id };
   if (run.conclusion === 'timed-out') return { ok: false, class: CLASS.infra, what: 'run-timeout', run: id, detail: `deploy run ${id} did not finish in time and was cancelled` };
   const verify = jobs.find((job) => job.name === names.verifyJob);
   const failed = failedStep(verify);
-  if (verify?.conclusion === 'failure' && failed && names.verdictSteps.includes(failed.name)) return { ok: false, class: CLASS.change, stage: 'production', run: id, step: failed.name };
-  return { ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, detail: `deploy run ${id} ended (${run.conclusion}) before its verification gave a verdict` };
+  const incomplete = (why) => ({ ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, detail: `deploy run ${id} ended (${run.conclusion}) ${why}` });
+  if (verify?.conclusion !== 'failure' || !failed || !names.verdictSteps.includes(failed.name)) return incomplete('before its verification gave a verdict');
+  if (failed.name !== names.servedStep) return { ok: false, class: CLASS.change, stage: 'production', run: id, step: failed.name };
+  const [want, served] = [report?.want, report?.served].map((text) => (typeof text === 'string' ? text.trim().split(/\s+/) : null));
+  if (!want || want.length !== 3 || !served) return incomplete('asking what production serves, and left no report of the answer');
+  if (served[0] === 'unreadable') return { ok: false, class: CLASS.infra, what: 'observation-unavailable', run: id, detail: `deploy run ${id} could not read what production serves` };
+  if (served.length !== 3) return incomplete(`asking what production serves, and was answered "${report.served}"`);
+  if (served[1] !== want[1] || served[2] !== want[2]) return { ok: false, class: CLASS.infra, what: 'deploy-unconfirmed', run: id, detail: `deploy run ${id} finished deploying and production serves run ${served[1]}, attempt ${served[2]}: an earlier deploy` };
+  if (served[0] !== want[0]) return { ok: false, class: CLASS.change, stage: 'production', run: id, step: failed.name, served: served[0] };
+  return incomplete('saying production serves the commit, and failed all the same');
+}
+
+// One check run on a commit, as GitHub records it, in the three words the driver reads. `failure` is the
+// only conclusion that is a verdict. A check that was cancelled, timed out, went stale, never started or
+// concluded in a word this file does not know has not said anything about the commit: it has not reported.
+export function checkWord(run) {
+  if (run?.status !== 'completed') return 'pending';
+  if (['success', 'skipped', 'neutral'].includes(run.conclusion)) return 'success';
+  if (run.conclusion === 'failure') return 'failure';
+  return 'pending';
+}
+
+// The risk rule's answer, from how gates/risk.mjs exited: 0 enough people have approved, 1 not enough,
+// anything else "could not be computed", which is nobody's no.
+export function readRisk({ status, stdout = '', stderr = '' }) {
+  if (status === 0) return { ok: true, text: stdout.trim() };
+  if (status === 1) return { ok: false, class: CLASS.change, text: stdout.trim() };
+  return { ok: false, unknown: true, text: `risk: could not be computed (exit ${status})\n${stderr.trim()}`.trim() };
 }
 
 // A failed `gh` call. A server error, or no answer at all, is the platform. A 4xx is an
