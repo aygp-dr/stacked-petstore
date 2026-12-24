@@ -68,6 +68,8 @@ export const INFRA = Object.freeze({
   'telemetry-unavailable': { rollout: true, again: true, what: 'the telemetry provider could not be read, so the candidate could not be judged' },
   'telemetry-inconclusive': { rollout: true, again: false, what: 'the telemetry provider answered, and there was not enough to say whether the candidate is worse' },
   'marker-missing': { rollout: true, again: false, what: 'no deployment marker names the candidate, so there is no window to judge' },
+  'rollout-timeout': { rollout: true, again: false, what: 'a rollout took longer than it may; traffic was put back' },
+  'run-cancelled': { rollout: true, again: false, what: 'the run was told to stop in the middle of a rollout; traffic was put back' },
   unclassified: { again: false, what: 'a failure nobody classified' },
 });
 

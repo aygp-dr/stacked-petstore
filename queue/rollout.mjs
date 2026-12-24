@@ -17,12 +17,19 @@
 //             per visit) traffic goes back and the change is SET ASIDE for a person: out of the
 //             queue under its own label, and the queue goes on. (ROLLOUT_HOLD=halt stops the
 //             queue instead, with the change still in it.)
-//   unknown   nobody could say: the provider could not be read, it has no visits for a slot,
-//             too few, or a difference between "not worse" and "worse". More minutes may
-//             settle all but the first, so the step is given its minutes again a bounded
-//             number of times. Still unknown: nothing is promoted and nobody is blamed. That
-//             is the platform's (the infra class): traffic goes back, the run ends, the
-//             change keeps its label and its place.
+//   unknown   nobody could say: the provider could not be read; its answer is not counts
+//             anybody can use (a field missing, a number that is not a whole number of visits);
+//             it has no visits for a slot, or too few; the stable slot is itself unhealthy, so
+//             there is nothing sound to compare with; or the difference is between "not worse"
+//             and "worse". More minutes may settle all but the first, so the step is given its
+//             minutes again a bounded number of times. Still unknown: nothing is promoted and
+//             nobody is blamed. That is the platform's (the infra class): traffic goes back,
+//             the run ends, the change keeps its label and its place.
+//
+// AN ANSWER IS READ BEFORE IT IS BELIEVED. A count that is missing is not zero. Each slot's
+// visits, errors and adoptions must be whole numbers, none negative, errors and adoptions no
+// more than visits; anything else, on either slot, is unknown. analyse() gives one of the
+// three values for ANY input and never throws: the driver has traffic split while it asks.
 //
 // MISSING DATA NEVER PROMOTES, AND NEVER BLAMES. No visits recorded for the candidate is not
 // "no errors", and it is not "errors" either.
@@ -52,6 +59,13 @@ const whole = (name, text, fallback, least = 0) => {
   return value;
 };
 
+const share = (name, text, fallback) => {
+  if (text === undefined || text === '') return fallback;
+  const value = Number(text);
+  if (!(value >= 0 && value <= 1)) throw new Error(`${name} must be a share from 0 to 1, got ${JSON.stringify(text)}`);
+  return value;
+};
+
 // "10:10,50:10": to 10% of traffic for ten minutes, then to 50% for ten. Promotion (all of
 // it) follows the last step. Weights rise, and stay below 100: a step at 100 would be a
 // promotion nobody analysed afterwards.
@@ -71,6 +85,9 @@ export function settings(env = {}) {
   const failZ = Number(env.ROLLOUT_FAIL_Z ?? 3);
   const marginZ = Number(env.ROLLOUT_MARGIN_Z ?? 2);
   if (!(failZ > 0) || !(marginZ > 0) || marginZ > failZ) throw new Error(`ROLLOUT_MARGIN_Z (${marginZ}) and ROLLOUT_FAIL_Z (${failZ}) must be positive, the margin not above the failure`);
+  // The business metric has a threshold of its own: it is a different question, asked of a noisier number.
+  const businessZ = Number(env.ROLLOUT_BUSINESS_Z ?? 3);
+  if (!(businessZ > 0)) throw new Error(`ROLLOUT_BUSINESS_Z must be positive, got ${JSON.stringify(env.ROLLOUT_BUSINESS_Z)}`);
   const hold = env.ROLLOUT_HOLD || 'aside';
   if (!['aside', 'halt'].includes(hold)) throw new Error(`ROLLOUT_HOLD must be aside or halt, got ${JSON.stringify(hold)}`);
   return {
@@ -81,11 +98,20 @@ export function settings(env = {}) {
     minSample: whole('ROLLOUT_MIN_SAMPLE', env.ROLLOUT_MIN_SAMPLE, 200, 1),
     // How many times a step that is inconclusive is given its minutes again before a person is asked.
     extends: whole('ROLLOUT_EXTENDS', env.ROLLOUT_EXTENDS, 2),
+    // An absolute floor under a comparison that is otherwise only relative: with the stable slot answering
+    // more than this share of its visits with an error, it is no measure of anything, and the answer is unknown.
+    stableCeiling: share('ROLLOUT_STABLE_CEILING', env.ROLLOUT_STABLE_CEILING, 0.25),
+    // How much higher the candidate's error rate must be, in absolute terms, to be a fail at all: with enough
+    // visits any difference is "significant", and a hundredth of a percent is not a reason to eject a change.
+    minEffect: share('ROLLOUT_MIN_EFFECT', env.ROLLOUT_MIN_EFFECT, 0.005),
+    // The longest a rollout may take by the driver's clock, from placing the candidate to its last answer.
+    maxMinutes: whole('ROLLOUT_MAX_MINUTES', env.ROLLOUT_MAX_MINUTES, 120, 1),
     // What a verdict on the business metric alone does: `aside` sets the one change aside and the queue
     // goes on; `halt` stops the queue with the change still in it. docs/rollout-model.md has the cost of each.
     hold,
     failZ,
     marginZ,
+    businessZ,
   };
 }
 
@@ -100,45 +126,88 @@ export function zScore(x1, n1, x2, n2) {
   return (x1 / n1 - x2 / n2) / error;
 }
 
-const organic = (slot) => ({ visits: slot?.visits ?? 0, errors: slot?.errors ?? 0, adoptions: slot?.adoptions ?? 0 });
 const rate = (part, all) => (all > 0 ? Number((part / all).toFixed(4)) : null);
+const FIELDS = ['visits', 'errors', 'adoptions'];
+const count = (value) => Number.isInteger(value) && value >= 0;
+
+// What is wrong with one slot's answer, in words, or '' if it can be used. A slot that is absent is not
+// wrong: it has no data, which is its own answer.
+export function malformed(slot) {
+  if (slot === undefined || slot === null) return '';
+  if (typeof slot !== 'object' || Array.isArray(slot)) return 'is not a set of counts';
+  for (const field of FIELDS) {
+    if (!(field in slot)) return `has no ${field}`;
+    if (!count(slot[field])) return `has ${field} ${JSON.stringify(typeof slot[field] === 'number' ? String(slot[field]) : slot[field])}, which is not a whole number of visits`;
+  }
+  if (slot.errors > slot.visits) return `has more errors (${slot.errors}) than visits (${slot.visits})`;
+  if (slot.adoptions > slot.visits) return `has more adoption requests (${slot.adoptions}) than visits (${slot.visits})`;
+  if (slot.synthetic !== undefined && (slot.synthetic === null || typeof slot.synthetic !== 'object' || !count(slot.synthetic.visits) || !count(slot.synthetic.errors) || slot.synthetic.errors > slot.synthetic.visits)) return 'has verification counts that are not whole numbers of requests';
+  return '';
+}
+
+const read = (slot) => ({ visits: slot.visits, errors: slot.errors, adoptions: slot.adoptions });
+const NOTHING = { visits: 0, errors: 0, adoptions: 0 };
 
 // The candidate against the stable slot over the same window, as one answer: pass, fail or unknown.
 // `data` is { candidate, stable }, each { visits, errors, adoptions, synthetic: { visits, errors } } or
-// absent; or null when the provider could not be read at all.
+// absent; or null when the provider could not be read at all. Whatever it is handed, it answers.
 //
 // `planted` is for queue/selftest.mjs only: the mutations of this function that the cases must catch.
 export function analyse(data, cfg, planted = '') {
-  const candidate = organic(data?.candidate);
-  const stable = organic(data?.stable);
+  try { return judge(data, cfg, planted); } catch (error) {
+    // Nothing above should throw. If something does, that is one more way of not knowing.
+    return unknown({ reason: 'malformed', why: `the analysis could not read the answer (${error.message})`, candidate: { ...NOTHING, error_rate: null, adoption_rate: null, synthetic_visits: 0 }, stable: { ...NOTHING, error_rate: null, adoption_rate: null } });
+  }
+}
+
+function judge(data, cfg, planted) {
+  const blank = { candidate: { ...NOTHING, error_rate: null, adoption_rate: null, synthetic_visits: 0 }, stable: { ...NOTHING, error_rate: null, adoption_rate: null } };
+  // Planted: no answer is read as the worst answer about the change.
+  const none = (fields, seen = blank) => (planted === 'rollout-fail-on-unknown' ? fail({ ...fields, metric: 'technical', ...seen }) : unknown({ ...fields, ...seen }));
+  if (data === null || data === undefined) return none({ reason: 'unreadable' });
+  if (typeof data !== 'object' || Array.isArray(data)) return none({ reason: 'malformed', why: 'the provider\'s answer is not a set of slots' });
+  // Read before believed. Planted: a missing or impossible count is taken as zero, as it once was.
+  if (planted !== 'rollout-trust-counts') {
+    for (const slot of ['candidate', 'stable']) {
+      const wrong = malformed(data[slot]);
+      if (wrong) return none({ reason: 'malformed', slot, why: `the answer for the ${slot} slot ${wrong}` });
+    }
+  }
+  const lenient = (slot) => ({ visits: slot?.visits ?? 0, errors: slot?.errors ?? 0, adoptions: slot?.adoptions ?? 0 });
+  const candidate = data.candidate ? (planted === 'rollout-trust-counts' ? lenient(data.candidate) : read(data.candidate)) : { ...NOTHING };
+  const stable = data.stable ? (planted === 'rollout-trust-counts' ? lenient(data.stable) : read(data.stable)) : { ...NOTHING };
   if (planted === 'rollout-count-probes') {
     // Planted: the pipeline's own probes are counted as visitors.
-    candidate.visits += data?.candidate?.synthetic?.visits ?? 0;
-    candidate.errors += data?.candidate?.synthetic?.errors ?? 0;
+    candidate.visits += data.candidate?.synthetic?.visits ?? 0;
+    candidate.errors += data.candidate?.synthetic?.errors ?? 0;
   }
   const seen = {
-    candidate: { ...candidate, error_rate: rate(candidate.errors, candidate.visits), adoption_rate: rate(candidate.adoptions, candidate.visits), synthetic_visits: data?.candidate?.synthetic?.visits ?? 0 },
+    candidate: { ...candidate, error_rate: rate(candidate.errors, candidate.visits), adoption_rate: rate(candidate.adoptions, candidate.visits), synthetic_visits: data.candidate?.synthetic?.visits ?? 0 },
     stable: { ...stable, error_rate: rate(stable.errors, stable.visits), adoption_rate: rate(stable.adoptions, stable.visits) },
   };
-  // Planted: no answer is read as the worst answer about the change.
-  const none = (fields) => (planted === 'rollout-fail-on-unknown' ? fail({ ...fields, metric: 'technical', ...seen }) : unknown({ ...fields, ...seen }));
-  if (data === null || data === undefined) return none({ reason: 'unreadable' });
-  const empty = ['candidate', 'stable'].filter((slot) => !data[slot] || seen[slot].visits === 0);
+  const empty = ['candidate', 'stable'].filter((slot) => !data[slot] || !(seen[slot].visits > 0));
   if (empty.length) {
     // Planted: a candidate nobody has visits for has no errors, so it passes.
     if (planted === 'rollout-promote-on-no-data') return pass({ reason: 'no-data', ...seen });
-    return none({ reason: 'no-data', slots: empty });
+    return none({ reason: 'no-data', slots: empty }, seen);
   }
-  if (Math.min(candidate.visits, stable.visits) < cfg.minSample) return none({ reason: 'below-minimum', minimum: cfg.minSample });
+  if (Math.min(candidate.visits, stable.visits) < cfg.minSample) return none({ reason: 'below-minimum', minimum: cfg.minSample }, seen);
+  // The floor. A stable slot that is itself failing is no measure: against it a broken candidate looks
+  // fine, and a fine one looks no better. Planted: the comparison is trusted whatever the stable slot does.
+  if (planted !== 'rollout-no-floor' && stable.errors / stable.visits > cfg.stableCeiling) return none({ reason: 'stable-unhealthy', ceiling: cfg.stableCeiling }, seen);
   const errors = planted === 'rollout-absolute-threshold'
     // Planted: the candidate against a fixed error rate instead of against the stable slot now.
     ? (seen.candidate.error_rate > 0.05 ? cfg.failZ : 0)
     : zScore(candidate.errors, candidate.visits, stable.errors, stable.visits);
+  if (!Number.isFinite(errors)) return none({ reason: 'malformed', why: 'the two error rates could not be compared' }, seen);
   const z = { errors: Number(errors.toFixed(2)) };
-  if (errors >= cfg.failZ) return fail({ reason: 'errors', metric: 'technical', z, ...seen });
-  if (errors >= cfg.marginZ) return unknown({ reason: 'marginal', metric: 'technical', z, ...seen });
-  z.adoptions = Number(zScore(candidate.adoptions, candidate.visits, stable.adoptions, stable.visits).toFixed(2));
-  if (z.adoptions <= -cfg.failZ) return fail({ reason: 'adoptions', metric: 'business', z, ...seen });
+  const higher = candidate.errors / candidate.visits - stable.errors / stable.visits;
+  if (errors >= cfg.failZ && (higher >= cfg.minEffect || planted === 'rollout-absolute-threshold')) return fail({ reason: 'errors', metric: 'technical', z, ...seen });
+  if (errors >= cfg.marginZ && higher >= cfg.minEffect) return unknown({ reason: 'marginal', metric: 'technical', z, ...seen });
+  const adoptions = zScore(candidate.adoptions, candidate.visits, stable.adoptions, stable.visits);
+  if (!Number.isFinite(adoptions)) return none({ reason: 'malformed', why: 'the two adoption rates could not be compared' }, seen);
+  z.adoptions = Number(adoptions.toFixed(2));
+  if (adoptions <= -cfg.businessZ) return fail({ reason: 'adoptions', metric: 'business', z, ...seen });
   return pass({ reason: 'not-worse', z, ...seen });
 }
 
@@ -163,6 +232,8 @@ export function describe(analysis) {
   const counts = `candidate ${candidate.visits} visits, stable ${stable.visits}`;
   switch (analysis.reason) {
     case 'unreadable': return 'the telemetry provider could not be read, so nothing can be said about the candidate';
+    case 'malformed': return `${analysis.why || 'the provider\'s answer cannot be used'}; a count that is missing or impossible is not zero`;
+    case 'stable-unhealthy': return `the stable slot is itself answering ${pct(stable.error_rate)} of its visits with an error (the ceiling is ${pct(analysis.ceiling)}), so there is nothing sound to compare the candidate's ${pct(candidate.error_rate)} with`;
     case 'no-data': return `no visits were recorded for ${(analysis.slots || []).join(' and ') || 'a slot'} in the window (${counts}); missing data is not a pass`;
     case 'below-minimum': return `too few visits to say (${counts}; each slot needs ${analysis.minimum})`;
     case 'marginal': return `the candidate's error rate is ${pct(candidate.error_rate)} against ${pct(stable.error_rate)} for the stable slot over the same minutes (z ${z.errors}): more than chance would explain easily, less than a verdict`;

@@ -97,7 +97,7 @@ export class FakeForge {
     this.productions = Object.fromEntries(Object.keys(LANES).map((name) => [name, new Production({ traits: (sha) => this.traits(sha) })]));   // one production per lane
     this.failRollback = false;
     this.dropStatus = '';
-    this.hooks = {};                 // onValidate, onDeploy, onPromote: plant something while the driver waits
+    this.hooks = {};                 // onValidate, onDeploy, onPromote, onBake: plant something while the driver waits
     this.unattested = [];            // planted: what GitHub's record of the staging run would contradict
     this.planted = [];               // planted: statuses something other than the queue set
     this.infra = [];                 // planted: the platform failing (plant()), each used up as it fires
@@ -192,7 +192,9 @@ export class FakeForge {
   //            `mode`: only a group's deploy, or only a rollback
   //   productionServing           what production serves cannot be read
   //   candidate, markers, probe, weight, telemetry, promote, slots, abandon
-  //                               a rollout's own calls (below): each is answered with HTTP 502, telemetry with 503
+  //                               a rollout's own calls (below): each is answered with HTTP 502, telemetry with 503.
+  //                               `applied: true` on one that changes something (candidate, weight, promote,
+  //                               abandon): the change is made and the answer is the failure
   plant(op, { what = 'forge-unavailable', times, after = 0, when = null, ...rest } = {}) {
     this.infra.push({ op, what, times: times ?? (when ? Infinity : 1), after, when, ...rest });
   }
@@ -332,7 +334,9 @@ export class FakeForge {
       const numbers = (prefix) => files.filter((name) => name.startsWith(prefix)).map((name) => Number(this.show(sha, name)));
       const errors = numbers('plant/errors-');
       const adoptions = numbers('plant/adoptions-');
-      const migrations = files.filter((name) => name.startsWith('plant/migration-')).map((name) => ({ id: name.slice('plant/migration-'.length), ...JSON.parse(this.show(sha, name)) }));
+      // A declaration that cannot be read says nothing about a down: it is taken to have none.
+      const declared = (name) => { try { return JSON.parse(this.show(sha, name)).kind; } catch { return ''; } };
+      const migrations = files.filter((name) => name.startsWith('plant/migration-')).map((name) => ({ id: name.slice('plant/migration-'.length), kind: declared(name) === 'expand' ? 'expand' : 'contract' }));
       this.traitsOf.set(sha, { ...(errors.length ? { errors: Math.max(...errors) } : {}), ...(adoptions.length ? { adoptions: Math.min(...adoptions) } : {}), migrations });
     }
     return this.traitsOf.get(sha);
@@ -538,82 +542,100 @@ export class FakeForge {
 
   step(op, lane, fields = {}) { this.calls.rollout.push({ op, lane: lane.name, ...fields }); }
 
-  // One of the rollout's calls, in the callee's terms: HTTP 502 (503 from the telemetry provider) if one is planted.
-  rawCall(op, lane) {
-    if (!this.due(op)) return;
-    this.step(op, lane, { failed: true });
+  // One of the rollout's calls, in the callee's terms: HTTP 502 (503 from the telemetry provider) if one is
+  // planted. With `applied`, the call does its work first and the failure is its answer: work() is run, then it throws.
+  rawCall(op, lane, work = () => undefined) {
+    const fault = this.due(op);
+    if (!fault) return work();
+    if (fault.applied) work();
+    this.step(op, lane, { failed: true, ...(fault.applied ? { applied: true } : {}) });
     throw new Http(op === 'telemetry' ? 503 : 502, WORDS[op === 'telemetry' ? 503 : 502]);
   }
 
   // The validated build into the candidate slot, taking no traffic. As for a deploy: only the build a staging
   // run of this lane validated. Its migrations are applied, and a marker carrying the commit is written.
   rawCandidate({ sha, run, attempt, digest, lane = this.lane }) {
-    this.rawCall('candidate', lane);
-    const production = this.productions[lane.name];
-    const id = `candidate-${++this.runs}`;
-    const built = this.validated.get(run);
-    if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt || built.lane !== lane.name) {
-      this.step('candidate', lane, { sha, ok: false, why: 'not the validated build' });
-      throw new Http(422, `candidate deployment ${id} refused ${sha}: not the validated build`);
-    }
-    const { migrations } = production.place(sha);
-    this.step('candidate', lane, { sha, ok: true, run: id, migrations });
-    return { id, migrations };
+    return this.rawCall('candidate', lane, () => {
+      const production = this.productions[lane.name];
+      const id = `candidate-${++this.runs}`;
+      const built = this.validated.get(run);
+      if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt || built.lane !== lane.name) {
+        this.step('candidate', lane, { sha, ok: false, why: 'not the validated build' });
+        throw new Http(422, `candidate deployment ${id} refused ${sha}: not the validated build`);
+      }
+      const { migrations } = production.place(sha, id);
+      this.step('candidate', lane, { sha, ok: true, run: id, migrations });
+      return { id, migrations };
+    });
   }
 
-  rawMarkers(lane = this.lane) { this.rawCall('markers', lane); return this.productions[lane.name].markers.map((marker) => ({ ...marker })); }
+  rawMarkers(lane = this.lane) { return this.rawCall('markers', lane, () => this.productions[lane.name].markers.map((marker) => ({ ...marker }))); }
 
-  // Verification traffic to the candidate, labelled as such. `serves`: the commit the candidate answers with.
+  // Verification traffic to the candidate, labelled as such. What comes back is who answered: the commit
+  // it serves and the run that put it there; or nobody; or the stable slot.
   rawProbe({ sha, lane = this.lane }) {
-    this.rawCall('probe', lane);
-    const production = this.productions[lane.name];
-    const sent = production.probe();
-    const serves = this.fault(sha) === 'wrong-sha' ? `0000000-not-${sha}` : production.candidate;
-    this.step('probe', lane, { sha, serves, ...sent });
-    return { serves, ...sent };
+    return this.rawCall('probe', lane, () => {
+      const sent = this.productions[lane.name].probe();
+      if (sent.serves === sha && this.fault(sha) === 'wrong-sha') sent.serves = `0000000-not-${sha}`;
+      this.step('probe', lane, { sha, ...sent });
+      return sent;
+    });
   }
 
-  rawWeight({ to, lane = this.lane }) { this.rawCall('weight', lane); this.productions[lane.name].weight = to; this.step('weight', lane, { to }); }
+  rawWeight({ to, lane = this.lane }) { return this.rawCall('weight', lane, () => { this.productions[lane.name].weight = to; this.step('weight', lane, { to }); }); }
 
   // What the telemetry provider has for each slot since a minute. Unreadable (plant('telemetry')) is the
-  // provider failing, and is not the same as its answering with nothing for a slot (rig.missing).
+  // provider failing, and is not the same as its answering with nothing for a slot (rig.missing), or with
+  // something that is not counts (rig.corrupt).
   rawTelemetry({ since, lane = this.lane }) {
-    this.rawCall('telemetry', lane);
-    this.step('telemetry', lane, { since });
-    return this.productions[lane.name].telemetry(since);
+    return this.rawCall('telemetry', lane, () => { this.step('telemetry', lane, { since }); return this.productions[lane.name].telemetry(since); });
   }
 
   rawPromote({ sha, lane = this.lane }) {
-    this.rawCall('promote', lane);
-    const production = this.productions[lane.name];
-    if (production.candidate !== sha) throw new Http(422, `the candidate slot holds ${production.candidate || 'nothing'}, not ${sha}`);
-    production.promote();
-    const id = `promote-${++this.runs}`;
-    this.stamps[lane.name] = { run: id, attempt: 1 };
-    // Production has now served the commit, all of it: the same fact a verified deploy records.
-    this.calls.deploy.push({ run: id, sha, mode: 'group', ok: true, lane: lane.name, rollout: true });
-    this.step('promote', lane, { sha });
-    return { id };
+    return this.rawCall('promote', lane, () => {
+      const production = this.productions[lane.name];
+      if (production.candidate !== sha) throw new Http(422, `the candidate slot holds ${production.candidate || 'nothing'}, not ${sha}`);
+      production.promote();
+      const id = `promote-${++this.runs}`;
+      this.stamps[lane.name] = { run: id, attempt: 1 };
+      this.lastDeploy = { mode: 'group', lane: lane.name, sha };
+      // Production has now served the commit, all of it: the same fact a verified deploy records.
+      this.calls.deploy.push({ run: id, sha, mode: 'group', ok: true, lane: lane.name, rollout: true });
+      this.step('promote', lane, { sha });
+      return { id };
+    });
   }
 
-  rawSlots(lane = this.lane) { this.rawCall('slots', lane); return this.productions[lane.name].slots(); }
+  rawSlots(lane = this.lane) { return this.rawCall('slots', lane, () => this.productions[lane.name].slots()); }
 
   // The quick way back: all traffic to the stable slot, the candidate dropped, each migration with a down
-  // taken out. Asked twice it does nothing the second time. `failRollback`: it is carried out and what the
-  // stable slot then serves is not what it should be.
+  // taken out. Asked when there is no candidate it does nothing and says so (`done: false`). `failRollback`:
+  // it is carried out and what the stable slot then serves is not what it should be.
   rawAbandon({ lane = this.lane } = {}) {
-    this.rawCall('abandon', lane);
-    const production = this.productions[lane.name];
-    const id = `abandon-${++this.runs}`;
-    const from = production.candidate;
-    const { down, took } = production.abandon();
-    const ok = !this.failRollback;
-    if (!ok) production.serving = 'unknown';
-    this.stamps[lane.name] = { run: id, attempt: 1 };
-    this.calls.deploy.push({ run: id, sha: production.serving, mode: 'rollback', ok, lane: lane.name, rollout: true });
-    this.step('abandon', lane, { from, down, ok });
-    return { id, ok, took, down };
+    return this.rawCall('abandon', lane, () => {
+      const production = this.productions[lane.name];
+      const from = production.candidate;
+      const { down, took, done } = production.abandon();
+      if (!done) { this.step('abandon', lane, { from: null, down: [], ok: true, nothing: true }); return { id: null, ok: true, took, down, done }; }
+      const id = `abandon-${++this.runs}`;
+      const ok = !this.failRollback;
+      if (!ok) production.serving = 'unknown';
+      this.stamps[lane.name] = { run: id, attempt: 1 };
+      this.calls.deploy.push({ run: id, sha: production.serving, mode: 'rollback', ok, lane: lane.name, rollout: true });
+      this.step('abandon', lane, { from, down, ok });
+      return { id, ok, took, down, done };
+    });
   }
+
+  // Who put a label on a pull request, as the forge records it, or null if nobody can say. A test gives it
+  // with labelled(number, label, who).
+  labelled(number, label, who) {
+    const pr = this.prs.get(number);
+    if (!pr.labels.includes(label)) pr.labels.push(label);
+    (pr.labelledBy ||= {})[label] = who;
+  }
+
+  rawLabelledBy(number, label) { this.rawApi('labelledBy'); return this.prs.get(number).labelledBy?.[label] || null; }
 
   // The same calls, as the driver's forge. A server error is the platform's failure; from the telemetry
   // provider it has its own name, because what follows from it is the rollout's to decide.
@@ -639,15 +661,14 @@ export class FakeForge {
 
   async markers(lane = this.lane) { return this.asked('the deployment markers', () => this.rawMarkers(lane)); }
 
-  async probe({ sha, lane = this.lane }) {
-    const sent = this.asked('the verification of the candidate', () => this.rawProbe({ sha, lane }));
-    return { ok: sent.serves === sha, ...sent };
-  }
+  async probe({ sha, lane = this.lane }) { return this.asked('the verification of the candidate', () => this.rawProbe({ sha, lane })); }
+
+  async labelledBy(number, label) { try { return this.rawLabelledBy(number, label); } catch (error) { throw this.platform(error, 'labelledBy'); } }
 
   async weight({ to, lane = this.lane }) { return this.asked('the router', () => this.rawWeight({ to, lane })); }
 
   // Wait, while people visit. Here the minutes are made, not waited for.
-  async bake({ minutes, lane = this.lane }) { this.productions[lane.name].bake(minutes); this.step('bake', lane, { minutes }); }
+  async bake({ minutes, lane = this.lane }) { this.productions[lane.name].bake(minutes); this.step('bake', lane, { minutes }); await this.hooks.onBake?.({ minutes, lane: lane.name }); }
 
   async telemetry({ since, lane = this.lane }) { return this.asked('the telemetry provider', () => this.rawTelemetry({ since, lane }), 'telemetry-unavailable'); }
 
@@ -666,7 +687,7 @@ export class FakeForge {
 
   async abandon({ lane = this.lane } = {}) {
     const made = this.asked('the router', () => this.rawAbandon({ lane }));
-    return made.ok ? { ok: true, run: made.id, attempt: 1, took: made.took, down: made.down } : { ok: false, class: CLASS.change, stage: 'production', run: made.id, attempt: 1 };
+    return made.ok ? { ok: true, run: made.id, attempt: 1, took: made.took, down: made.down, done: made.done } : { ok: false, class: CLASS.change, stage: 'production', run: made.id, attempt: 1 };
   }
 
   async continueLater() { this.continued = true; }
