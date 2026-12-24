@@ -11,12 +11,18 @@
 //
 // Those are verdicts on a change. The platform failing is planted on the forge instead, with
 // plant(): it has nothing to do with what any tree contains, which is the point of it.
+//
+// Each lane's production is a queue/production-fake.mjs: one slot when it is deployed to as it
+// always was, two when a rollout is judged on telemetry (queue/rollout.mjs). What a build does
+// to the telemetry also travels in its tree (plant/errors-ID, plant/adoptions-ID,
+// plant/migration-ID); what the provider and the router do wrong is rigged on the production.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LANES } from './lanes.mjs';
 import { CLASS, InfraError } from './failure.mjs';
+import { Production } from './production-fake.mjs';
 
 export const STAGE_OF = {
   'bad-data': 'lint-src', 'age-plural': 'unit', 'build-crash': 'build', 'leaked-key': 'secrets',
@@ -68,11 +74,12 @@ export class FakeForge {
     this.flaky = new Map();
     this.runs = 0;
     this.validated = new Map();      // run id -> { sha, digest, attempt, lane }
-    this.calls = { validate: [], deploy: [], status: [], risk: [] };
-    this.productions = Object.fromEntries(Object.keys(LANES).map((name) => [name, { serving: null }]));   // one production per lane
+    this.calls = { validate: [], deploy: [], status: [], risk: [], rollout: [] };
+    this.traitsOf = new Map();
+    this.productions = Object.fromEntries(Object.keys(LANES).map((name) => [name, new Production({ traits: (sha) => this.traits(sha) })]));   // one production per lane
     this.failRollback = false;
     this.dropStatus = '';
-    this.hooks = {};                 // onValidate, onDeploy: plant something while the driver waits
+    this.hooks = {};                 // onValidate, onDeploy, onPromote: plant something while the driver waits
     this.unattested = [];            // planted: what GitHub's record of the staging run would contradict
     this.planted = [];               // planted: statuses something other than the queue set
     this.infra = [];                 // planted: the platform failing (plant()), each used up as it fires
@@ -253,6 +260,21 @@ export class FakeForge {
 
   fault(sha) { return this.files(sha).includes('fault.json') ? JSON.parse(this.show(sha, 'fault.json')).fault : ''; }
 
+  // How the build of a commit behaves under traffic, from what its tree contains (queue/production-fake.mjs).
+  // Several planted files: the worst of each, as a group is as bad as its worst member.
+  traits(sha) {
+    if (!/^[0-9a-f]{40}$/.test(String(sha))) return {};
+    if (!this.traitsOf.has(sha)) {
+      const files = this.files(sha);
+      const numbers = (prefix) => files.filter((name) => name.startsWith(prefix)).map((name) => Number(this.show(sha, name)));
+      const errors = numbers('plant/errors-');
+      const adoptions = numbers('plant/adoptions-');
+      const migrations = files.filter((name) => name.startsWith('plant/migration-')).map((name) => ({ id: name.slice('plant/migration-'.length), ...JSON.parse(this.show(sha, name)) }));
+      this.traitsOf.set(sha, { ...(errors.length ? { errors: Math.max(...errors) } : {}), ...(adoptions.length ? { adoptions: Math.min(...adoptions) } : {}), migrations });
+    }
+    return this.traitsOf.get(sha);
+  }
+
   // The staging run: the gate, on the commit the group ref points at.
   async validate({ ref, sha, prs, lane = this.lane }) {
     const lost = this.due('validate');
@@ -323,18 +345,121 @@ export class FakeForge {
         return { ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, attempt: 1, detail: `deploy run ${id} refused ${sha}: not the validated build` };
       }
       const ok = this.fault(sha) !== 'wrong-sha';
-      production.serving = ok ? sha : `0000000-not-${sha}`;
+      const { took } = production.deploy(sha);
+      if (!ok) production.serving = `0000000-not-${sha}`;
       this.calls.deploy.push({ run: id, sha, mode, ok, lane: lane.name });
-      return ok ? { ok, run: id, attempt: 1 } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
+      return ok ? { ok, run: id, attempt: 1, took } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
     }
     const ok = !this.failRollback;
-    production.serving = ok ? sha : 'unknown';
+    // A deployment replaces whatever was in either slot: this is the way back once the quick one is gone.
+    const { took, down } = production.deploy(sha);
+    if (!ok) production.serving = 'unknown';
     this.calls.deploy.push({ run: id, sha, mode, ok, lane: lane.name });
-    return ok ? { ok, run: id, attempt: 1 } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
+    return ok ? { ok, run: id, attempt: 1, took, down } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
   }
 
-  // null: nobody can say (the one answer that is not a commit).
-  async productionServing(lane = this.lane) { return this.due('productionServing') ? null : this.productions[lane.name].serving; }
+  // null: nobody can say (the one answer that is not a commit). In the middle of a rollout the answer is
+  // not a commit either: it names both slots and the weight.
+  async productionServing(lane = this.lane) { return this.due('productionServing') ? null : this.productions[lane.name].answer(); }
+
+  // ---- a rollout judged on telemetry (queue/rollout.mjs). Every one of these can be made to fail as the
+  // platform with plant(op): candidate, markers, probe, weight, telemetry, promote, slots, abandon.
+
+  // Can this lane's production hold two builds and split traffic between them?
+  rollsOut(lane = this.lane) { return Boolean(lane.rollout); }
+
+  step(op, lane, fields = {}) { this.calls.rollout.push({ op, lane: lane.name, ...fields }); }
+
+  // The platform failing at one of the rollout's own calls.
+  lose(op, lane, what) {
+    const fault = this.due(op);
+    if (!fault) return;
+    this.step(op, lane, { infra: fault.what });
+    throw new InfraError(fault.what, `planted: ${what} (${fault.what})`, { where: 'production' });
+  }
+
+  // The validated build into the candidate slot, taking no traffic. As for a deploy: only the build a
+  // staging run of this lane validated. Its migrations are applied, and a marker carrying the commit is written.
+  async candidate({ sha, run, attempt, digest, lane = this.lane }) {
+    this.lose('candidate', lane, `the candidate deployment of ${sha} could not be started`);
+    const production = this.productions[lane.name];
+    const id = `candidate-${++this.runs}`;
+    // The group's deployment, in another form: whatever a test plants while a group is deployed happens here too.
+    await this.hooks.onDeploy?.({ sha, mode: 'group', lane: lane.name });
+    const built = this.validated.get(run);
+    if (!built || built.sha !== sha || built.digest !== digest || built.attempt !== attempt || built.lane !== lane.name) {
+      this.step('candidate', lane, { sha, ok: false, why: 'not the validated build' });
+      return { ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, attempt: 1, detail: `candidate deployment ${id} refused ${sha}: not the validated build` };
+    }
+    const { migrations } = production.place(sha);
+    this.step('candidate', lane, { sha, ok: true, run: id, migrations });
+    return { ok: true, run: id, attempt: 1, migrations };
+  }
+
+  async markers(lane = this.lane) {
+    this.lose('markers', lane, 'the deployment markers could not be read');
+    return this.productions[lane.name].markers.map((marker) => ({ ...marker }));
+  }
+
+  // Verification traffic to the candidate, labelled as such. `serves`: the commit the candidate answers with.
+  async probe({ sha, lane = this.lane }) {
+    this.lose('probe', lane, 'the verification of the candidate could not be run');
+    const production = this.productions[lane.name];
+    const sent = production.probe();
+    const serves = this.fault(sha) === 'wrong-sha' ? `0000000-not-${sha}` : production.candidate;
+    this.step('probe', lane, { sha, serves, ...sent });
+    return { ok: serves === sha, serves, ...sent };
+  }
+
+  async weight({ to, lane = this.lane }) {
+    this.lose('weight', lane, `the traffic weight could not be set to ${to}`);
+    this.productions[lane.name].weight = to;
+    this.step('weight', lane, { to });
+  }
+
+  // Wait, while people visit. Here the minutes are made, not waited for.
+  async bake({ minutes, lane = this.lane }) { this.productions[lane.name].bake(minutes); this.step('bake', lane, { minutes }); }
+
+  // What the telemetry provider has for each slot since a minute. It can be unreadable (plant('telemetry')):
+  // that is the provider failing, and is not the same as its answering with nothing for a slot.
+  async telemetry({ since, lane = this.lane }) {
+    this.lose('telemetry', lane, 'the telemetry provider could not be read');
+    const data = this.productions[lane.name].telemetry(since);
+    this.step('telemetry', lane, { since });
+    return data;
+  }
+
+  async promote({ sha, lane = this.lane }) {
+    this.lose('promote', lane, `the candidate ${sha} could not be promoted`);
+    const production = this.productions[lane.name];
+    if (production.candidate !== sha) return { ok: false, class: CLASS.infra, what: 'deploy-unconfirmed', detail: `the candidate slot holds ${production.candidate || 'nothing'}, not ${sha}` };
+    production.promote();
+    await this.hooks.onPromote?.({ sha, lane: lane.name });
+    // Production has now served the commit, all of it: the same fact a verified deploy records.
+    this.calls.deploy.push({ run: `promote-${++this.runs}`, sha, mode: 'group', ok: true, lane: lane.name, rollout: true });
+    this.step('promote', lane, { sha });
+    return { ok: true, run: this.calls.deploy.at(-1).run, attempt: 1 };
+  }
+
+  async slots(lane = this.lane) {
+    this.lose('slots', lane, 'the slots of production could not be read');
+    return this.productions[lane.name].slots();
+  }
+
+  // The quick way back: all traffic to the stable slot, the candidate dropped, each migration with a down
+  // taken out. `failRollback`: it is carried out and does not verify.
+  async abandon({ lane = this.lane } = {}) {
+    this.lose('abandon', lane, 'the traffic could not be moved back to the stable slot');
+    const production = this.productions[lane.name];
+    const id = `abandon-${++this.runs}`;
+    const from = production.candidate;
+    const { down, took } = production.abandon();
+    const ok = !this.failRollback;
+    if (!ok) production.serving = 'unknown';
+    this.calls.deploy.push({ run: id, sha: production.serving, mode: 'rollback', ok, lane: lane.name, rollout: true });
+    this.step('abandon', lane, { from, down, ok });
+    return ok ? { ok, run: id, attempt: 1, took, down } : { ok, class: CLASS.change, stage: 'production', run: id, attempt: 1 };
+  }
 
   async continueLater() { this.continued = true; }
 

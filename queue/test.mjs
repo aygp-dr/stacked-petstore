@@ -47,11 +47,16 @@ function invariants(t, lab, expect = {}) {
   }
   const baseline = [...records].reverse().find((r) => ['landed', 'clear', 'reset'].includes(r.kind));
   t.check('I3 main is where the queue last left it', expect.outside ? baseline?.main !== main && halted : baseline?.main === main, `main ${main}, last record ${baseline?.main}`);
-  if (expect.servingUnknown) t.check('I4 exception: production is in a state nobody verified, and the queue is halted for it', lab.forge.production.serving !== tag && halted);
+  // What production answers when asked what it serves: a commit at rest, and something that is not a commit in the middle of a rollout.
+  const served = lab.forge.production.answer();
+  if (expect.servingUnknown) t.check('I4 exception: production is in a state nobody verified, and the queue is halted for it', served !== tag && halted);
   // The platform failed with a group in production and the rollback could not be carried out either: the
   // log says production is in doubt (its last record that is not `infra` is the intent), and the next run puts it back.
-  else if (expect.inDoubt) t.check('I4 exception: production is in doubt, and the log says so with an intent no outcome follows', lab.forge.production.serving !== tag && records.filter((r) => r.kind !== 'infra').at(-1)?.kind === 'intent' && records.at(-1)?.kind === 'infra');
-  else t.check('I4 production serves the commit the production tag names', lab.forge.production.serving === tag, `serving ${lab.forge.production.serving}, production tag ${tag}`);
+  else if (expect.inDoubt) t.check('I4 exception: production is in doubt, and the log says so with an intent no outcome follows', served !== tag && records.filter((r) => r.kind !== 'infra').at(-1)?.kind === 'intent' && records.at(-1)?.kind === 'infra');
+  else {
+    t.check('I4 production serves the commit the production tag names', served === tag, `serving ${served}, production tag ${tag}`);
+    t.equal('I4 no candidate is left in a slot or taking traffic', [lab.forge.production.candidate, lab.forge.production.weight], [null, 0]);
+  }
   t.equal('I5 the log is numbered 1..n', records.map((r) => r.seq), records.map((_, i) => i + 1));
   t.check('I5 the log only grows', same(records.slice(0, lab.seenRecords.length), lab.seenRecords));
   lab.seenRecords = records;
@@ -1167,6 +1172,286 @@ test('T42', 'the circuit breaker: only verdicts trip it (not the platform\'s fai
   t.equal('4: cleared: groups again', lab.validations().slice(seen), ['12+13']);
   t.equal('4: the trip and the clear are both in the log, once each', lab.kinds().filter((kind) => kind.startsWith('breaker')), ['breaker-trip', 'breaker-clear']);
   invariants(t, lab);
+});
+
+// ---- a rollout judged on telemetry (queue/rollout.mjs; docs/rollout-model.md). The lab lane's mock production
+// has two slots; the build goes in beside what is served, and is compared with it over the same minutes. Each
+// case plants one thing and names the state it must end in. A lane whose production cannot hold two builds
+// refuses the setting, and that is all these cases say about it.
+
+const ROLL = { ROLLOUT: 'telemetry' };
+const ops = (lab) => lab.forge.calls.rollout.map((call) => call.op);
+const opsSince = (lab, from) => ops(lab).slice(from);
+const rolled = (id, title, run) => test(id, title, async (t, lab) => {
+  if (!LANE.rollout) {
+    let refused = '';
+    try { config(ROLL, LANE); } catch (error) { refused = error.message; }
+    t.check(`the ${LANE.name} lane refuses a rollout: its production is one site, and cannot split traffic`, refused.includes('cannot hold two builds'), refused);
+    lab.pr('feat: one', file('one'));
+    await lab.drive();
+    t.equal('and lands a change the way it always did: deployed whole, then asked what it serves', [lab.deploys(), ops(lab), lab.forge.state(1)], [['group:ok'], [], 'merged']);
+    invariants(t, lab);
+    return;
+  }
+  await run(t, lab, lab.forge.production);
+});
+const HELD = { halted: 'rollout-held' };
+const lastRecord = (lab, kind) => [...lab.records()].reverse().find((r) => r.kind === kind);
+
+rolled('T43', 'a rollout: the build goes in beside what is served, a marker names its commit, traffic moves in steps, and at each step it is compared with the stable slot over the same minutes; the platform\'s bad hour is not the candidate\'s', async (t, lab, production) => {
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  let result = await lab.drive({ env: ROLL });
+  t.equal('1: it lands', [result.state, lab.forge.state(1), lab.labels(1)], ['idle', 'merged', [LABEL.landed]]);
+  t.equal('1: placed taking no traffic, verified, then 10% and 50%, each baked, verified again and judged, then promoted', ops(lab), ['candidate', 'probe', 'weight', 'bake', 'probe', 'telemetry', 'weight', 'bake', 'probe', 'telemetry', 'promote']);
+  t.equal('1: the weights asked for', lab.forge.calls.rollout.filter((call) => call.op === 'weight').map((call) => call.to), [10, 50]);
+  t.check('1: nothing was deployed whole: production got the build as a candidate and by promotion', lab.forge.calls.deploy.every((call) => call.rollout), JSON.stringify(lab.forge.calls.deploy));
+  const landed = lastRecord(lab, 'landed');
+  t.equal('1: the record carries the marker, and it names the commit that landed', [landed.rollout.marker.slot, landed.rollout.marker.sha], ['candidate', lab.main()]);
+  t.equal('1: the window starts at the marker plus the warm-up', landed.rollout.window_since, landed.rollout.marker.at + 2);
+  t.equal('1: each step passed', landed.rollout.steps.map((step) => [step.weight, step.outcome]), [[10, 'pass'], [50, 'pass']]);
+  t.check('1: and each was a comparison: the stable slot had visits in the same window', landed.rollout.steps.every((step) => step.stable.visits > 0 && step.candidate.visits > 0), JSON.stringify(landed.rollout.steps));
+  t.equal('1: production serves it, alone; the build that was stable is retired', [production.answer(), production.candidate, production.weight, production.retired], [lab.main(), null, 0, [before]]);
+  invariants(t, lab);
+  // 2. The platform has a bad hour: both slots answer more errors. A fixed threshold would blame the candidate.
+  production.rig.incident = 0.1;
+  lab.pr('feat: two, during an incident that is not its own', file('two'));
+  result = await lab.drive({ env: ROLL });
+  const during = lastRecord(lab, 'landed');
+  t.equal('2: it lands all the same', [result.state, lab.forge.state(2)], ['idle', 'merged']);
+  t.check('2: both slots were answering errors at about six times the usual rate, and the candidate was not worse than the stable slot', during.rollout.steps.every((step) => step.outcome === 'pass' && step.candidate.errors / step.candidate.visits > 0.1 && step.stable.errors / step.stable.visits > 0.1), JSON.stringify(during.rollout.steps));
+  invariants(t, lab);
+  // 3. Asked for on a forge whose production cannot hold two builds (GitHub's, as the workflows are): refused
+  //    before anything moves. It does not fall back to verifying the old way.
+  production.rig = {};
+  lab.pr('feat: three', file('three'));
+  const main = lab.main();
+  const calls = [lab.validations().length, lab.forge.calls.deploy.length, ops(lab).length];
+  lab.forge.rollsOut = () => false;
+  let refused = '';
+  await lab.drive({ env: ROLL }).catch((error) => { refused = error.message; });
+  delete lab.forge.rollsOut;
+  t.check('3: refused, in words', refused.includes('ROLLOUT=telemetry') && refused.includes('cannot hold two builds'), refused);
+  t.equal('3: nothing was validated, deployed or placed, and nothing moved', [[lab.validations().length, lab.forge.calls.deploy.length, ops(lab).length], lab.main(), untouched(lab, 3)], [calls, main, QUEUED]);
+  invariants(t, lab);
+});
+
+rolled('T44', 'the telemetry provider cannot be read: nothing is promoted and nothing is ejected; traffic goes back to the stable slot, the run ends for the platform, and the change is still queued', async (t, lab, production) => {
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  lab.forge.plant('telemetry', { what: 'telemetry-unavailable' });
+  let result = await lab.drive({ env: ROLL });
+  t.equal('1: the run ends for the platform', [result.state, result.reason], ['infra', 'telemetry-unavailable']);
+  t.check('1: never promoted', !ops(lab).includes('promote') && lab.main() === before && lab.tag() === before);
+  t.equal('1: #1 is where it was', untouched(lab, 1), QUEUED);
+  t.equal('1: the log', lab.kinds(), ['clear', 'intent', 'rolled-back:infra', 'infra']);
+  t.equal('1: traffic went back the quick way, and production serves what it served', [lastRecord(lab, 'rolled-back').how, production.answer()], ['shift', before]);
+  invariants(t, lab);
+  // 2. It is readable at 10% and not at 50%: the candidate has half the traffic when the provider goes away.
+  lab.forge.plant('telemetry', { what: 'telemetry-unavailable', after: 1 });
+  let from = ops(lab).length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('2: the run ends for the platform, with the first step judged and the second not', [result.state, result.reason, opsSince(lab, from).filter((op) => op === 'weight').length], ['infra', 'telemetry-unavailable', 2]);
+  t.equal('2: nothing landed, nothing ejected, production on the stable slot', [lab.main(), untouched(lab, 1), production.answer()], [before, QUEUED, before]);
+  invariants(t, lab);
+  // 3. The provider is back: the same change, rolled out from the start.
+  from = ops(lab).length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: it lands', [result.state, lab.forge.state(1), opsSince(lab, from).at(-1)], ['idle', 'merged', 'promote']);
+  invariants(t, lab);
+});
+
+rolled('T45', 'not enough to say: no visits recorded for the candidate, or too few. Missing data never promotes; the step is given its minutes again a bounded number of times, and then a person is asked. Nothing is ejected', async (t, lab, production) => {
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  // 1. The provider answers, and has nothing for the candidate.
+  production.rig.missing = 'candidate';
+  let result = await lab.drive({ env: ROLL });
+  t.equal('1: halted, held for a person', [result.state, result.reason], ['halted', 'rollout-held']);
+  t.check('1: never promoted', !ops(lab).includes('promote') && lab.main() === before && lab.tag() === before);
+  t.equal('1: the step was baked once and given its minutes again twice, and no more', ops(lab).filter((op) => op === 'bake').length, 3);
+  t.equal('1: #1 is neither landed nor ejected: where it was', untouched(lab, 1), QUEUED);
+  t.equal('1: the log', lab.kinds(), ['clear', 'intent', 'rolled-back:held', 'halt:rollout-held']);
+  const held = lastRecord(lab, 'rolled-back');
+  t.equal('1: the record says what was seen: inconclusive, no data, three times at 10%', held.rollout.steps.map((step) => [step.weight, step.outcome, step.reason, step.candidate.visits]), [[10, 'inconclusive', 'no-data', 0], [10, 'inconclusive', 'no-data', 0], [10, 'inconclusive', 'no-data', 0]]);
+  t.check('1: the halt says so in words', lastRecord(lab, 'halt').detail.includes('no visits were recorded for candidate') && lastRecord(lab, 'halt').detail.includes('nothing was ejected'), lastRecord(lab, 'halt').detail);
+  t.equal('1: traffic is back on the stable slot', production.answer(), before);
+  invariants(t, lab, HELD);
+  // 2. The pipeline that carries the telemetry is repaired; a person clears; the change is rolled out again.
+  production.rig = {};
+  await lab.driver({ env: ROLL }).clear('telemetry for the candidate slot is recorded again', 'owner');
+  result = await lab.drive({ env: ROLL });
+  t.equal('2: it lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  invariants(t, lab);
+  // 3. A quiet hour: a tenth of the visitors. Ten minutes at 10% is ninety visits after the warm-up; the step is
+  //    given its minutes again until there are two hundred, which takes both of its extensions.
+  production.rig.visits = 100;
+  lab.pr('feat: two, in a quiet hour', file('two'));
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: it lands', [result.state, lab.forge.state(2)], ['idle', 'merged']);
+  t.equal('3: after its extensions: a wait needs data points, not only minutes', lastRecord(lab, 'landed').rollout.steps.map((step) => [step.weight, step.outcome, step.reason, step.candidate.visits]), [[10, 'inconclusive', 'below-minimum', 90], [10, 'inconclusive', 'below-minimum', 190], [10, 'pass', 'not-worse', 290], [50, 'pass', 'not-worse', 790]]);
+  invariants(t, lab);
+  // 4. Almost nobody visits. The extensions run out, and a person is asked.
+  production.rig.visits = 10;
+  lab.pr('feat: three, with nobody about', file('three'));
+  const main = lab.main();
+  result = await lab.drive({ env: ROLL });
+  t.equal('4: halted, held for a person; nothing promoted, nothing ejected', [result.state, result.reason, lab.main(), untouched(lab, 3)], ['halted', 'rollout-held', main, QUEUED]);
+  t.equal('4: for too few visits', lastRecord(lab, 'rolled-back').rollout.steps.map((step) => step.reason), ['below-minimum', 'below-minimum', 'below-minimum']);
+  invariants(t, lab, HELD);
+});
+
+rolled('T46', 'the candidate\'s error rate is worse than the stable slot\'s over the same minutes: a verdict. Traffic goes back the quick way, as a step with its own record and duration, and the change is ejected without a retry; in a group, only the one that does it', async (t, lab, production) => {
+  // Two production verdicts in one case would trip the circuit breaker, which is right and is T12's and T42's subject.
+  const env = { ...ROLL, BREAKER_THRESHOLD: '9' };
+  lab.pr('feat: answers one visit in five with an error', { ...file('bad'), 'plant/errors-1': '0.2\n' });
+  const before = lab.main();
+  let result = await lab.drive({ env });
+  t.equal('1: the queue goes on', result.state, 'idle');
+  t.equal('1: ejected as a production verdict, not retried', [lab.labels(1), lab.validations(), lab.kinds()], [[LABEL.ejected], ['1'], ['clear', 'intent', 'rolled-back:production', 'ejected:production']]);
+  t.check('1: told what was seen', lab.comments(1).includes('its rollout was stopped') && lab.comments(1).includes('error rate is') && lab.comments(1).includes('over the same minutes'), lab.comments(1));
+  t.equal('1: stopped at the first step: it never had more than a tenth of the traffic', ops(lab).filter((op) => op === 'weight').length, 1);
+  const back = lastRecord(lab, 'rolled-back');
+  t.equal('1: the rollback is a step of its own, with its own record: the quick way, one minute, and it does not restore data', [back.how, back.took_minutes, back.data, back.to, typeof back.deploy_run], ['shift', 1, 'not restored', before, 'string']);
+  t.equal('1: and the record carries the verdict', [back.rollout.steps.at(-1).outcome, back.rollout.steps.at(-1).metric], ['fail', 'technical']);
+  t.equal('1: production serves what it served', [production.answer(), lab.main(), lab.tag()], [before, before, before]);
+  invariants(t, lab);
+  // 2. In a group of two the rollout fails, the group is split, and each half is rolled out alone.
+  lab.pr('feat: clean', file('clean'));
+  lab.pr('feat: errors again', { ...file('bad2'), 'plant/errors-2': '0.2\n' });
+  result = await lab.drive({ env });
+  t.equal('2: the clean one lands, the other is ejected', [lab.forge.state(2), lab.labels(3), lab.validations().slice(1)], ['merged', [LABEL.ejected], ['2+3', '2', '3']]);
+  t.equal('2: the log', lab.kinds().slice(4), ['intent', 'rolled-back:production', 'split', 'intent', 'landed', 'intent', 'rolled-back:production', 'ejected:production']);
+  invariants(t, lab);
+});
+
+rolled('T47', 'only the business metric is worse (adoption requests per visit): held for a person. Traffic goes back, the queue halts, and the change is neither promoted nor ejected', async (t, lab, production) => {
+  lab.pr('feat: half as many visitors ask to adopt', { ...file('dull'), 'plant/adoptions-1': '0.05\n' });
+  const before = lab.main();
+  let result = await lab.drive({ env: ROLL });
+  t.equal('1: halted, held for a person', [result.state, result.reason], ['halted', 'rollout-held']);
+  t.equal('1: neither promoted nor ejected', [lab.main(), lab.tag(), untouched(lab, 1)], [before, before, QUEUED]);
+  t.equal('1: the log', lab.kinds(), ['clear', 'intent', 'rolled-back:held', 'halt:rollout-held']);
+  const step = lastRecord(lab, 'rolled-back').rollout.steps.at(-1);
+  t.equal('1: what was seen: the business metric, at the first step, with no extension (more minutes do not change what it is)', [step.outcome, step.metric, step.reason, lastRecord(lab, 'rolled-back').rollout.steps.length], ['fail', 'business', 'adoptions', 1]);
+  t.check('1: its error rate was not worse', step.z.errors < 2, JSON.stringify(step.z));
+  t.equal('1: traffic is back on the stable slot', production.answer(), before);
+  invariants(t, lab, HELD);
+  // 2. The person decides it stays out: the label comes off, then the clear. The queue goes on without it.
+  await lab.forge.label(1, { remove: [LABEL.queue] });
+  await lab.driver({ env: ROLL }).clear('adoption rate reviewed: the change stays out for now', 'owner');
+  lab.pr('feat: clean', file('clean'));
+  result = await lab.drive({ env: ROLL });
+  t.equal('2: the next change lands; the held one is open, with no outcome label and no comment from the queue', [result.state, lab.forge.state(2), untouched(lab, 1)], ['idle', 'merged', ['open', [], '']]);
+  t.check('2: a hold is not a verdict: it is not in the breaker\'s count', !lab.kinds().includes('breaker-trip'));
+  invariants(t, lab);
+});
+
+rolled('T48', 'the deployment marker: with none for the candidate, or one that names another commit, there is nothing to judge. No traffic is moved, no telemetry is read, nothing is promoted and nothing is ejected', async (t, lab, production) => {
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  production.rig.marker = 'missing';
+  let result = await lab.drive({ env: ROLL });
+  t.equal('1: no marker: the run ends for the platform', [result.state, result.reason], ['infra', 'marker-missing']);
+  t.equal('1: the candidate was placed and then dropped; no weight, no telemetry, no promotion', ops(lab), ['candidate', 'abandon']);
+  t.equal('1: #1 is where it was; nothing landed', [untouched(lab, 1), lab.main(), production.answer()], [QUEUED, before, before]);
+  invariants(t, lab);
+  production.rig.marker = 'other';
+  let from = ops(lab).length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('2: a marker for another commit: the run ends for the platform', [result.state, result.reason], ['infra', 'deploy-unconfirmed']);
+  t.equal('2: the same: placed, dropped, nothing judged', opsSince(lab, from), ['candidate', 'abandon']);
+  t.equal('2: #1 is where it was; nothing landed', [untouched(lab, 1), lab.main(), production.answer()], [QUEUED, before, before]);
+  invariants(t, lab);
+  production.rig = {};
+  from = ops(lab).length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: with a marker that names it, it lands', [result.state, lab.forge.state(1), opsSince(lab, from).at(-1)], ['idle', 'merged', 'promote']);
+  invariants(t, lab);
+});
+
+rolled('T49', 'verification traffic is labelled where it is sent and reported apart, so the candidate is not judged on the pipeline\'s own probes; with the label lost, the same clean change is held', async (t, lab, production) => {
+  lab.pr('feat: one', file('one'));
+  let result = await lab.drive({ env: ROLL });
+  const steps = lastRecord(lab, 'landed').rollout.steps;
+  t.equal('1: labelled: it lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  t.check('1: the provider reported the probes apart from visitors', steps.every((step) => step.candidate.synthetic_visits > 0), JSON.stringify(steps));
+  t.check('1: every verification was sent with its label', lab.forge.calls.rollout.filter((call) => call.op === 'probe').every((call) => call.labelled));
+  // 2. The header is dropped somewhere between the probe and the provider. Nothing about the change differs.
+  production.rig.dropLabel = true;
+  lab.pr('feat: two, as clean as one', file('two'));
+  const before = lab.main();
+  result = await lab.drive({ env: ROLL });
+  const seen = lastRecord(lab, 'rolled-back').rollout.steps.at(-1);
+  t.equal('2: unlabelled: the same kind of change is held, on the business metric', [result.state, result.reason, seen.metric, seen.reason], ['halted', 'rollout-held', 'business', 'adoptions']);
+  t.check('2: because the probes were counted as visitors who never adopt', seen.candidate.synthetic_visits === 0 && seen.candidate.visits > steps[0].candidate.visits, JSON.stringify(seen));
+  t.equal('2: nothing promoted, nothing ejected', [lab.main(), untouched(lab, 2)], [before, QUEUED]);
+  invariants(t, lab, HELD);
+});
+
+rolled('T50', 'the rollback is a step that can fail, and there are two ways back: if it cannot be carried out production is in doubt and the log says so, and the next run puts it back; once the candidate was promoted the quick way is gone and the way back is a deployment', async (t, lab, production) => {
+  const env = { ...ROLL, INFRA_LIMIT: '9' };
+  lab.pr('feat: answers one visit in five with an error', { ...file('bad'), 'plant/errors-1': '0.2\n' });
+  const before = lab.main();
+  // 1. The verdict is in, and the traffic cannot be moved back.
+  lab.forge.plant('abandon', { what: 'dispatch-refused' });
+  let result = await lab.drive({ env });
+  t.equal('1: the run ends for the platform, at the rollback', [result.state, result.reason, lab.records().at(-1).where], ['infra', 'dispatch-refused', 'rollback']);
+  t.equal('1: nothing is recorded as rolled back that was not, and no verdict is recorded either', lab.kinds(), ['clear', 'intent', 'infra']);
+  t.check('1: production is in doubt: the candidate still has a tenth of the traffic', production.answer().startsWith('mixed:') && production.weight === 10, production.answer());
+  t.equal('1: #1 is where it was', untouched(lab, 1), QUEUED);
+  invariants(t, lab, { inDoubt: true });
+  // 2. The next run reads the intent and puts production back, the quick way: the stable slot still holds the build.
+  result = await lab.drive({ env });
+  t.equal('2: recovered; then the change is rolled out again, gets its verdict, and is ejected', [result.state, lab.kinds().slice(-4), lab.labels(1)], ['idle', ['rolled-back:recovered', 'intent', 'rolled-back:production', 'ejected:production'], [LABEL.ejected]]);
+  t.equal('2: both ways back were the quick one', lab.records().filter((r) => r.kind === 'rolled-back').map((r) => [r.how, r.took_minutes]), [['shift', 1], ['shift', 1]]);
+  t.equal('2: production serves what it served', production.answer(), before);
+  invariants(t, lab);
+  // 3. A member's branch moves after the candidate was promoted and before main moves. The stable slot no longer
+  //    holds the old build, so going back is a deployment: its own record, and eight minutes, not one.
+  const two = lab.pr('feat: two', file('two'));
+  const three = lab.pr('feat: three', file('three'));
+  let pushed;
+  lab.forge.hooks.onPromote = () => {
+    if (pushed) return;
+    pushed = lab.push(`change-${two}`, file('two-more'));
+    lab.forge.pushed(two);
+  };
+  result = await lab.drive({ env });
+  const back = lab.records().filter((r) => r.kind === 'rolled-back').at(-1);
+  t.equal('3: rolled back for the member that changed, by a deployment', [back.reason, back.how, back.took_minutes], ['member-changed', 'deploy', 8]);
+  t.equal('3: the other one lands, rolled out again from the start', [result.state, lab.forge.state(three), lab.forge.state(two), lab.labels(two)], ['idle', 'merged', 'open', []]);
+  t.equal('3: production: promoted, deployed back, promoted', lab.deploys().slice(-3), ['group:ok', 'rollback:ok', 'group:ok']);
+  invariants(t, lab);
+});
+
+rolled('T51', 'migrations: one with a down is taken back out by the rollback, and what was written meanwhile stays written; one with no down has removed the way back, and the queue says so by name instead of pretending to roll back', async (t, lab, production) => {
+  // 1. An expand migration, and a build that answers errors.
+  lab.pr('feat: a new column, and errors', { ...file('bad'), 'plant/migration-m1': '{"kind": "expand"}\n', 'plant/errors-1': '0.2\n' });
+  const before = lab.main();
+  const rows = production.rows;
+  let result = await lab.drive({ env: ROLL });
+  const back = lastRecord(lab, 'rolled-back');
+  t.equal('1: a verdict: rolled back and ejected', [result.state, lab.labels(1), lab.kinds().slice(-2)], ['idle', [LABEL.ejected], ['rolled-back:production', 'ejected:production']]);
+  t.equal('1: the rollback ran the down, and the schema is what it was', [back.migrations_down, production.schema], [['m1'], []]);
+  t.check('1: it restored code, not data: what visitors wrote while the candidate had traffic is still written', production.rows > rows && back.data === 'not restored', `${rows} -> ${production.rows}`);
+  t.equal('1: production serves what it served', production.answer(), before);
+  invariants(t, lab);
+  // 2. The same kind of migration in a build that is fine: it lands, and the migration stays.
+  lab.pr('feat: a new column', { ...file('good'), 'plant/migration-m2': '{"kind": "expand"}\n' });
+  result = await lab.drive({ env: ROLL });
+  t.equal('2: it lands with its migration', [result.state, lab.forge.state(2), production.schema, lastRecord(lab, 'landed').rollout.migrations], ['idle', 'merged', ['m2'], ['m2']]);
+  invariants(t, lab);
+  // 3. A contract migration (a column dropped: it has no down), and a build that answers errors.
+  lab.pr('feat: the old column dropped, and errors', { ...file('worse'), 'plant/migration-m3': '{"kind": "contract"}\n', 'plant/errors-3': '0.2\n' });
+  const main = lab.main();
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: halted, by name', [result.state, result.reason], ['halted', 'roll-forward-only']);
+  t.check('3: nothing was rolled back, and nothing says it was', lab.kinds().slice(-2).join(' ') === 'intent halt:roll-forward-only' && !ops(lab).slice(-3).includes('abandon'), `${lab.kinds().slice(-3)} ${ops(lab).slice(-3)}`);
+  t.check('3: the halt names the migration and the only way left', lastRecord(lab, 'halt').detail.includes('m3') && lastRecord(lab, 'halt').detail.includes('The only way is forward'), lastRecord(lab, 'halt').detail);
+  t.equal('3: traffic is where it was, the migration is still applied, and the stable build was not put in front of a schema it cannot use', [production.weight, production.schema, production.broken], [10, ['m2', 'm3'], '']);
+  t.equal('3: main did not move, and the change is not ejected with a comment that says production was rolled back', [lab.main(), untouched(lab, 3)], [main, QUEUED]);
+  invariants(t, lab, { halted: 'roll-forward-only', servingUnknown: true });
 });
 
 // ---------------------------------------------------------------------------------------------
