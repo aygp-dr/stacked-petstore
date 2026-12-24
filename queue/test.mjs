@@ -1082,6 +1082,14 @@ test('T40', 'a workflow cannot be started: staging is asked again a bounded numb
   result = await lab.drive();
   t.equal('when workflows start again, it lands', [result.state, lab.forge.state(2)], ['idle', 'merged']);
   invariants(t, lab);
+  // Two runs in a row ended for the platform, and then one landed. The landing ends the row: the next
+  // platform failure is the first of a new one, not the third, and the queue does not halt for it.
+  lab.pr('feat: three', file('three'));
+  lab.forge.plant('validate', { what: 'dispatch-refused', times: 99 });
+  result = await lab.drive();
+  t.equal('a landing ends the row of platform failures', [result.state, lab.records().at(-1).row, lab.ref(REFS.halt)], ['infra', 1, null]);
+  t.equal('#3 is where it was', untouched(lab, 3), QUEUED);
+  invariants(t, lab);
 });
 
 test('T41', 'nobody can say what production serves: with no answer nothing is admitted, and no answer after a deploy never promotes it', async (t, lab) => {
