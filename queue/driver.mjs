@@ -149,6 +149,7 @@ export const DRIVER_FAULTS = {
   'rollout-throw-splits': { caughtBy: 'T68', lanes: ['lab'], what: 'lets a throw in the middle of a rollout end the run with traffic still split' },
   'rollout-no-deadline': { caughtBy: 'T68', lanes: ['lab'], what: 'lets a rollout go on for as long as it likes' },
   'rollout-ignore-cancel': { caughtBy: 'T68', lanes: ['lab'], what: 'goes on with a rollout after the run was told to stop' },
+  'rollout-door-open': { caughtBy: 'T75', lanes: ['lab'], what: 'admits while a candidate this run did not place is in a slot' },
   'rollout-reset-over-migration': { caughtBy: 'T66', lanes: ['lab'], what: 'resets the lane to a tree that does not carry a migration with no down that production\'s schema holds' },
   'rollout-blame-probe': { caughtBy: 'T69', lanes: ['lab'], what: 'takes a verification nobody answered, or the stable slot answered, for the candidate saying it is another commit' },
   'rollout-flag-recovery': { caughtBy: 'T71', lanes: ['lab'], what: 'puts a production left split back by deploying whole, when the recovering run was not asked for a rollout' },
@@ -464,7 +465,11 @@ export class Driver {
     // A production run that is queued or going was not started by this run (this is asked before it starts
     // any): one asked for by an earlier run and never seen, appearing late, or a person's. Production is about
     // to change under the queue, so the door stays shut until that run has ended.
-    const busy = this.fault === 'door-open-while-busy' ? [] : await this.forge.productionBusy(this.lane);
+    // In a lane that rolls out, a candidate in a slot is such a run too, at any weight (the stand-in's forge
+    // answers with it): a rollout this run did not start is going, and placing another build over it would
+    // end it unjudged.
+    const going = this.fault === 'door-open-while-busy' ? [] : await this.forge.productionBusy(this.lane);
+    const busy = this.fault === 'rollout-door-open' ? going.filter((id) => !String(id).startsWith('candidate')) : going;
     if (busy.length) throw new InfraError('production-busy', `a production run that this run did not start is queued or in progress (run ${busy.join(', ')}), so nothing was admitted and nothing was deployed`, { where: 'checkpoint' });
     const serving = await this.forge.productionServing(this.lane);
     if (!serving) throw new InfraError('observation-unavailable', 'what production serves could not be read, so nothing was admitted and nothing was deployed', { where: 'checkpoint' });

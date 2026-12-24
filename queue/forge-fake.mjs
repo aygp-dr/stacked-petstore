@@ -568,7 +568,12 @@ export class FakeForge {
   // The production runs of a lane that are queued or going, as the list of runs has them.
   rawProductionGoing(lane = this.lane) {
     const file = `.github/workflows/${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction}`;
-    return [...this.records.values()].filter((run) => run.production && !run.hidden && run.record.path === file && run.record.status !== 'completed').map((run) => run.record.id);
+    const going = [...this.records.values()].filter((run) => run.production && !run.hidden && run.record.path === file && run.record.status !== 'completed').map((run) => run.record.id);
+    // A candidate in a slot is a rollout that is going, whatever share of traffic it has: at none, what
+    // production answers does not show it. The door is asked before a run places anything, so this one is
+    // somebody else's: an earlier run's that appeared late, another run's, or a person's.
+    const production = this.productions[lane.name];
+    return production.candidate ? [...going, production.placedBy || 'candidate'] : going;
   }
 
   async productionBusy(lane = this.lane) { return this.rawProductionGoing(lane); }

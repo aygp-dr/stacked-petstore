@@ -2390,6 +2390,43 @@ rolled('T74', 'with a change that carries a migration with no down in the queue,
   invariants(t, lab);
 });
 
+rolled('T75', 'a candidate this run did not place is in a slot: a rollout is going, so the door stays shut, at any weight, and nothing is placed over it; it opens when that rollout has ended, and what it left is judged as any drift is', async (t, lab, production) => {
+  const env = { ...ROLL, INFRA_LIMIT: '99' };
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  const elsewhere = lab.forge.prs.get(1).head;
+  // 1. Somebody else's candidate, taking no traffic yet: what production answers does not show it.
+  production.place(elsewhere, 'candidate-elsewhere');
+  t.equal('1: production answers as if nothing were there', production.answer(), before);
+  let seen = ops(lab).length;
+  let result = await lab.drive({ env });
+  t.equal('1: the run ends for the platform; nothing was validated, nothing admitted', [result.state, result.reason, lab.validations(), untouched(lab, 1)], ['infra', 'production-busy', [], QUEUED]);
+  t.equal('1: and the other rollout was not touched', [ops(lab).slice(seen).filter((op) => op !== 'slots'), production.candidate, production.weight], [[], elsewhere, 0]);
+  // 2. The same, with a tenth of the traffic: busy, and not yet a drift.
+  production.weight = 10;
+  result = await lab.drive({ env });
+  t.equal('2: the run ends for the platform again', [result.state, result.reason, lab.validations(), production.candidate, production.weight, lab.ref(REFS.halt)], ['infra', 'production-busy', [], elsewhere, 10, null]);
+  // 3. That rollout is abandoned. The door opens, and in the middle of this run's own rollout it is shut to anyone else.
+  production.abandon();
+  const during = [];
+  lab.forge.hooks.onBake = async () => { during.push(...await lab.forge.productionBusy(LANE)); };
+  result = await lab.drive({ env });
+  lab.forge.hooks.onBake = null;
+  t.equal('3: #1 is rolled out and lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  t.check('3: at every bake the door would have answered busy, with this run\'s candidate', during.length >= 2 && during.every((id) => String(id).startsWith('candidate-') && id !== 'candidate-elsewhere'), during);
+  t.equal('3: and afterwards it answers that nothing is going', await lab.forge.productionBusy(LANE), []);
+  invariants(t, lab);
+  // 4. A rollout nobody in the log knows of is promoted while the queue waits: busy until it ends, and then it is drift.
+  lab.pr('feat: two', file('two'));
+  const other = lab.forge.prs.get(2).head;
+  production.place(other, 'candidate-elsewhere');
+  result = await lab.drive({ env });
+  t.equal('4: busy', [result.state, result.reason, untouched(lab, 2)], ['infra', 'production-busy', QUEUED]);
+  production.promote();
+  result = await lab.drive({ env });
+  t.equal('4: it ended by being promoted, and production is not what the queue left: halted', [result.state, result.reason, untouched(lab, 2)], ['halted', 'production-drift', QUEUED]);
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because
