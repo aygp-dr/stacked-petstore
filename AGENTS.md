@@ -81,6 +81,7 @@ There is a second queue on the branch `lab`, for scenarios and for changes to th
 |---|---|
 | [`README.md`](README.md) | the site, the gate, the queue, how the owner sets it up |
 | [`docs/queue-model.md`](docs/queue-model.md) | states, messages, invariants, the update log, what is not included and how to add an option |
+| [`docs/rollout-model.md`](docs/rollout-model.md) | a rollout judged on telemetry, in the lab lane's mock production only: the rules, and what ends where |
 | [`REVIEW.md`](REVIEW.md) | risk tiers and who must approve |
 | `queue/driver.mjs` | the queue; `queue/test.mjs` its tests; `queue/selftest.mjs` proves the tests can fail |
 | `.github/workflows/` | numbered in flow order: `10-code` and `20-exec` (your checks), `30-policy-risk` (advice on approvals), `40-queue-admit` (asks for the queue), `41-queue-drain` (the driver), `50-env-staging` (group validation), `60-env-production` (production). The table is in the README |

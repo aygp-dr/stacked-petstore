@@ -272,6 +272,8 @@ So the lab lane comes before the hand landing of a change under `queue/`, and do
 
 `61-env-lab.yml` keeps what the queue depends on in `60-env-production.yml` and drops the deploy: the three modes, each refusing any commit but its own; the validated build taken by run id and checked by digest; the attestation, for the lab lane; the stamp; and a verify step that reads commit, run and attempt back from what is served, then runs the commit's smoke test and the e2e tests. "Served" is the stamped build on loopback inside the runner. Afterwards, what the lab lane's production serves is by definition the commit of the last run of that workflow whose deploy job succeeded, and the driver reads it from GitHub's record of those runs: a run that verified, its commit; a run that deployed and did not verify, a build nobody vouches for (the queue rolls back, or halts); a run refused before deploying, no change; a run still going, in doubt, so nothing is admitted.
 
+On the local stand-in the mock production can also hold two builds and split traffic between them, which is what a rollout judged on telemetry needs: [`rollout-model.md`](rollout-model.md). The workflow has one slot.
+
 ### The life of `lab`
 
 - **Created** by the lane's first reset, at `main`'s head. Until then a drain of the lab lane finds no branch and does nothing (`absent`): not an error, not a halt.
@@ -433,7 +435,7 @@ The platform has a limit of its own beside it. `INFRA_LIMIT` counts runs in a ro
 - **A production verdict whose rollback cannot be carried out is not recorded as a verdict.** The run ends with production in doubt. The next run recovers, admits the change again, deploys it again and gets the verdict again. "A production verdict is never retried" holds for a verdict that was recorded.
 - **`reset` is not changed.** A reset that meets the platform failing stops with an error and moves nothing, as before; it does not use the classes.
 - **The lab lane's production is asked by reading GitHub's record of its runs**, so "what production serves" there is as reliable as that record.
-- **Telemetry here is one question**: which commit does production serve. A rollout judged on error rates would add data that can be missing in more ways; the rule it would inherit is the one T41 tests: no answer never promotes.
+- **Telemetry here is one question**: which commit does production serve. A rollout judged on error rates adds data that can be missing in more ways, and inherits the rule T41 tests: no answer never promotes. That model is [`rollout-model.md`](rollout-model.md), for the lab lane's mock production on the local stand-in.
 
 ## 14. Beside GitHub's own contracts
 

@@ -145,7 +145,7 @@ The model behind the picture, with every state, message and invariant numbered, 
 | 7 | A halt is recorded, stops admission and landing, and is cleared only by a logged act with a reason. | T06, T10, T11, T20, T21 |
 | 8 | Every landing, ejection, halt and clear is one numbered record in an append-only log (`refs/queue/log`). | every case |
 
-`gmake queue-test` runs the cases (T01 to T42) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants forty faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, one that ejects a change because a runner was lost, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
+`gmake queue-test` runs the cases (T01 to T51) against scratch repositories and a stand-in for GitHub; each says what must happen and fails if anything else does. `gmake queue-test lane=lab` runs the same cases in the lab lane. `gmake queue-selftest` plants forty-nine faults in the driver itself (one that lands without validating, one that skips the rollback, one that ignores the halt, one that lands on the other lane's branch, one that ejects a change because a runner was lost, one that promotes a candidate nobody has data for, and so on) and requires the case named for each to fail. A fault that survives means the test proves nothing.
 
 ### What a failure costs
 
@@ -166,6 +166,7 @@ Repository variables, all optional.
 | `BREAKER_WINDOW`, `BREAKER_THRESHOLD` | 10, 3 | the circuit breaker: when real failures ejected plus production rollbacks within the last 10 landings exceed 3 (a failure found by splitting a group counts once), groups drop to one change and the risk rule is asked for one tier higher, until someone clears it with a reason |
 | `INFRA_RETRIES`, `INFRA_LIMIT` | 1, 3 | the platform failing: how many times one run builds and validates a group again after staging gave no verdict, and how many runs in a row may end for the platform before the queue halts |
 | `ASK_RETRIES`, `PENDING_MINUTES` | 2, 120 | how many more times a call to the forge that is safe to repeat is made; how long a required check may stay unreported on a queued head before its author is told, once |
+| `ROLLOUT` | `verify` | `telemetry`: in the lab lane, on the local stand-in only, a rollout in steps judged against the stable build ([`docs/rollout-model.md`](docs/rollout-model.md) has its own settings). The drain workflow does not pass it, and the main lane refuses it |
 | `REQUIRED_CHECKS` | `gate,selftest` | checks that must be present and green on a head; every other check on it must be green too |
 | `QUEUE_CLEAR_PERMISSION` | `admin` | the role needed to clear a halt or the breaker |
 | `QUEUE_LAB_CLEAR_PERMISSION` | `write` | the same for the lab lane, and for resetting it: it has no production to answer for |
@@ -213,6 +214,8 @@ gmake queue-status lane=lab
 ```
 
 The lab lane takes changes under `queue/` (not under `.github/`: the workflow token cannot push a workflow file), so a change to the driver can be landed on `lab` and run from there (`gh workflow run 41-queue-drain.yml --ref lab -f lane=lab`) before the owner lands it on `main` by hand. That comes before the hand landing; it does not replace it. What the lab lane cannot show, and what keeps it apart, is in [`docs/queue-model.md`](docs/queue-model.md), section 10.
+
+Because its production is a mock, the lab lane is also where a different kind of deploy is modelled: a rollout judged on telemetry. The validated build goes in beside what is served, traffic moves to it in steps, and at each step it is compared with the stable build over the same minutes. A worse error rate is a verdict and rolls back; a provider that cannot be read is the platform failing and ejects nothing; missing data never promotes; a worse business metric asks a person. It runs on the local stand-in only (`ROLLOUT=telemetry`, cases T43 to T51); `61-env-lab.yml` is unchanged and has not run it. The public site keeps its verify step: one static site cannot split traffic between two builds, and the main lane refuses the setting. The rules, and the table of what ends where, are in [`docs/rollout-model.md`](docs/rollout-model.md).
 
 ### Trying it
 
