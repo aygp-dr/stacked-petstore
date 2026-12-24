@@ -1549,8 +1549,8 @@ test('T50', 'conformance: for every failure class the stand-in forge and the rea
     }
     for (const part of Object.keys(found.fake)) t.equal(`${name}: ${part}`, found.github[part], found.fake[part]);
   }
-  // The failures of a rollout are not here: the real adapter cannot carry a rollout out at all (T52), so there
-  // is nothing to compare. T66 plants each of them below the stand-in's own adapter, and fails if one that
+  // The failures of a rollout are not here: the real adapter cannot carry a rollout out at all (T56), so there
+  // is nothing to compare. T70 plants each of them below the stand-in's own adapter, and fails if one that
   // is named has no script there.
   t.check('every named platform failure has a script', Object.keys(INFRA).filter((what) => what !== 'unclassified' && !INFRA[what].rollout).every((what) => Object.keys(SCRIPTS).some((name) => name.startsWith(`${what}:`))), Object.keys(INFRA).join(', '));
 });
@@ -1560,7 +1560,7 @@ test('T50', 'conformance: for every failure class the stand-in forge and the rea
 // answer is one of three: pass, fail, unknown. Each case plants one thing and names the state it must end in.
 // A lane whose production cannot hold two builds refuses the setting: in the main lane that is all these cases
 // say, through both ways in to the estate. A forge that cannot carry a rollout out (the real adapter, which is
-// exercised in the main lane only) is refused by the driver: T52, step 3.
+// exercised in the main lane only) is refused by the driver: T56, step 3.
 
 const ROLL = { ROLLOUT: 'telemetry' };
 const ops = (lab) => lab.forge.calls.rollout.filter((call) => !call.failed).map((call) => call.op);
@@ -1581,7 +1581,7 @@ const rolled = (id, title, run) => test(id, title, async (t, lab) => {
 const lastRecord = (lab, kind) => [...lab.records()].reverse().find((r) => r.kind === kind);
 const HELD = ['open', [LABEL.held]];
 
-rolled('T52', 'a rollout: the build goes in beside what is served, a marker names its commit, traffic moves in steps, and at each step it is compared with the stable slot over the same minutes; the platform\'s bad hour is not the candidate\'s; a forge that cannot roll out is refused', async (t, lab, production) => {
+rolled('T56', 'a rollout: the build goes in beside what is served, a marker names its commit, traffic moves in steps, and at each step it is compared with the stable slot over the same minutes; the platform\'s bad hour is not the candidate\'s; a forge that cannot roll out is refused', async (t, lab, production) => {
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   let result = await lab.drive({ env: ROLL });
@@ -1619,7 +1619,7 @@ rolled('T52', 'a rollout: the build goes in beside what is served, a marker name
   invariants(t, lab);
 });
 
-rolled('T53', 'telemetry that cannot be read is unknown, not a no: the provider is asked again a bounded number of times, then nothing is promoted and nobody is blamed; traffic goes back, the run ends for the platform, and the change is still queued', async (t, lab, production) => {
+rolled('T57', 'telemetry that cannot be read is unknown, not a no: the provider is asked again a bounded number of times, then nothing is promoted and nobody is blamed; traffic goes back, the run ends for the platform, and the change is still queued', async (t, lab, production) => {
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   lab.forge.plant('telemetry', { times: 3 });
@@ -1652,7 +1652,7 @@ rolled('T53', 'telemetry that cannot be read is unknown, not a no: the provider 
   invariants(t, lab);
 });
 
-rolled('T54', 'telemetry that is not there is unknown too: no visits recorded for the candidate, or too few. Missing data never promotes and never blames; the step is given its minutes again a bounded number of times, and then the run ends for the platform with the change still queued', async (t, lab, production) => {
+rolled('T58', 'telemetry that is not there is unknown too: no visits recorded for the candidate, or too few. Missing data never promotes and never blames; the step is given its minutes again a bounded number of times, and then the run ends for the platform with the change still queued', async (t, lab, production) => {
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   // 1. The provider answers, and has nothing for the candidate.
@@ -1691,7 +1691,7 @@ rolled('T54', 'telemetry that is not there is unknown too: no visits recorded fo
   invariants(t, lab);
 });
 
-rolled('T55', 'the candidate\'s error rate is worse than the stable slot\'s over the same minutes: a fail, and a verdict. Traffic goes back the quick way, as a step with its own record and duration, and the change is ejected without a retry; in a group, only the one that does it', async (t, lab, production) => {
+rolled('T59', 'the candidate\'s error rate is worse than the stable slot\'s over the same minutes: a fail, and a verdict. Traffic goes back the quick way, as a step with its own record and duration, and the change is ejected without a retry; in a group, only the one that does it', async (t, lab, production) => {
   lab.pr('feat: answers one visit in five with an error', { ...file('bad'), 'plant/errors-1': '0.2\n' });
   const before = lab.main();
   let result = await lab.drive({ env: ROLL });
@@ -1713,7 +1713,7 @@ rolled('T55', 'the candidate\'s error rate is worse than the stable slot\'s over
   invariants(t, lab);
 });
 
-rolled('T56', 'only the business metric is worse (adoption requests per visit): a fail, but not one a gate should act on alone. A group that gets the answer is split first, whatever the setting. By default the one change it is about is set aside for a person and the queue goes on; with ROLLOUT_HOLD=halt the queue stops for that one change instead', async (t, lab, production) => {
+rolled('T60', 'only the business metric is worse (adoption requests per visit): a fail, but not one a gate should act on alone. A group that gets the answer is split first, whatever the setting. By default the one change it is about is set aside for a person and the queue goes on; with ROLLOUT_HOLD=halt the queue stops for that one change instead', async (t, lab, production) => {
   // 1. A group of two: one is worse on the business metric, the other is clean.
   lab.pr('feat: half as many visitors ask to adopt', { ...file('dull'), 'plant/adoptions-1': '0.05\n' });
   lab.pr('feat: clean, in the same group', file('clean'));
@@ -1752,7 +1752,7 @@ rolled('T56', 'only the business metric is worse (adoption requests per visit): 
   invariants(t, lab);
 });
 
-rolled('T57', 'the deployment marker: with none for the candidate, or one that names another commit, there is nothing to judge. No traffic is moved, no telemetry is read, nothing is promoted and nobody is blamed', async (t, lab, production) => {
+rolled('T61', 'the deployment marker: with none for the candidate, or one that names another commit, there is nothing to judge. No traffic is moved, no telemetry is read, nothing is promoted and nobody is blamed', async (t, lab, production) => {
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   production.rig.marker = 'missing';
@@ -1775,7 +1775,7 @@ rolled('T57', 'the deployment marker: with none for the candidate, or one that n
   invariants(t, lab);
 });
 
-rolled('T58', 'verification traffic is labelled where it is sent and reported apart, so the candidate is not judged on the pipeline\'s own probes. With the label, how much of it there is does not matter; without it every request is counted as a visitor who never adopts, silently when there are few and as a verdict when there are many', async (t, lab, production) => {
+rolled('T62', 'verification traffic is labelled where it is sent and reported apart, so the candidate is not judged on the pipeline\'s own probes. With the label, how much of it there is does not matter; without it every request is counted as a visitor who never adopts, silently when there are few and as a verdict when there are many', async (t, lab, production) => {
   // The rates are read over every minute since the marker plus the warm-up: nine minutes at 10% of a thousand
   // visitors a minute, then ten more at 50%.
   const ORGANIC = [900, 5900];
@@ -1808,7 +1808,7 @@ rolled('T58', 'verification traffic is labelled where it is sent and reported ap
   invariants(t, lab);
 });
 
-rolled('T59', 'the rollback is a step that can fail, and there are two ways back: if it cannot be carried out production is in doubt and the log says so, and the next run puts it back; once the candidate was promoted the quick way is gone and the way back is a deployment', async (t, lab, production) => {
+rolled('T63', 'the rollback is a step that can fail, and there are two ways back: if it cannot be carried out production is in doubt and the log says so, and the next run puts it back; once the candidate was promoted the quick way is gone and the way back is a deployment', async (t, lab, production) => {
   const env = { ...ROLL, INFRA_LIMIT: '9' };
   lab.pr('feat: answers one visit in five with an error', { ...file('bad'), 'plant/errors-1': '0.2\n' });
   const before = lab.main();
@@ -1846,7 +1846,7 @@ rolled('T59', 'the rollback is a step that can fail, and there are two ways back
 
 const schemaOf = (production) => production.schema.map((migration) => migration.id);
 
-rolled('T60', 'migrations: one with a down is taken back out by the rollback, and what was written meanwhile stays written; it stays in the schema through a run that deploys whole; a change that carries one with NO down is not rolled out at all: it is refused at admission, from its own tree, before staging', async (t, lab, production) => {
+rolled('T64', 'migrations: one with a down is taken back out by the rollback, and what was written meanwhile stays written; it stays in the schema through a run that deploys whole; a change that carries one with NO down is not rolled out at all: it is refused at admission, from its own tree, before staging', async (t, lab, production) => {
   // 1. An expand migration, and a build that answers errors.
   lab.pr('feat: a new column, and errors', { ...file('bad'), 'plant/migration-m1': '{"kind": "expand"}\n', 'plant/errors-1': '0.2\n' });
   const before = lab.main();
@@ -1895,7 +1895,7 @@ rolled('T60', 'migrations: one with a down is taken back out by the rollback, an
   invariants(t, lab);
 });
 
-rolled('T61', 'three values and the circuit breaker: telemetry that is unknown three runs in a row leaves the breaker untouched (a rollback counts nothing, and nobody was ejected); a change set aside on a telemetry verdict counts once, like any ejection for a verdict', async (t, lab, production) => {
+rolled('T65', 'three values and the circuit breaker: telemetry that is unknown three runs in a row leaves the breaker untouched (a rollback counts nothing, and nobody was ejected); a change set aside on a telemetry verdict counts once, like any ejection for a verdict', async (t, lab, production) => {
   const env = { ...ROLL, INFRA_LIMIT: '9', BREAKER_THRESHOLD: '1' };
   lab.pr('feat: one', file('one'));
   const before = lab.main();
@@ -1931,8 +1931,8 @@ rolled('T61', 'three values and the circuit breaker: telemetry that is unknown t
   invariants(t, lab);
 });
 
-rolled('T62', 'a slot holds a migration with no down that the queue did not see go in: the way back is refused by name instead of deploying over a schema the old build cannot use, a reset is refused too, and the instruction the halt prints can be followed to the end', async (t, lab, production) => {
-  // The queue refuses such a change at admission (T60), so nothing it does leads here. This driver is told to
+rolled('T66', 'a slot holds a migration with no down that the queue did not see go in: the way back is refused by name instead of deploying over a schema the old build cannot use, a reset is refused too, and the instruction the halt prints can be followed to the end', async (t, lab, production) => {
+  // The queue refuses such a change at admission (T64), so nothing it does leads here. This driver is told to
   // look for migrations where there are none, which stands for anything that puts one in a slot unseen.
   const blind = { ...ROLL, ROLLOUT_MIGRATIONS: 'elsewhere/' };
   lab.pr('feat: the old column dropped, and errors', { ...file('worse'), 'plant/migration-m3': '{"kind": "contract"}\n', 'plant/errors-1': '0.2\n' });
@@ -1971,7 +1971,7 @@ rolled('T62', 'a slot holds a migration with no down that the queue did not see 
   invariants(t, lab);
 });
 
-rolled('T63', 'an answer is read before it is believed: a count that is missing, or is not a number of visits, is unknown on either slot, never zero; and a stable slot that is itself failing is no measure. None of it promotes and none of it blames', async (t, lab, production) => {
+rolled('T67', 'an answer is read before it is believed: a count that is missing, or is not a number of visits, is unknown on either slot, never zero; and a stable slot that is itself failing is no measure. None of it promotes and none of it blames', async (t, lab, production) => {
   const env = { ...ROLL, INFRA_LIMIT: '99' };
   const unknownFor = async (label, rig, reason, queued) => {
     production.rig = rig;
@@ -2008,7 +2008,7 @@ rolled('T63', 'an answer is read before it is believed: a count that is missing,
   invariants(t, lab);
 });
 
-rolled('T64', 'nothing that goes wrong in the middle of a rollout leaves traffic split with nobody looking: a throw, a run told to stop, and a rollout that takes too long each put traffic back, blame nobody, and end the run in a recorded state', async (t, lab, production) => {
+rolled('T68', 'nothing that goes wrong in the middle of a rollout leaves traffic split with nobody looking: a throw, a run told to stop, and a rollout that takes too long each put traffic back, blame nobody, and end the run in a recorded state', async (t, lab, production) => {
   const env = { ...ROLL, INFRA_LIMIT: '99' };
   lab.pr('feat: one', file('one'));
   const before = lab.main();
@@ -2042,7 +2042,7 @@ rolled('T64', 'nothing that goes wrong in the middle of a rollout leaves traffic
   invariants(t, lab);
 });
 
-rolled('T65', 'verification of the candidate: only the build this run placed, saying it is another commit, is a verdict. Nobody answering, or the stable slot answering, says nothing about the change', async (t, lab, production) => {
+rolled('T69', 'verification of the candidate: only the build this run placed, saying it is another commit, is a verdict. Nobody answering, or the stable slot answering, says nothing about the change', async (t, lab, production) => {
   const env = { ...ROLL, INFRA_LIMIT: '99' };
   lab.pr('feat: one', file('one'));
   const before = lab.main();
@@ -2063,7 +2063,7 @@ rolled('T65', 'verification of the candidate: only the build this run placed, sa
   invariants(t, lab);
 });
 
-rolled('T66', 'every call a rollout makes can fail as the platform, before or after doing its work: each time production is put back or the log says it is in doubt, nobody is blamed, and the next run lands the change. And every failure a rollout has by name is reached', async (t) => {
+rolled('T70', 'every call a rollout makes can fail as the platform, before or after doing its work: each time production is put back or the log says it is in doubt, nobody is blamed, and the next run lands the change. And every failure a rollout has by name is reached', async (t) => {
   const env = { ...ROLL, INFRA_LIMIT: '99' };
   const promoted = (forge) => forge.calls.rollout.some((call) => call.op === 'promote' && !call.failed);
   // name: [what is planted, the reason the run must end with, production is left in doubt]
@@ -2088,7 +2088,7 @@ rolled('T66', 'every call a rollout makes can fail as the platform, before or af
   const reached = new Set();
   let at = 0;
   for (const [name, [plant, reason, doubt]] of Object.entries(SCRIPTS)) {
-    const lab = await Lab.make(WORK, `T66-${++at}`, { fault: FAULT });
+    const lab = await Lab.make(WORK, `T70-${++at}`, { fault: FAULT });
     const production = lab.forge.production;
     lab.pr('feat: one', file('one'));
     const before = lab.main();
@@ -2116,7 +2116,7 @@ rolled('T66', 'every call a rollout makes can fail as the platform, before or af
   t.equal('every failure a rollout has by name was reached by a script above', named.filter((what) => reached.has(what)), named);
 });
 
-rolled('T67', 'a production left split is put back the rollout\'s way whatever the next run was asked for: a run with no ROLLOUT finds the candidate, moves the traffic back and takes its migration out, and does not deploy whole over it', async (t, lab, production) => {
+rolled('T71', 'a production left split is put back the rollout\'s way whatever the next run was asked for: a run with no ROLLOUT finds the candidate, moves the traffic back and takes its migration out, and does not deploy whole over it', async (t, lab, production) => {
   lab.pr('feat: a new column', { ...file('good'), 'plant/migration-m1': '{"kind": "expand"}\n' });
   const before = lab.main();
   // The telemetry cannot be read, and then the traffic cannot be moved back either.
@@ -2136,7 +2136,7 @@ rolled('T67', 'a production left split is put back the rollout\'s way whatever t
   invariants(t, lab);
 });
 
-rolled('T68', 'the quick way back does its work and its answer is lost: it is not asked again blind. The slots are read, they show it was done, and the record says what was taken back out', async (t, lab, production) => {
+rolled('T72', 'the quick way back does its work and its answer is lost: it is not asked again blind. The slots are read, they show it was done, and the record says what was taken back out', async (t, lab, production) => {
   lab.pr('feat: a new column, and errors', { ...file('bad'), 'plant/migration-m1': '{"kind": "expand"}\n', 'plant/errors-1': '0.2\n' });
   const before = lab.main();
   lab.forge.plant('abandon', { applied: true });
@@ -2149,7 +2149,7 @@ rolled('T68', 'the quick way back does its work and its answer is lost: it is no
   invariants(t, lab);
 });
 
-rolled('T69', 'a change that was set aside does not come back by its label alone: the same head is refused at admission until it changes, or until a person says to roll it out again as it is, and the log says who. The breaker counts changes, not records', async (t, lab, production) => {
+rolled('T73', 'a change that was set aside does not come back by its label alone: the same head is refused at admission until it changes, or until a person says to roll it out again as it is, and the log says who. The breaker counts changes, not records', async (t, lab, production) => {
   const env = { ...ROLL, BREAKER_THRESHOLD: '1' };
   lab.pr('feat: half as many visitors ask to adopt', { ...file('dull'), 'plant/adoptions-1': '0.05\n' });
   await lab.drive({ env });
@@ -2190,7 +2190,7 @@ rolled('T69', 'a change that was set aside does not come back by its label alone
   invariants(t, lab);
 });
 
-rolled('T70', 'with a change that carries a migration with no down in the queue, the three things that once halted the lane as roll-forward-only end as what they are: telemetry that cannot be read, a candidate that never took traffic, and a member that moves after promotion', async (t, lab, production) => {
+rolled('T74', 'with a change that carries a migration with no down in the queue, the three things that once halted the lane as roll-forward-only end as what they are: telemetry that cannot be read, a candidate that never took traffic, and a member that moves after promotion', async (t, lab, production) => {
   const env = { ...ROLL, INFRA_LIMIT: '99' };
   const dropping = (n) => lab.pr(`feat: a column dropped (${n})`, { ...file(`drop${n}`), [`plant/migration-c${n}`]: '{"kind": "contract"}\n' });
   // 1. The telemetry cannot be read.

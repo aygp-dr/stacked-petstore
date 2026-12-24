@@ -4,9 +4,9 @@ In the queue ([`queue-model.md`](queue-model.md)) a group that passed staging is
 
 This page is the model of the other way, and of where it ends when things go wrong: the build goes in *beside* what production serves, traffic moves to it in steps, and at each step it is compared with the build it would replace. It is built for one place only.
 
-- **The lab lane's mock production**, and only on the local stand-in (`queue/production-fake.mjs`). It is asked for with `ROLLOUT=telemetry`. The cases are T52 to T70.
+- **The lab lane's mock production**, and only on the local stand-in (`queue/production-fake.mjs`). It is asked for with `ROLLOUT=telemetry`. The cases are T56 to T74.
 - **Not the public site.** The real production is one static site: every visitor gets the same files from one deployment, so there are no two builds to split traffic between. It keeps its verify step, and the main lane refuses `ROLLOUT=telemetry` outright.
-- **Not the lab lane on GitHub.** `61-env-lab.yml` has one slot and is not changed here. The drain workflow does not pass `ROLLOUT` to the driver, so on GitHub the lab lane verifies as before. A driver that is asked for a rollout on a forge that cannot carry one out stops with an error before it moves anything: it does not verify the old way in its place (T52).
+- **Not the lab lane on GitHub.** `61-env-lab.yml` has one slot and is not changed here. The drain workflow does not pass `ROLLOUT` to the driver, so on GitHub the lab lane verifies as before. A driver that is asked for a rollout on a forge that cannot carry one out stops with an error before it moves anything: it does not verify the old way in its place (T56).
 
 The rollout is what the lab lane carries, not a gate of this repository: nothing here claims the public site is rolled out this way.
 
@@ -72,42 +72,42 @@ Each rule names the case that tests it and the mutation of the code that the cas
 
 | | rule | case; planted mutation |
 |---|---|---|
-| R1 | A rollout is a schedule: a weight, then a wait, then the next weight. | T52 |
-| R2 | The candidate is compared with the stable slot over the same window. Not with a fixed threshold alone, and not with history: if the platform is having a bad hour, both slots are having it. | T52 step 2; `rollout-absolute-threshold` |
-| R3 | The answer is pass, fail or unknown, and only a fail costs a change anything. | T53, T54; `rollout-fail-on-unknown` |
-| R4 | **Missing data never promotes, and never blames.** No visits for a slot is its own answer, and each slot needs a minimum number of visits before anything is said. | T54; `rollout-promote-on-no-data` |
-| R5 | A wait needs data points, not only minutes. A step whose answer is unknown is given its minutes again, `ROLLOUT_EXTENDS` times, and then the run ends. Every wait has an end. | T54; `rollout-no-extension-limit` |
-| R6 | A worse error rate is a verdict on the change: ejected, no retry. A worse business metric alone sets the one change aside for a person, and the queue goes on. A group is split first, either way. | T55, T56; `rollout-hold-halts`, `rollout-halt-whole-group` |
-| R7 | The deployment marker carries the commit, and the run that placed it. The window starts at the marker plus a warm-up. With no marker from this placement, or one that names another commit, there is nothing to judge; a marker an earlier run left for another candidate is not this one's. (Keying the window to the marker is this model's own choice.) | T57, T70; `rollout-skip-marker` |
-| R8 | Verification traffic is synthetic. It is labelled where it is sent, reported apart, and kept out of both rates. (This model's own.) | **T58**; `rollout-count-probes` |
-| R9 | A telemetry provider that cannot be read is asked again a bounded number of times. After that its answer is unknown. | T53 |
-| R10 | A rollback is a step of its own, with its own record and duration. It can fail; then production is in doubt and the log says so. | T55, T59 |
-| R11 | The way back is quick only while the stable slot still holds the build. Once the candidate was promoted, going back is a deployment. | T55, T59; `rollout-always-redeploy` |
-| R12 | A rollback restores what is served, not data. A migration with a down is taken back out; what visitors wrote stays written. | T60 |
-| R13 | **A change that carries a migration with no down is not rolled out.** It is refused at admission, from its own tree, before staging. So nothing else that happens in a rollout (unreadable telemetry, a candidate that never took traffic, a member that moves after promotion) meets one. | T60, T70; `rollout-admit-contract` |
-| R14 | If a slot holds such a migration all the same, the way back is refused by name, a reset is refused, and what the halt tells a person to do works. | T62; `rollout-pretend-rollback`, `rollout-reset-over-migration` |
-| R15 | Toward the circuit breaker a rollback counts nothing, an unknown counts nothing, and a change taken out on a telemetry fail counts once, however often. | T61, T69; `rollout-held-not-counted`, `rollout-count-records` |
-| R16 | An answer is read before it is believed, and there is a floor under the comparison (section 2). | T63; `rollout-trust-counts`, `rollout-no-floor` |
-| R17 | Nothing that goes wrong mid-rollout leaves traffic split with nobody looking: a throw, a run told to stop, and a rollout longer than `ROLLOUT_MAX_MINUTES` each put traffic back and end the run recorded. | T64; `rollout-throw-splits`, `rollout-no-deadline`, `rollout-ignore-cancel` |
-| R18 | Of what verification can come back with, only the build this run placed saying it is another commit is a verdict. Nobody answering, or the stable slot answering, is the platform's. | T65; `rollout-blame-probe` |
-| R19 | Every call a rollout makes can fail before or after doing its work, and each time production is put back or the log says it is in doubt. | T66 |
-| R20 | A production left split is put back the rollout's way whatever the next run was asked for. | T67; `rollout-flag-recovery` |
-| R21 | The quick way back takes migrations out, so after a lost answer it is not asked again blind: the slots are read, and the record says what they show was taken down. | T68; `rollout-blind-retry` |
-| R22 | A head that was set aside does not come back by its label alone. | T69; `rollout-readmit-held` |
+| R1 | A rollout is a schedule: a weight, then a wait, then the next weight. | T56 |
+| R2 | The candidate is compared with the stable slot over the same window. Not with a fixed threshold alone, and not with history: if the platform is having a bad hour, both slots are having it. | T56 step 2; `rollout-absolute-threshold` |
+| R3 | The answer is pass, fail or unknown, and only a fail costs a change anything. | T57, T58; `rollout-fail-on-unknown` |
+| R4 | **Missing data never promotes, and never blames.** No visits for a slot is its own answer, and each slot needs a minimum number of visits before anything is said. | T58; `rollout-promote-on-no-data` |
+| R5 | A wait needs data points, not only minutes. A step whose answer is unknown is given its minutes again, `ROLLOUT_EXTENDS` times, and then the run ends. Every wait has an end. | T58; `rollout-no-extension-limit` |
+| R6 | A worse error rate is a verdict on the change: ejected, no retry. A worse business metric alone sets the one change aside for a person, and the queue goes on. A group is split first, either way. | T59, T60; `rollout-hold-halts`, `rollout-halt-whole-group` |
+| R7 | The deployment marker carries the commit, and the run that placed it. The window starts at the marker plus a warm-up. With no marker from this placement, or one that names another commit, there is nothing to judge; a marker an earlier run left for another candidate is not this one's. (Keying the window to the marker is this model's own choice.) | T61, T74; `rollout-skip-marker` |
+| R8 | Verification traffic is synthetic. It is labelled where it is sent, reported apart, and kept out of both rates. (This model's own.) | **T62**; `rollout-count-probes` |
+| R9 | A telemetry provider that cannot be read is asked again a bounded number of times. After that its answer is unknown. | T57 |
+| R10 | A rollback is a step of its own, with its own record and duration. It can fail; then production is in doubt and the log says so. | T59, T63 |
+| R11 | The way back is quick only while the stable slot still holds the build. Once the candidate was promoted, going back is a deployment. | T59, T63; `rollout-always-redeploy` |
+| R12 | A rollback restores what is served, not data. A migration with a down is taken back out; what visitors wrote stays written. | T64 |
+| R13 | **A change that carries a migration with no down is not rolled out.** It is refused at admission, from its own tree, before staging. So nothing else that happens in a rollout (unreadable telemetry, a candidate that never took traffic, a member that moves after promotion) meets one. | T64, T74; `rollout-admit-contract` |
+| R14 | If a slot holds such a migration all the same, the way back is refused by name, a reset is refused, and what the halt tells a person to do works. | T66; `rollout-pretend-rollback`, `rollout-reset-over-migration` |
+| R15 | Toward the circuit breaker a rollback counts nothing, an unknown counts nothing, and a change taken out on a telemetry fail counts once, however often. | T65, T73; `rollout-held-not-counted`, `rollout-count-records` |
+| R16 | An answer is read before it is believed, and there is a floor under the comparison (section 2). | T67; `rollout-trust-counts`, `rollout-no-floor` |
+| R17 | Nothing that goes wrong mid-rollout leaves traffic split with nobody looking: a throw, a run told to stop, and a rollout longer than `ROLLOUT_MAX_MINUTES` each put traffic back and end the run recorded. | T68; `rollout-throw-splits`, `rollout-no-deadline`, `rollout-ignore-cancel` |
+| R18 | Of what verification can come back with, only the build this run placed saying it is another commit is a verdict. Nobody answering, or the stable slot answering, is the platform's. | T69; `rollout-blame-probe` |
+| R19 | Every call a rollout makes can fail before or after doing its work, and each time production is put back or the log says it is in doubt. | T70 |
+| R20 | A production left split is put back the rollout's way whatever the next run was asked for. | T71; `rollout-flag-recovery` |
+| R21 | The quick way back takes migrations out, so after a lost answer it is not asked again blind: the slots are read, and the record says what they show was taken down. | T72; `rollout-blind-retry` |
+| R22 | A head that was set aside does not come back by its label alone. | T73; `rollout-readmit-held` |
 
-### The pipeline's own probes (T58)
+### The pipeline's own probes (T62)
 
 This is the rule most easily got wrong without anyone noticing, so it has a case of its own.
 
 The pipeline verifies a candidate by sending it requests: before any visitor is sent to it, and again at every step. Those requests arrive at the candidate only. They visit and never adopt. If the telemetry provider counts them as visitors, the candidate's adoption rate falls for a reason that has nothing to do with the change, and the candidate is judged on the pipeline's own traffic.
 
-So the verification carries a label from where it is sent to where it is counted, the provider reports labelled traffic apart, and the analysis reads only organic traffic. T58 shows it three ways, none of which depends on how many probes there happen to be:
+So the verification carries a label from where it is sent to where it is counted, the provider reports labelled traffic apart, and the analysis reads only organic traffic. T62 shows it three ways, none of which depends on how many probes there happen to be:
 
 1. With the label, and five thousand requests a verification (several times the visitors): the candidate is judged on exactly its visitors, 900 and then 5900, and lands.
 2. Without the label, and ten requests a verification: it lands too. Nothing anyone would see changes. The counts are wrong all the same, by exactly the probes: 910 and 5920.
 3. Without the label, and four hundred: a change as clean as the two before it is set aside on the business metric.
 
-The mutation `rollout-count-probes` counts labelled probes from inside the analysis, and T58 must catch it.
+The mutation `rollout-count-probes` counts labelled probes from inside the analysis, and T62 must catch it.
 
 ## 4. What ends where
 
@@ -115,30 +115,30 @@ The classes are the queue's own: a verdict on the **change** (a fail), or the pl
 
 | planted | answer; class | final state | case |
 |---|---|---|---|
-| the telemetry provider cannot be read | unknown; infra, `telemetry-unavailable` | asked again, bounded; **not promoted, nobody blamed, traffic back, run ended, the change still queued** | T53 |
-| it fails once and then answers | pass | landed | T53 |
-| the provider has nothing for the candidate | unknown; infra, `telemetry-inconclusive` | step extended twice; run ended, still queued; lands at the next run once the data is there | T54 |
-| too few visits | unknown, then pass; or unknown | extended until each slot has `ROLLOUT_MIN_SAMPLE`; if the extensions run out, run ended, still queued | T54 |
-| a count is missing, is not a number, or cannot be (either slot) | unknown; infra | the same: not promoted, nobody blamed | T63 |
-| the stable slot is itself failing (100% against 100%; 60% against 100%) | unknown; infra | the same | T63 |
-| the candidate is worse on errors | fail; change | rolled back the quick way; **ejected** (`production`; in a group, split, and only the one that does it), no retry | T55 |
-| the candidate is worse on the business metric only | fail; change | the group split; that one change **set aside** (`held`, `queue:held`); the queue goes on | T56 |
-| the same, with `ROLLOUT_HOLD=halt` | fail | the group split; **halted (`rollout-held`)** for that one change, which stays queued | T56 |
-| a head that was set aside comes back unchanged | (the verdict in the log) | **refused at admission** (`held-unchanged`): not staged, no visitor sent to it; admitted with a person's label, logged with who, or with a new head | T69 |
-| no marker for the candidate, or one for another commit | unknown; infra, `marker-missing`, `deploy-unconfirmed` | nothing judged: no traffic moved, no telemetry read; run ended, still queued | T57 |
-| verification is answered by nobody, or by the stable slot | unknown; infra, `deploy-unconfirmed` | traffic back, nobody blamed | T65 |
-| the build this run placed says it is another commit | fail; change | ejected (`production`) | T65 |
-| the label on verification traffic is lost | fail, on traffic that was the pipeline's own | **set aside**, for a change as clean as the one that landed before it | T58 |
-| something throws mid-rollout; the run is told to stop; the rollout takes too long | infra, `unclassified`, `run-cancelled`, `rollout-timeout` | traffic back, nobody blamed, run ended recorded | T64 |
-| each call fails, before or after doing its work: placing, markers, probe, weight, promotion, the read after promotion | infra | production back on the stable slot, alone; the next run lands the change | T66 |
-| the slots cannot be read on the way back, or the way back cannot be carried out | infra, at `rollback` | **production in doubt, and the log says so**; the next run puts it back and lands the change | T59, T66 |
-| the same, and the next run is not asked for a rollout | | put back the quick way, its migration taken out; not deployed whole over | T67 |
-| the way back does its work and its answer is lost | | the slots are read; rolled back, with what was taken down on record; asked once | T68 |
-| a rollback after the stable slot is gone | (a member changed after promotion) | rolled back by a deployment: its own record, eight minutes of the stand-in's clock against one | T59 |
-| a change carries a migration with no down, or one whose declaration cannot be read | (what the change is) | **refused at admission** (`contract-migration`, `queue:needs-owner`), told what a person does; never staged; the queue goes on | T60 |
-| the same, with telemetry unreadable, with no marker, or with a member that moves after promotion | | each ends as what it is (`telemetry-unavailable`, `marker-missing`, rolled back by a deployment); nothing halts | T70 |
-| a slot holds such a migration all the same | | **halted (`roll-forward-only`)**; a reset refused; the printed instruction followed to the end | T62 |
-| telemetry unknown three runs in a row; two changes set aside; one change set aside twice | | the breaker: untouched; two; one | T61, T69 |
+| the telemetry provider cannot be read | unknown; infra, `telemetry-unavailable` | asked again, bounded; **not promoted, nobody blamed, traffic back, run ended, the change still queued** | T57 |
+| it fails once and then answers | pass | landed | T57 |
+| the provider has nothing for the candidate | unknown; infra, `telemetry-inconclusive` | step extended twice; run ended, still queued; lands at the next run once the data is there | T58 |
+| too few visits | unknown, then pass; or unknown | extended until each slot has `ROLLOUT_MIN_SAMPLE`; if the extensions run out, run ended, still queued | T58 |
+| a count is missing, is not a number, or cannot be (either slot) | unknown; infra | the same: not promoted, nobody blamed | T67 |
+| the stable slot is itself failing (100% against 100%; 60% against 100%) | unknown; infra | the same | T67 |
+| the candidate is worse on errors | fail; change | rolled back the quick way; **ejected** (`production`; in a group, split, and only the one that does it), no retry | T59 |
+| the candidate is worse on the business metric only | fail; change | the group split; that one change **set aside** (`held`, `queue:held`); the queue goes on | T60 |
+| the same, with `ROLLOUT_HOLD=halt` | fail | the group split; **halted (`rollout-held`)** for that one change, which stays queued | T60 |
+| a head that was set aside comes back unchanged | (the verdict in the log) | **refused at admission** (`held-unchanged`): not staged, no visitor sent to it; admitted with a person's label, logged with who, or with a new head | T73 |
+| no marker for the candidate, or one for another commit | unknown; infra, `marker-missing`, `deploy-unconfirmed` | nothing judged: no traffic moved, no telemetry read; run ended, still queued | T61 |
+| verification is answered by nobody, or by the stable slot | unknown; infra, `deploy-unconfirmed` | traffic back, nobody blamed | T69 |
+| the build this run placed says it is another commit | fail; change | ejected (`production`) | T69 |
+| the label on verification traffic is lost | fail, on traffic that was the pipeline's own | **set aside**, for a change as clean as the one that landed before it | T62 |
+| something throws mid-rollout; the run is told to stop; the rollout takes too long | infra, `unclassified`, `run-cancelled`, `rollout-timeout` | traffic back, nobody blamed, run ended recorded | T68 |
+| each call fails, before or after doing its work: placing, markers, probe, weight, promotion, the read after promotion | infra | production back on the stable slot, alone; the next run lands the change | T70 |
+| the slots cannot be read on the way back, or the way back cannot be carried out | infra, at `rollback` | **production in doubt, and the log says so**; the next run puts it back and lands the change | T63, T70 |
+| the same, and the next run is not asked for a rollout | | put back the quick way, its migration taken out; not deployed whole over | T71 |
+| the way back does its work and its answer is lost | | the slots are read; rolled back, with what was taken down on record; asked once | T72 |
+| a rollback after the stable slot is gone | (a member changed after promotion) | rolled back by a deployment: its own record, eight minutes of the stand-in's clock against one | T63 |
+| a change carries a migration with no down, or one whose declaration cannot be read | (what the change is) | **refused at admission** (`contract-migration`, `queue:needs-owner`), told what a person does; never staged; the queue goes on | T64 |
+| the same, with telemetry unreadable, with no marker, or with a member that moves after promotion | | each ends as what it is (`telemetry-unavailable`, `marker-missing`, rolled back by a deployment); nothing halts | T74 |
+| a slot holds such a migration all the same | | **halted (`roll-forward-only`)**; a reset refused; the printed instruction followed to the end | T66 |
+| telemetry unknown three runs in a row; two changes set aside; one change set aside twice | | the breaker: untouched; two; one | T65, T73 |
 
 ## 5. Set aside, or halt: what each costs
 
@@ -167,7 +167,7 @@ A rollout replaces one step of a group's path, the one the queue model calls `In
 - **The breaker** counts changes taken out for a verdict, once each: an ejection after a fail on the error rate (`production`) is one, and so is a change set aside after a fail on the business metric (`held`). It counts changes, not records: the same head taken out twice is one. A rollback counts nothing, whatever it was made for. An unknown takes nobody out, so there is nothing of it to count. A refusal for what a change is (`contract-migration`, `held-unchanged`) is not a gate's verdict and counts nothing. The breaker never halts the queue.
 - **Blame.** `held`, `held-unchanged` and `contract-migration` are on the list of reasons that need an answer that is a fail (`BLAME`, in `queue/driver.mjs`), and `test/queue-blame.test.mjs` holds each place they are used against the answer it stands on.
 - **The intent record** is written before the candidate is placed, as before any deploy. A run that dies in the middle of a rollout leaves it, and the next run's recovery puts production back by whichever way is open, whether or not that run was asked for a rollout: the slots are asked, not the setting.
-- **Where failures are planted.** The rollout's calls exist on the stand-in only, because the real adapter's productions cannot roll out. They are still in two layers, as the rest of the stand-in is: a raw call that fails in the terms of what is being talked to (an HTTP status from a router or a provider), and above it the reading of that failure. A planted failure is planted in the raw call, before the work or after it. The conformance case (T50) has nothing to compare for them; T66 holds every failure a rollout has by name to a script that reaches it.
+- **Where failures are planted.** The rollout's calls exist on the stand-in only, because the real adapter's productions cannot roll out. They are still in two layers, as the rest of the stand-in is: a raw call that fails in the terms of what is being talked to (an HTTP status from a router or a provider), and above it the reading of that failure. A planted failure is planted in the raw call, before the work or after it. The conformance case (T50) has nothing to compare for them; T70 holds every failure a rollout has by name to a script that reaches it.
 - **`reset`** does not roll out. It deploys its commit whole, as before, and is refused while production's schema holds a migration with no down that the tree it would deploy does not carry.
 
 ### Migrations, and why one with no down is refused
@@ -176,7 +176,7 @@ Both slots share one database, so a migration is applied when a build that decla
 
 As first built, such a change was admitted, and if its candidate then failed the queue halted as `roll-forward-only`. That halt had no way out. Its own instruction could not be followed (a clear is refused while production and the lane disagree), a reset was accepted and deployed the old tree over the migration, and it also fired for reasons that had nothing to do with a failing candidate. So the default is now the other one: **a change that carries a migration with no down is not admitted to a rollout.** The driver reads the declarations from the change's own tree at admission; a declaration it cannot read is taken to have no down. The change is told what it is, why, and what a person does: land it by hand, or split it so that the step with a down and the code go through the queue and the step without one goes by hand afterwards. Whether that stays the policy is the owner's to say; what it replaces was not a state anyone could leave.
 
-`roll-forward-only` is kept as a check, because the other answer to "a slot holds a migration with no down" is to deploy over it. It cannot come of anything the queue does. If it is ever reached, the halt names the migration and four steps, and T62 follows them: the label off; a commit by hand that carries the migration and serves; that commit deployed; a clear.
+`roll-forward-only` is kept as a check, because the other answer to "a slot holds a migration with no down" is to deploy over it. It cannot come of anything the queue does. If it is ever reached, the halt names the migration and four steps, and T66 follows them: the label off; a commit by hand that carries the migration and serves; that commit deployed; a clear.
 
 | variable | default | |
 |---|---|---|
