@@ -54,11 +54,28 @@ test('staging: the gate passed and the selftest job stopped anywhere else: the p
   for (const jobs of stopped) assert.deepEqual(pick(staging({ run: { id: 6, conclusion: 'failure' }, jobs, verdict: { verdict: 'PASS' } })), [false, 'infra', 'runner-lost']);
 });
 
-test('production: a verification step failed: production said no, a verdict', () => {
-  // The shape of deploy run 50382350741 (2026-12-18): build and deploy succeeded, verify failed at its first question.
-  for (const step of P.verdictSteps) {
-    const jobs = [job('production / build', 'success'), job('production / deploy', 'success'), job(P.verifyJob, 'failure', [ok('Run npm ci'), failed(step)])];
+const first = (report) => deploy({ run: { id: 7, conclusion: 'failure' }, jobs: [job('production / build', 'success'), job('production / deploy', 'success'), job(P.verifyJob, 'failure', [ok('Run npm ci'), failed(P.servedStep)])], report });
+const WANT = 'aaaa 7 1';
+
+test('production: the commit\'s own smoke or e2e step failed: a verdict', () => {
+  for (const step of P.verdictSteps.filter((name) => name !== P.servedStep)) {
+    const jobs = [job('production / build', 'success'), job('production / deploy', 'success'), job(P.verifyJob, 'failure', [ok(P.servedStep), failed(step)])];
     assert.deepEqual(pick(deploy({ run: { id: 7, conclusion: 'failure' }, jobs })), [false, 'change', 'production'], step);
+  }
+});
+
+test('production: the step that asks what production serves failed: its report says which of three things happened', () => {
+  // The step's conclusion alone is the shape of deploy run 50382350741 (2026-12-18). What it was answered is in
+  // the report; the four reports here are built to the documented shape, none has been produced by a real run yet.
+  assert.deepEqual(pick(first({ want: WANT, served: 'bbbb 7 1' })), [false, 'change', 'production'], 'this run and attempt, another commit: the build is wrong');
+  assert.deepEqual(pick(first({ want: WANT, served: 'cccc 3 1' })), [false, 'infra', 'deploy-unconfirmed'], 'an earlier run: the deploy never took');
+  assert.deepEqual(pick(first({ want: WANT, served: 'aaaa 7 2' })), [false, 'infra', 'deploy-unconfirmed'], 'another attempt of this run');
+  assert.deepEqual(pick(first({ want: WANT, served: 'unreadable' })), [false, 'infra', 'observation-unavailable'], 'nobody answered');
+});
+
+test('production: that step failed and its report is missing, or in words nobody knows: not a verdict', () => {
+  for (const report of [null, undefined, {}, { want: WANT }, { served: 'bbbb 7 1' }, { want: WANT, served: '' }, { want: WANT, served: 'bbbb' }, { want: 'aaaa', served: 'bbbb 7 1' }, { want: WANT, served: WANT }, { want: 7, served: 8 }]) {
+    assert.deepEqual(pick(first(report)), [false, 'infra', 'deploy-incomplete'], JSON.stringify(report));
   }
 });
 
@@ -79,10 +96,18 @@ test('production: the deploy step failed, the verify job failed while installing
 
 test('the lab lane\'s mock production is read by its own step names', () => {
   const L = VERDICTS.labProduction;
-  const jobs = [job(L.verifyJob, 'failure', [failed(L.verdictSteps[0])])];
-  assert.deepEqual(pick(classifyDeploy({ run: { id: 10, conclusion: 'failure' }, jobs, names: L })), [false, 'change', 'production']);
+  const jobs = [job(L.verifyJob, 'failure', [failed(L.servedStep)])];
+  const report = { want: 'aaaa 9 1', served: 'bbbb 9 1' };
+  assert.deepEqual(pick(classifyDeploy({ run: { id: 10, conclusion: 'failure' }, jobs, names: L, report })), [false, 'change', 'production']);
   // The public site's names do not blame anything in the mock, and the reverse.
-  assert.deepEqual(pick(classifyDeploy({ run: { id: 10, conclusion: 'failure' }, jobs, names: P })), [false, 'infra', 'deploy-incomplete']);
+  assert.deepEqual(pick(classifyDeploy({ run: { id: 10, conclusion: 'failure' }, jobs, names: P, report })), [false, 'infra', 'deploy-incomplete']);
+});
+
+test('staging: a report that names no stage is a gate that did not finish, not a verdict', () => {
+  // `no-verdict` is what queue/verdict.mjs writes when the gate's log has no result line.
+  for (const verdict of [{}, { verdict: 'FAIL', stage: 'no-verdict' }, { verdict: 'FAIL', stage: null }, { verdict: 'pass' }]) {
+    assert.deepEqual(pick(staging({ run: { id: 12, conclusion: 'failure' }, verdict })), [false, 'infra', 'runner-lost'], JSON.stringify(verdict));
+  }
 });
 
 test('a result nobody classified is the platform\'s: not knowing is not a verdict', () => {

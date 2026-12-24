@@ -15,6 +15,7 @@ import { Lab, workDir } from './lab.mjs';
 import { config, LABEL } from './driver.mjs';
 import { laneNamed, otherLanes } from './lanes.mjs';
 import { localScenario, plan } from './scenario.mjs';
+import { INFRA } from './failure.mjs';
 
 const WORK = workDir();
 const FAULT = process.env.QUEUE_FAULT || '';
@@ -879,11 +880,19 @@ test('T35', 'stacked is decided from commits: a parent that was amended, one tha
 });
 
 // ---- the platform failing (queue/failure.mjs; docs/queue-model.md, section 13). Each case plants a failure
-// that says nothing about any change, and names the state it must end in. In all of them: nothing is ejected.
+// that says nothing about any change, and names the state it must end in. In all of them nothing is ejected
+// for it. The failures are planted in GitHub's terms, below both ways in (queue/forge-fake.mjs), and each of
+// these cases is run twice in the main lane: with the stand-in as the driver's forge, and with the real
+// adapter over a stand-in for GitHub (QUEUE_ADAPTER=github). The same assertions must hold for both.
 
+const ADAPTER = process.env.QUEUE_ADAPTER || 'fake';
+// How many times the adapter itself asks before it gives up on a read: the stand-in once, the real one five times.
+const OWN_TRIES = ADAPTER === 'github' ? 5 : 1;
 const untouched = (lab, n) => [lab.forge.state(n), lab.labels(n), lab.comments(n)];
 const QUEUED = ['open', ['queue'], ''];
 const fired = (lab, op) => lab.forge.calls.infra.filter((call) => call.op === op).length;
+const told = (lab, n) => lab.forge.prs.get(n).comments.length;
+const red = { checks: { gate: 'failure', selftest: 'success' } };
 
 test('T36', 'the forge answers 5xx: a read or a label is asked again, a comment is never posted twice, a landing nobody was told of is told by the next run; a forge that stays down ends the run and ejects nothing', async (t, lab) => {
   // 1. Calls fail and then answer. The run goes through, and the log has nothing to say about it.
@@ -894,87 +903,91 @@ test('T36', 'the forge answers 5xx: a read or a label is asked again, a comment 
   let result = await lab.drive();
   t.equal('1: the run ends idle', result.state, 'idle');
   t.equal('1: each planted failure fired, and each was asked again', [fired(lab, 'queued'), fired(lab, 'checks'), fired(lab, 'label')], [2, 1, 1]);
-  t.equal('1: #1 landed and was told once', [lab.forge.state(1), lab.labels(1), lab.forge.prs.get(1).comments.length], ['merged', [LABEL.landed], 1]);
+  t.equal('1: #1 landed and was told once', [lab.forge.state(1), lab.labels(1), told(lab, 1)], ['merged', [LABEL.landed], 1]);
   t.equal('1: nothing in the log but the landing', lab.kinds(), ['clear', 'intent', 'landed']);
   invariants(t, lab);
   // 2. A comment is posted and the answer is a server error: it arrived, so it is not posted again.
   //    One that did not arrive is posted again, once.
-  lab.pr('feat: red gate', file('two'), { checks: { gate: 'failure', selftest: 'success' } });
+  lab.pr('feat: red gate', file('two'), red);
   lab.forge.plant('comment', { applied: true });
   await lab.drive();
-  t.equal('2: a comment that arrived is not posted twice', [lab.labels(2), lab.forge.prs.get(2).comments.length], [[LABEL.ejected], 1]);
-  lab.pr('feat: red gate too', file('three'), { checks: { gate: 'failure', selftest: 'success' } });
+  t.equal('2: a comment that arrived is not posted twice', [lab.labels(2), told(lab, 2)], [[LABEL.ejected], 1]);
+  lab.pr('feat: red gate too', file('three'), red);
   lab.forge.plant('comment');
   await lab.drive();
-  t.equal('2: a comment that did not arrive is posted again, once', [lab.labels(3), lab.forge.prs.get(3).comments.length], [[LABEL.ejected], 1]);
+  t.equal('2: a comment that did not arrive is posted again, once', [lab.labels(3), told(lab, 3)], [[LABEL.ejected], 1]);
   invariants(t, lab);
   // 3. The forge fails after the landing push. The landing is a fact: nothing is undone, and the next run tells the pull request.
   lab.pr('feat: four', file('four'));
   lab.forge.plant('comment', { times: 3 });
   result = await lab.drive();
   t.equal('3: it landed, and production was not rolled back for a comment', [result.state, lab.forge.state(4), lab.deploys().at(-1)], ['idle', 'merged', 'group:ok']);
-  t.equal('3: it has not been told yet', [lab.labels(4), lab.forge.prs.get(4).comments.length], [['queue'], 0]);
+  t.equal('3: it has not been told yet', [lab.labels(4), told(lab, 4)], [['queue'], 0]);
   const note = lab.records().at(-1);
-  t.equal('3: the log says the telling failed, and for whom', [note.kind, note.class, note.where, note.what, note.ended || false, note.prs.map((pr) => pr.number)], ['infra', 'infra', 'announce', 'forge-unavailable', false, [4]]);
+  t.equal('3: the log says the telling failed, for whom, and that it is owed', [note.kind, note.class, note.where, note.what, note.ended || false, note.untold, note.prs.map((pr) => pr.number)], ['infra', 'infra', 'announce', 'forge-unavailable', false, true, [4]]);
   result = await lab.drive();
-  t.equal('3: the next run tells it, once', [result.state, lab.labels(4), lab.forge.prs.get(4).comments.length], ['idle', [LABEL.landed], 1]);
+  t.equal('3: the next run tells it, once, and says in the log that it has', [result.state, lab.labels(4), told(lab, 4), lab.kinds().at(-1)], ['idle', [LABEL.landed], 1, 'told']);
   invariants(t, lab);
   //    The same when the comment arrived and the label did not: the next run adds the label and does not comment again.
-  lab.pr('feat: four and a half', file('four-and-a-half'));
+  lab.pr('feat: five', file('five'));
   lab.forge.plant('label', { times: 3 });
   await lab.drive();
-  t.equal('3: commented, not labelled', [lab.forge.state(5), lab.labels(5), lab.forge.prs.get(5).comments.length], ['merged', ['queue'], 1]);
+  t.equal('3: commented, not labelled', [lab.forge.state(5), lab.labels(5), told(lab, 5)], ['merged', ['queue'], 1]);
   await lab.drive();
-  t.equal('3: the next run labels it and does not comment twice', [lab.labels(5), lab.forge.prs.get(5).comments.length], [[LABEL.landed], 1]);
+  t.equal('3: the next run labels it and does not comment twice', [lab.labels(5), told(lab, 5)], [[LABEL.landed], 1]);
+  invariants(t, lab);
+  //    And when the driver itself dies between the landing push and the telling, no record says anything is owed:
+  //    the last landing's label does.
+  lab.pr('feat: six', file('six'));
+  let died = '';
+  await lab.drive({ hooks: { afterLand: () => { throw new Error('planted crash'); } } }).catch((error) => { died = error.message; });
+  t.equal('3: the driver died after the push', [died, lab.forge.state(6), lab.labels(6), told(lab, 6)], ['planted crash', 'merged', ['queue'], 0]);
+  await lab.drive();
+  t.equal('3: the next run finds the last landing untold and tells it', [lab.labels(6), told(lab, 6)], [[LABEL.landed], 1]);
   invariants(t, lab);
   // 4. The forge stays down: the run ends in a recorded state and nothing was done to anybody.
-  lab.pr('feat: six', file('six'));
+  lab.pr('feat: seven', file('seven'));
   const asked = fired(lab, 'queued');
   lab.forge.plant('queued', { times: 99 });
   result = await lab.drive();
   t.equal('4: the run ends for the platform, and says what failed', [result.state, result.reason], ['infra', 'forge-unavailable']);
-  t.equal('4: asked once, and ASK_RETRIES times more', fired(lab, 'queued') - asked, 3);
-  t.equal('4: #6 is where it was', untouched(lab, 6), QUEUED);
+  t.equal('4: asked once and ASK_RETRIES times more, each as often as the adapter itself asks', fired(lab, 'queued') - asked, 3 * OWN_TRIES);
+  t.equal('4: #7 is where it was', untouched(lab, 7), QUEUED);
   const ended = lab.records().at(-1);
   t.equal('4: the record', [ended.kind, ended.class, ended.where, ended.what, ended.ended, ended.row], ['infra', 'infra', 'admission', 'forge-unavailable', true, 1]);
   invariants(t, lab);
   lab.forge.infra = [];
   result = await lab.drive();
-  t.equal('4: when the forge answers again, it lands', [result.state, lab.forge.state(6)], ['idle', 'merged']);
+  t.equal('4: when the forge answers again, it lands', [result.state, lab.forge.state(7)], ['idle', 'merged']);
   invariants(t, lab);
 });
 
-test('T37', 'a staging run ends with no verdict (its runner was lost): the group is validated again, not split and not charged; runs that keep ending so halt the queue for a person, with every change still queued', async (t, lab) => {
+test('T37', 'a staging run ends with no verdict (its runner was lost): once, the same group is validated again; when the base alone, with no change on it, gets no verdict either, it is the platform: halt, and nobody is ejected', async (t, lab) => {
   for (const n of [1, 2, 3]) lab.pr(`feat: change ${n}`, file(`c${n}`));
   lab.forge.plant('validate', { what: 'runner-lost' });
   let result = await lab.drive();
   t.equal('once: the run ends idle', result.state, 'idle');
   t.equal('once: the same group is validated again, whole', lab.validations(), ['1+2+3', '1+2+3']);
-  t.equal('once: the log notes it and has no split, retry or ejection', lab.kinds(), ['clear', 'infra', 'intent', 'landed']);
+  t.equal('once: the log notes it and has no split, retry, control or ejection', lab.kinds(), ['clear', 'infra', 'intent', 'landed']);
   const noted = lab.records()[1];
   t.equal('once: the note', [noted.class, noted.where, noted.what, noted.again, noted.prs.map((pr) => pr.number)], ['infra', 'staging', 'runner-lost', true, [1, 2, 3]]);
-  t.equal('once: all three landed, told only that', [1, 2, 3].map((n) => [lab.forge.state(n), lab.labels(n), lab.forge.prs.get(n).comments.length]), [1, 2, 3].map(() => ['merged', [LABEL.landed], 1]));
+  t.equal('once: all three landed, told only that', [1, 2, 3].map((n) => [lab.forge.state(n), lab.labels(n), told(lab, n)]), [1, 2, 3].map(() => ['merged', [LABEL.landed], 1]));
   t.check('once: a landing after a platform failure is not marked as a retry of the change', !lab.records().at(-1).after_retry);
   invariants(t, lab);
-  // It keeps happening. Each run tries once more (INFRA_RETRIES) and ends; nothing is split, nothing ejected.
+  // An outage: every staging run is lost, whatever is in it. The group, the group again, then the base alone.
   for (const n of [4, 5]) lab.pr(`feat: change ${n}`, file(`c${n}`));
   lab.forge.plant('validate', { what: 'runner-lost', times: 99 });
   const before = [lab.main(), lab.tag()];
   result = await lab.drive();
-  t.equal('again: the run ends for the platform', [result.state, result.reason], ['infra', 'runner-lost']);
-  t.equal('again: validated twice as one group, never split', lab.validations().slice(2), ['4+5', '4+5']);
-  t.equal('again: #4 and #5 are where they were', [4, 5].map((n) => untouched(lab, n)), [QUEUED, QUEUED]);
-  t.equal('again: nothing moved and nothing was deployed', [[lab.main(), lab.tag()], lab.deploys().length], [before, 1]);
-  t.equal('again: the log: tried again, then ended', lab.records().slice(-2).map((r) => [r.kind, Boolean(r.again), Boolean(r.ended), r.row || 0]), [['infra', true, false, 0], ['infra', false, true, 1]]);
-  invariants(t, lab);
-  result = await lab.drive();
-  t.equal('a second run in a row ends the same way', [result.state, lab.records().at(-1).row], ['infra', 2]);
-  invariants(t, lab);
-  result = await lab.drive();
-  t.equal('the third run in a row (INFRA_LIMIT) halts the queue', [result.state, result.reason], ['halted', 'infra']);
-  t.check('the halt names what failed and says nothing was ejected', /runner-lost/.test(lab.records().at(-1).detail) && /No change was ejected/.test(lab.records().at(-1).detail), lab.records().at(-1).detail);
-  t.equal('still: #4 and #5 are where they were', [4, 5].map((n) => untouched(lab, n)), [QUEUED, QUEUED]);
-  t.check('still: nothing was ever split, retried as a failure or ejected', !lab.kinds().some((kind) => /^(split|retry|ejected)/.test(kind)));
+  t.equal('outage: halted, for the platform', [result.state, result.reason], ['halted', 'infra']);
+  t.equal('outage: the group twice, then the control', lab.validations().slice(2), ['4+5', '4+5', 'control']);
+  t.equal('outage: the log', lab.kinds().slice(-4), ['infra', 'infra', 'control', 'halt:infra']);
+  const control = lab.records().at(-2);
+  t.equal('outage: the control was of the base alone, and gave no verdict', [control.base, control.outcome, control.after.map((pr) => pr.number)], [before[0], 'no-verdict', [4, 5]]);
+  t.check('outage: the halt says it is the platform and that nothing was ejected', /It is the platform, not a change/.test(lab.records().at(-1).detail) && /No change was ejected/.test(lab.records().at(-1).detail), lab.records().at(-1).detail);
+  t.equal('outage: #4 and #5 are where they were', [4, 5].map((n) => untouched(lab, n)), [QUEUED, QUEUED]);
+  t.equal('outage: nothing moved and nothing was deployed', [[lab.main(), lab.tag()], lab.deploys().length], [before, 1]);
+  t.check('outage: nothing was split, retried as a failure or ejected', !lab.kinds().some((kind) => /^(split|retry|ejected)/.test(kind)));
   invariants(t, lab, { halted: 'infra' });
   // The runners are back; a person clears; the changes land from where they stood.
   lab.forge.infra = [];
@@ -984,7 +997,7 @@ test('T37', 'a staging run ends with no verdict (its runner was lost): the group
   invariants(t, lab);
 });
 
-test('T38', 'a status that never arrives: a staging run that never reports ends the run, is not started again in it, and blames nothing; a queued head whose check never reports keeps its place and its author is told once', async (t, lab) => {
+test('T38', 'a status that never arrives: a staging run that never reports ends the run, is not started again in it, and blames nothing; a queued head whose check never reports keeps its place and its author is told once; INFRA_LIMIT such runs one after another halt the queue', async (t, lab) => {
   lab.pr('feat: one', file('one'));
   lab.forge.plant('validate', { what: 'run-timeout' });
   let result = await lab.drive();
@@ -1006,29 +1019,49 @@ test('T38', 'a status that never arrives: a staging run that never reports ends 
   t.equal('30 minutes: passed over without a word, and the run is not a failed one', [result.state, untouched(lab, n)], ['idle', QUEUED]);
   t.check('30 minutes: the run says which check', lab.lines.some((line) => line.includes(`#${n} passed over`) && line.includes('selftest')), lab.lines.slice(-3).join(' | '));
   result = await lab.drive({ clock: after(121) });
-  t.equal('past PENDING_MINUTES: still queued, and told', [result.state, lab.labels(n), lab.forge.prs.get(n).comments.length], ['idle', ['queue'], 1]);
+  t.equal('past PENDING_MINUTES: still queued, and told', [result.state, lab.labels(n), told(lab, n)], ['idle', ['queue'], 1]);
   t.check('it is told which check, and that it keeps its place', lab.comments(n).includes('`selftest`') && lab.comments(n).includes('keeps its place'), lab.comments(n));
   const missing = lab.records().at(-1);
   t.equal('the log has it, as the platform\'s and not as the end of a run', [missing.kind, missing.class, missing.what, Boolean(missing.ended)], ['infra', 'infra', 'status-missing', false]);
   await lab.drive({ clock: after(500) });
-  t.equal('it is told once for that head, not once a run', [lab.forge.prs.get(n).comments.length, lab.kinds().filter((kind) => kind === 'infra').length], [1, 2]);
+  t.equal('it is told once for that head, not once a run', [told(lab, n), lab.kinds().filter((kind) => kind === 'infra').length], [1, 2]);
   lab.forge.reported(n, lab.forge.prs.get(n).head, { selftest: 'success' });
   result = await lab.drive({ clock: after(501) });
   t.equal('the check reports: it is admitted and lands', [result.state, lab.forge.state(n)], ['idle', 'merged']);
   invariants(t, lab);
+  // Run after run ends for the platform, with nothing that could be held against a change. At INFRA_LIMIT: halt.
+  const m = lab.pr('feat: three', file('three'));
+  for (const row of [1, 2]) {
+    lab.forge.plant('validate', { what: 'run-timeout' });
+    result = await lab.drive();
+    t.equal(`run ${row} in a row ends for the platform`, [result.state, lab.records().at(-1).row], ['infra', row]);
+    invariants(t, lab);
+  }
+  lab.forge.plant('validate', { what: 'run-timeout' });
+  result = await lab.drive();
+  t.equal('the third run in a row (INFRA_LIMIT) halts the queue', [result.state, result.reason], ['halted', 'infra']);
+  t.equal('and the change is where it was', untouched(lab, m), QUEUED);
+  invariants(t, lab, { halted: 'infra' });
 });
 
-test('T39', 'a deploy half applied: reported and not served; served and not verified; served, and the rollback cannot be started. Nothing lands on a report alone, production is put back or the log says it is in doubt, and nothing is ejected', async (t, lab) => {
+test('T39', 'a deploy half applied: the step that asks finds an earlier deploy; the run is green and production was never given the commit; the commit is there and nothing verified it; the rollback cannot be started. Nothing lands on a report alone, production is put back or the log says it is in doubt, and nothing is ejected', async (t, lab) => {
   const env = { INFRA_LIMIT: '9' };
   lab.pr('feat: one', file('one'));
   const before = lab.main();
-  // 1. The deploy run is green and production still serves what it served.
-  lab.forge.plant('deploy', { what: 'deploy-unconfirmed', mode: 'group' });
+  // 1. As GitHub shows it: the deploy step is green, the edge still serves the earlier deploy, and the step that asks says so.
+  lab.forge.plant('deploy', { what: 'not-served', mode: 'group' });
   let result = await lab.drive({ env });
   t.equal('1: the run ends for the platform', [result.state, result.reason], ['infra', 'deploy-unconfirmed']);
-  t.equal('1: nothing landed on the run\'s report', [lab.main(), lab.tag(), lab.forge.state(1)], [before, before, 'open']);
-  t.equal('1: production was put back by a rollback of its own, and serves the tag', [lab.deploys(), lab.forge.production.serving], [['group:ok', 'rollback:ok'], before]);
+  t.equal('1: nothing landed', [lab.main(), lab.tag(), lab.forge.state(1)], [before, before, 'open']);
+  t.equal('1: production was put back by a rollback of its own, and serves the tag', [lab.deploys(), lab.forge.production.serving], [['group:fail', 'rollback:ok'], before]);
   t.equal('1: the log', lab.kinds(), ['clear', 'intent', 'rolled-back:infra', 'infra']);
+  t.equal('1: #1 is where it was: a deploy that never took is not a production verdict', untouched(lab, 1), QUEUED);
+  invariants(t, lab);
+  //    The same from the other side: the whole run is green and production was never given the commit. Not a shape
+  //    seen on GitHub (the step that asks would have failed): the driver does not take the run's word for it.
+  lab.forge.plant('deploy', { what: 'deploy-unconfirmed', mode: 'group' });
+  result = await lab.drive({ env });
+  t.equal('1: a green run and no commit: not landed on the run\'s report', [result.state, result.reason, lab.main(), lab.deploys().slice(-2)], ['infra', 'deploy-unconfirmed', before, ['group:ok', 'rollback:ok']]);
   t.equal('1: #1 is where it was', untouched(lab, 1), QUEUED);
   invariants(t, lab);
   // 2. The other way: the run ended before verifying anything, with the commit already on production.
@@ -1037,7 +1070,7 @@ test('T39', 'a deploy half applied: reported and not served; served and not veri
   t.equal('2: the run ends for the platform', [result.state, result.reason], ['infra', 'deploy-incomplete']);
   t.equal('2: production is back on the tag; nothing landed', [lab.forge.production.serving, lab.main(), lab.tag()], [before, before, before]);
   t.equal('2: the log', lab.kinds().slice(-3), ['intent', 'rolled-back:infra', 'infra']);
-  t.equal('2: #1 is where it was; a deploy that never verified is not a production verdict', untouched(lab, 1), QUEUED);
+  t.equal('2: #1 is where it was', untouched(lab, 1), QUEUED);
   invariants(t, lab);
   // 3. The same, and the rollback cannot be started either. Nobody can say production is back, so nothing says it is.
   lab.forge.plant('deploy', { what: 'deploy-incomplete', mode: 'group', served: true });
@@ -1050,11 +1083,11 @@ test('T39', 'a deploy half applied: reported and not served; served and not veri
   // 4. The next run reads the intent, puts production back, and then lands the change in the ordinary way.
   result = await lab.drive({ env });
   t.equal('4: recovered, then landed', [result.state, lab.kinds().slice(-3), lab.forge.state(1)], ['idle', ['rolled-back:recovered', 'intent', 'landed'], 'merged']);
-  t.equal('4: told once, that it landed', [lab.labels(1), lab.forge.prs.get(1).comments.length], [[LABEL.landed], 1]);
+  t.equal('4: told once, that it landed', [lab.labels(1), told(lab, 1)], [[LABEL.landed], 1]);
   invariants(t, lab);
 });
 
-test('T40', 'a workflow cannot be started: staging is asked again a bounded number of times; a deploy that never started leaves production where it was; nothing is ejected', async (t, lab) => {
+test('T40', 'a workflow cannot be started: staging is asked again a bounded number of times; a deploy that never started leaves production where it was; nothing is ejected; and a landing ends the row', async (t, lab) => {
   lab.pr('feat: one', file('one'));
   lab.forge.plant('validate', { what: 'dispatch-refused' });
   let result = await lab.drive();
@@ -1066,7 +1099,7 @@ test('T40', 'a workflow cannot be started: staging is asked again a bounded numb
   lab.forge.plant('validate', { what: 'dispatch-refused', times: 99 });
   result = await lab.drive();
   t.equal('refused every time: the run ends for the platform', [result.state, result.reason], ['infra', 'dispatch-refused']);
-  t.equal('refused every time: asked once, and INFRA_RETRIES times more', lab.forge.calls.validate.slice(2).map((call) => call.infra), ['dispatch-refused', 'dispatch-refused']);
+  t.equal('refused every time: asked once, and INFRA_RETRIES times more; no control, for nothing ran', lab.forge.calls.validate.slice(2).map((call) => call.infra), ['dispatch-refused', 'dispatch-refused']);
   t.equal('refused every time: #2 is where it was, and production was never touched', [untouched(lab, 2), lab.deploys().length], [QUEUED, 1]);
   invariants(t, lab);
   // The deploy cannot be started. Nothing was deployed; production is confirmed on the tag all the same.
@@ -1092,28 +1125,32 @@ test('T40', 'a workflow cannot be started: staging is asked again a bounded numb
   invariants(t, lab);
 });
 
-test('T41', 'nobody can say what production serves: with no answer nothing is admitted, and no answer after a deploy never promotes it', async (t, lab) => {
+test('T41', 'production cannot be read: at the door, nothing is admitted; after a deploy, nothing is promoted', async (t, lab) => {
   const env = { INFRA_LIMIT: '9' };
   lab.pr('feat: one', file('one'));
   const before = lab.main();
-  lab.forge.plant('productionServing', { times: 99 });
+  // At the door: the read every run begins with.
+  lab.forge.plant('productionServing', { times: 999 });
   let result = await lab.drive({ env });
-  t.equal('no answer before admitting: the run ends for the platform', [result.state, result.reason, lab.records().at(-1).where], ['infra', 'observation-unavailable', 'checkpoint']);
-  t.equal('no answer before admitting: nothing was validated or deployed; #1 is where it was', [lab.validations(), lab.deploys(), untouched(lab, 1)], [[], [], QUEUED]);
+  t.equal('at the door: the run ends for the platform', [result.state, result.reason, lab.records().at(-1).where], ['infra', 'observation-unavailable', 'checkpoint']);
+  t.equal('at the door: nothing was admitted, validated or deployed; #1 is where it was', [lab.validations(), lab.deploys(), untouched(lab, 1)], [[], [], QUEUED]);
   invariants(t, lab);
-  // The three reads before the deploy answer; the one after it does not.
+  // After a deploy: readable until the group is on production, unreadable while it is, readable again once the rollback has put the tag back.
   lab.forge.infra = [];
-  lab.forge.plant('productionServing', { after: 3 });
+  lab.forge.plant('productionServing', { when: (forge) => forge.lastDeploy?.mode === 'group' });
   result = await lab.drive({ env });
-  t.equal('no answer after the deploy: the run ends for the platform', [result.state, result.reason, lab.records().at(-1).where], ['infra', 'observation-unavailable', 'production']);
-  t.equal('no answer after the deploy: not landed; production put back and read back', [lab.main(), lab.tag(), lab.forge.production.serving, lab.deploys()], [before, before, before, ['group:ok', 'rollback:ok']]);
-  t.equal('no answer after the deploy: the log', lab.kinds().slice(-3), ['intent', 'rolled-back:infra', 'infra']);
-  t.equal('no answer after the deploy: #1 is where it was', untouched(lab, 1), QUEUED);
+  t.equal('after a deploy: the run ends for the platform', [result.state, result.reason, lab.records().at(-1).where], ['infra', 'observation-unavailable', 'production']);
+  t.equal('after a deploy: not promoted; production put back and read back', [lab.main(), lab.tag(), lab.forge.production.serving, lab.deploys()], [before, before, before, ['group:ok', 'rollback:ok']]);
+  t.equal('after a deploy: the log', lab.kinds().slice(-3), ['intent', 'rolled-back:infra', 'infra']);
+  t.equal('after a deploy: #1 is where it was', untouched(lab, 1), QUEUED);
   invariants(t, lab);
   // Nor after the rollback: the rollback run's own verification is then what is known, and the record says rolled back.
-  lab.forge.plant('productionServing', { after: 3, times: 2 });
+  lab.forge.infra = [];
+  const deployed = lab.forge.calls.deploy.length;
+  lab.forge.plant('productionServing', { when: (forge) => forge.calls.deploy.length > deployed });
   result = await lab.drive({ env });
-  t.equal('no answer after the rollback either: still not landed, production on the tag', [result.state, lab.main(), lab.forge.production.serving, lab.kinds().slice(-3)], ['infra', before, before, ['intent', 'rolled-back:infra', 'infra']]);
+  t.equal('no answer after the rollback either: still not promoted, production on the tag', [result.state, lab.main(), lab.forge.production.serving, lab.kinds().slice(-3)], ['infra', before, before, ['intent', 'rolled-back:infra', 'infra']]);
+  lab.forge.infra = [];
   invariants(t, lab);
   result = await lab.drive({ env });
   t.equal('when production can be read again, it lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
@@ -1124,14 +1161,14 @@ test('T42', 'the circuit breaker: only verdicts trip it (not the platform\'s fai
   const env = { BREAKER_THRESHOLD: '1', BREAKER_WINDOW: '10', INFRA_LIMIT: '9' };
   // 1. More platform failures than the threshold, and a rollback made for one.
   lab.pr('feat: one', file('one'));
-  lab.forge.plant('validate', { what: 'runner-lost', times: 4 });
+  lab.forge.plant('validate', { what: 'dispatch-refused', times: 4 });
   await lab.drive({ env });
   await lab.drive({ env });
   lab.forge.plant('deploy', { what: 'deploy-incomplete', mode: 'group', served: true });
   await lab.drive({ env });
   t.equal('1: five platform records and a rollback for one', [lab.kinds().filter((kind) => kind === 'infra').length, lab.kinds().filter((kind) => kind === 'rolled-back:infra').length], [5, 1]);
   // And ejections that are not a failed gate: a red check on the head, and the risk rule.
-  lab.pr('feat: red check', file('two'), { checks: { gate: 'failure', selftest: 'success' } });
+  lab.pr('feat: red check', file('two'), red);
   lab.pr('feat: nobody approved', file('three'), { approvals: 0, tier: 1 });
   for (const n of [4, 5]) lab.pr(`feat: clean ${n}`, file(`clean${n}`));
   await lab.drive({ env });
@@ -1149,7 +1186,7 @@ test('T42', 'the circuit breaker: only verdicts trip it (not the platform\'s fai
   invariants(t, lab);
   // 3. A halt, and the clear of that halt, are about the estate. The breaker stays as it was.
   lab.outside({ 'outside.txt': 'not through the queue\n' });
-  let result = await lab.drive({ env });
+  const result = await lab.drive({ env });
   t.equal('3: main moved: halted', [result.state, result.reason], ['halted', 'main-moved']);
   lab.forge.production.serving = lab.main();
   await lab.driver().clear('outside.txt reviewed and deployed by hand', 'owner');
@@ -1169,20 +1206,359 @@ test('T42', 'the circuit breaker: only verdicts trip it (not the platform\'s fai
   invariants(t, lab);
 });
 
+test('T43', 'a change that ends its own runner: no gate ever gives a verdict on it. Alone, it is run twice between two controls that pass and is ejected on that evidence; in a group it is found by halving; the others land and the queue goes on', async (t, lab) => {
+  // 1. Alone.
+  lab.pr('feat: ends its runner', { ...file('poison'), 'plant/dies-a': 'x\n' });
+  let result = await lab.drive();
+  t.equal('alone: the run ends idle: the queue goes on', result.state, 'idle');
+  t.equal('alone: twice, the base alone, twice more, the base alone again', lab.validations(), ['1', '1', 'control', '1', '1', 'control']);
+  t.equal('alone: ejected', [lab.forge.state(1), lab.labels(1)], ['open', [LABEL.ejected]]);
+  let out = lab.records().at(-1);
+  t.equal('alone: the record says evidence, and names the runs and the controls', [out.kind, out.reason, out.by, out.runs.length, out.controls.length, out.base], ['ejected', 'ends-runner', 'evidence', 2, 2, lab.main()]);
+  t.check('alone: its author is told it is evidence and not a verdict, with the runs', lab.comments(1).includes('evidence and not a verdict') && [...out.runs, ...out.controls].every((run) => lab.comments(1).includes(`run ${run}`)), lab.comments(1));
+  t.equal('alone: the log', lab.kinds(), ['clear', 'infra', 'infra', 'control', 'infra', 'infra', 'control', 'ejected:ends-runner']);
+  t.equal('alone: both controls passed, on the base', lab.records().filter((r) => r.kind === 'control').map((r) => [r.outcome, r.base]), [['passed', lab.main()], ['passed', lab.main()]]);
+  t.equal('alone: production was never touched', lab.deploys(), []);
+  invariants(t, lab);
+  // 2. Third of four. The group, the group again, a control; then halves, each judged the same way.
+  lab.pr('feat: clean a', file('a'));
+  lab.pr('feat: clean b', file('b'));
+  lab.pr('feat: ends its runner too', { ...file('poison2'), 'plant/dies-b': 'x\n' });
+  lab.pr('feat: clean c', file('c'));
+  const seen = lab.validations().length;
+  result = await lab.drive();
+  t.equal('in a group: the run ends idle', result.state, 'idle');
+  t.equal('in a group: eleven staging runs, three of them controls', lab.validations().slice(seen), ['2+3+4+5', '2+3+4+5', 'control', '2+3', '4+5', '4+5', 'control', '4', '4', 'control', '5']);
+  t.equal('in a group: the three clean changes landed', [2, 3, 5].map((n) => [lab.forge.state(n), lab.labels(n)]), [2, 3, 5].map(() => ['merged', [LABEL.landed]]));
+  out = lab.records().filter((r) => r.kind === 'ejected').at(-1);
+  t.equal('in a group: only the one that ends its runner is ejected, on evidence', [lab.forge.state(4), lab.labels(4), out.reason, out.by, out.prs[0].number], ['open', [LABEL.ejected], 'ends-runner', 'evidence', 4]);
+  t.equal('in a group: the splits are in the log as splits for no verdict', lab.records().filter((r) => r.kind === 'split').map((r) => [r.stage, r.prs.map((pr) => pr.number)]), [['no-verdict', [2, 3, 4, 5]], ['no-verdict', [4, 5]]]);
+  t.equal('in a group: two landings, nothing rolled back', lab.deploys(), ['group:ok', 'group:ok']);
+  invariants(t, lab);
+});
+
+test('T44', 'two changes whose staging run ends with no verdict only when they are together: the group is halved against a control, the first lands, and the second, alone on top of it, is the one the evidence names', async (t, lab) => {
+  lab.pr('feat: half of a pair', { ...file('left'), 'plant/dies-with-left': 'x\n' });
+  lab.pr('feat: the other half', { ...file('right'), 'plant/dies-with-right': 'x\n' });
+  lab.pr('feat: clean', file('clean'));
+  const result = await lab.drive();
+  t.equal('the run ends idle', result.state, 'idle');
+  t.equal('the group twice, a control, the pair twice, a control, the first alone, the second twice on top of it, a control, the third', lab.validations(), ['1+2+3', '1+2+3', 'control', '1+2', '1+2', 'control', '1', '2', '2', 'control', '3']);
+  t.equal('#1 and #3 landed', [1, 3].map((n) => [lab.forge.state(n), lab.labels(n)]), [['merged', [LABEL.landed]], ['merged', [LABEL.landed]]]);
+  const out = lab.records().find((r) => r.kind === 'ejected');
+  t.equal('#2 is ejected on evidence, against a base that holds #1', [lab.forge.state(2), lab.labels(2), out.reason, out.by, lab.has(out.base, 'files/left.txt')], ['open', [LABEL.ejected], 'ends-runner', 'evidence', true]);
+  t.check('nothing of #2 is on main', !lab.has(lab.main(), 'files/right.txt'));
+  t.equal('the last control was of main with #1 on it, and passed', lab.records().filter((r) => r.kind === 'control').map((r) => r.outcome), ['passed', 'passed', 'passed']);
+  invariants(t, lab);
+});
+
+test('T45', 'the step that asks what production serves fails. Only a build that says it is another commit is a verdict; an earlier deploy still served, or no answer, costs a change nothing, even one that stands alone', async (t, lab) => {
+  const env = { INFRA_LIMIT: '9' };
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  lab.forge.plant('deploy', { what: 'not-served', mode: 'group' });
+  let result = await lab.drive({ env });
+  t.equal('an earlier deploy is still served: the platform', [result.state, result.reason, untouched(lab, 1)], ['infra', 'deploy-unconfirmed', QUEUED]);
+  lab.forge.plant('deploy', { what: 'unreadable', mode: 'group' });
+  result = await lab.drive({ env });
+  t.equal('nobody answered: the platform', [result.state, result.reason, untouched(lab, 1)], ['infra', 'observation-unavailable', QUEUED]);
+  t.equal('production is back on the tag both times, and nothing landed', [lab.forge.production.serving, lab.main(), lab.deploys()], [before, before, ['group:fail', 'rollback:ok', 'group:fail', 'rollback:ok']]);
+  t.check('neither is in the log as a production verdict, and the breaker has nothing to count', !lab.kinds().some((kind) => kind === 'ejected:production' || kind === 'rolled-back:production' || kind === 'breaker-trip'));
+  invariants(t, lab);
+  result = await lab.drive({ env });
+  t.equal('it lands when the deploy takes', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  invariants(t, lab);
+  // The same step, failing because the build this run deployed says it is another commit: that is a verdict.
+  lab.pr('feat: wrong build in production', { ...file('wrong'), 'fault.json': '{"fault": "wrong-sha"}\n' });
+  result = await lab.drive({ env });
+  t.equal('a build that says it is another commit: ejected, with no retry', [result.state, lab.labels(2), lab.kinds().slice(-3)], ['idle', [LABEL.ejected], ['intent', 'rolled-back:production', 'ejected:production']]);
+  invariants(t, lab);
+});
+
+test('T46', 'an answer that is neither yes nor no, about a change already in a group: the risk rule cannot be run, a check is running again; and at the door a check that was cancelled, timed out or went stale. None of them ejects', async (t, lab) => {
+  const env = { INFRA_LIMIT: '9' };
+  // 1. The risk rule cannot be run at the second look, after staging.
+  lab.pr('feat: one', file('one'));
+  lab.forge.plant('risk', { when: (forge) => forge.calls.validate.length > 0 });
+  let result = await lab.drive({ env });
+  t.equal('second look: the run ends for the platform', [result.state, result.reason], ['infra', 'rule-unavailable']);
+  t.equal('second look: #1 is where it was, and nothing was deployed', [untouched(lab, 1), lab.deploys()], [QUEUED, []]);
+  t.check('second look: nobody was told that not enough people had approved', !lab.kinds().some((kind) => kind.startsWith('ejected')));
+  invariants(t, lab);
+  // 2. And at the third look, after the deploy: production is put back, and nobody is ejected.
+  lab.forge.infra = [];
+  lab.forge.plant('risk', { when: (forge) => forge.calls.deploy.length > 0 });
+  result = await lab.drive({ env });
+  t.equal('third look: the run ends for the platform', [result.state, result.reason, lab.kinds().slice(-3)], ['infra', 'rule-unavailable', ['intent', 'rolled-back:infra', 'infra']]);
+  t.equal('third look: #1 is where it was; production is on the tag', [untouched(lab, 1), lab.forge.production.serving], [QUEUED, lab.tag()]);
+  invariants(t, lab);
+  lab.forge.infra = [];
+  // 3. A check on an admitted head starts running again while staging runs. That head is left out of the group, not out of the queue.
+  const two = lab.pr('feat: two', file('two'));
+  const head = lab.forge.prs.get(two).head;
+  lab.forge.hooks.onRawStaging = () => { lab.forge.hooks.onRawStaging = null; lab.forge.reported(two, head, { gate: 'pending' }); };
+  const seen = lab.validations().length;
+  result = await lab.drive({ env });
+  t.equal('running again: the group goes on without it', [result.state, lab.validations().slice(seen), lab.forge.state(1)], ['idle', ['1+2', '1'], 'merged']);
+  t.equal('running again: it keeps its label and its place, and is told nothing', untouched(lab, two), QUEUED);
+  invariants(t, lab);
+  lab.forge.reported(two, head, { gate: 'success' });
+  result = await lab.drive({ env });
+  t.equal('running again: when the check is green it lands', [result.state, lab.forge.state(two)], ['idle', 'merged']);
+  invariants(t, lab);
+  // 4. At the door. Only `failure` is a verdict: a check that was cancelled, timed out, went stale or wants a person has not reported.
+  const words = ['cancelled', 'timed_out', 'stale', 'action_required', 'startup_failure'];
+  const waiting = words.map((word) => lab.pr(`feat: gate ${word}`, file(word), { checks: { gate: word, selftest: 'success' } }));
+  const failed = lab.pr('feat: gate failed', file('failed'), red);
+  const validated = lab.validations().length;
+  result = await lab.drive({ env });
+  t.equal('at the door: none of the five is ejected, admitted or told anything', [result.state, waiting.map((n) => untouched(lab, n)), lab.validations().length], ['idle', waiting.map(() => QUEUED), validated]);
+  t.equal('at the door: a failure is still a verdict', [lab.labels(failed), lab.kinds().at(-1)], [[LABEL.ejected], 'ejected:checks']);
+  invariants(t, lab);
+});
+
+test('T47', 'the forge fails while a pull request is being told it is out, or in: what it is owed is in the log, the next run pays it once, and the run does not say that nothing happened', async (t, lab) => {
+  // 1. A red check is being ejected and the comment cannot be posted.
+  lab.pr('feat: red gate', file('one'), red);
+  lab.forge.plant('comment', { times: 99 });
+  let result = await lab.drive();
+  t.equal('1: the run ends for the platform', [result.state, result.reason], ['infra', 'forge-unavailable']);
+  const owed = lab.records().at(-2);
+  t.equal('1: it is out of the queue, untold, and the log says so with the words it is owed', [lab.labels(1), told(lab, 1), lab.kinds().slice(-2), Boolean(owed.untold), owed.comment.includes('`gate` is not green')], [[LABEL.ejected], 0, ['ejected:checks', 'infra'], true, true]);
+  t.check('1: the run says a pull request left the queue and could not be told', lab.lines.some((line) => /INFRA/.test(line) && /could not be told/.test(line)) && !lab.lines.some((line) => /Nothing was ejected/.test(line)), lab.lines.filter((line) => /INFRA/.test(line)).join(' | '));
+  lab.forge.infra = [];
+  await lab.drive();
+  t.equal('1: the next run tells it, and the log says it has, and that the row of platform failures is over', [lab.labels(1), told(lab, 1), lab.kinds().slice(-2), lab.records().at(-2).of], [[LABEL.ejected], 1, ['told', 'infra-end'], owed.seq]);
+  await lab.drive();
+  t.equal('1: once', [told(lab, 1), lab.kinds().filter((kind) => kind === 'told').length], [1, 1]);
+  invariants(t, lab);
+  // 2. The label cannot be taken off either: nothing has happened to it yet, and the record still says what is owed.
+  lab.pr('feat: red gate too', file('two'), red);
+  lab.forge.plant('label', { times: 99 });
+  result = await lab.drive();
+  t.equal('2: the run ends for the platform; the label is still on', [result.state, lab.labels(2), told(lab, 2), lab.kinds().slice(-2)], ['infra', ['queue'], 0, ['ejected:checks', 'infra']]);
+  lab.forge.infra = [];
+  await lab.drive();
+  t.equal('2: the next run takes it out and tells it, once, and does not judge it a second time', [lab.labels(2), told(lab, 2), lab.kinds().filter((kind) => kind === 'ejected:checks').length], [[LABEL.ejected], 1, 2]);
+  invariants(t, lab);
+  // 3. Two groups land in one run and neither can be told. Both are owed, not only the last.
+  const env = { GROUP_MAX: '1' };
+  lab.pr('feat: three', file('three'));
+  lab.pr('feat: four', file('four'));
+  lab.forge.plant('comment', { times: 99 });
+  result = await lab.drive({ env });
+  t.equal('3: both landed, neither was told', [result.state, [3, 4].map((n) => [lab.forge.state(n), lab.labels(n), told(lab, n)])], ['idle', [['merged', ['queue'], 0], ['merged', ['queue'], 0]]]);
+  lab.forge.infra = [];
+  await lab.drive({ env });
+  t.equal('3: the next run tells both, once each', [3, 4].map((n) => [lab.labels(n), told(lab, n)]), [[[LABEL.landed], 1], [[LABEL.landed], 1]]);
+  await lab.drive({ env });
+  t.equal('3: and not again', [3, 4].map((n) => told(lab, n)), [1, 1]);
+  invariants(t, lab);
+});
+
+test('T48', 'in a row means one after another: a run that ends well ends the row. And a landing push whose answer was lost has landed', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  let result;
+  for (const row of [1, 2]) {
+    lab.forge.plant('validate', { what: 'run-timeout' });
+    result = await lab.drive();
+    t.equal(`run ${row} ends for the platform`, [result.state, lab.records().at(-1).row], ['infra', row]);
+  }
+  // Its author takes the label off. The next run reads everything, has nothing to do, and ends well.
+  lab.forge.prs.get(1).labels = [];
+  result = await lab.drive();
+  t.equal('a run that ends well, after two that did not, says so in the log', [result.state, lab.kinds().at(-1), lab.records().at(-1).after], ['idle', 'infra-end', 2]);
+  result = await lab.drive();
+  t.equal('and says it once', [result.state, lab.kinds().filter((kind) => kind === 'infra-end').length], ['idle', 1]);
+  lab.forge.relabel(1);
+  lab.forge.plant('validate', { what: 'run-timeout' });
+  result = await lab.drive();
+  t.equal('the next platform failure is the first of a new row, and the queue does not halt', [result.state, lab.records().at(-1).row, lab.ref(REFS.halt)], ['infra', 1, null]);
+  invariants(t, lab);
+  result = await lab.drive();
+  t.equal('#1 lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  invariants(t, lab);
+  // The landing push reaches the remote and its answer does not come back.
+  lab.pr('feat: two', file('two'));
+  const driver = lab.driver();
+  const push = driver.git.push.bind(driver.git);
+  let lost = 0;
+  driver.git.push = (updates, options) => {
+    const done = push(updates, options);
+    if (!done.ok || lost || !updates.some((update) => update.ref === REFS.branch)) return done;
+    lost++;
+    return { ok: false, text: 'fatal: the remote end hung up unexpectedly' };
+  };
+  result = await driver.run();
+  t.equal('the answer was lost once', lost, 1);
+  t.equal('it landed: not rolled back, not halted, told', [result.state, lab.forge.state(2), lab.labels(2), lab.kinds().at(-1), lab.deploys().at(-1)], ['idle', 'merged', [LABEL.landed], 'landed', 'group:ok']);
+  invariants(t, lab);
+});
+
+test('T51', 'three changes in a row get a production verdict: three ejections, each counted once, the breaker untouched at its default threshold, and the queue runs on in groups', async (t, lab) => {
+  for (const n of [1, 2, 3]) lab.pr(`feat: wrong build in production ${n}`, { ...file(`wrong${n}`), 'fault.json': '{"fault": "wrong-sha"}\n' });
+  let result = await lab.drive();
+  t.equal('the run ends idle: a verdict never halts the queue', [result.state, lab.ref(REFS.halt)], ['idle', null]);
+  t.equal('three ejections, each for a production verdict', [1, 2, 3].map((n) => lab.labels(n)), [[LABEL.ejected], [LABEL.ejected], [LABEL.ejected]]);
+  t.equal('and the rollbacks that went with them', [lab.kinds().filter((kind) => kind === 'ejected:production').length, lab.kinds().filter((kind) => kind === 'rolled-back:production').length > 0], [3, true]);
+  t.check('three verdicts are three, not more: the breaker is as it was (it trips above BREAKER_THRESHOLD, 3)', !lab.kinds().includes('breaker-trip'), lab.kinds().join(' '));
+  invariants(t, lab);
+  for (const n of [4, 5]) lab.pr(`feat: clean ${n}`, file(`clean${n}`));
+  const seen = lab.validations().length;
+  result = await lab.drive();
+  t.equal('the queue runs on, in groups, with nobody asked for more approvals', [result.state, lab.validations().slice(seen), [4, 5].map((n) => lab.forge.state(n)), lab.forge.calls.risk.every((call) => call.raise === 0)], ['idle', ['4+5'], ['merged', 'merged'], true]);
+  invariants(t, lab);
+  // A fourth, and the breaker does what it is for: one change at a time and a tier higher. Still no halt.
+  lab.pr('feat: wrong build in production 6', { ...file('wrong6'), 'fault.json': '{"fault": "wrong-sha"}\n' });
+  await lab.drive();
+  for (const n of [7, 8]) lab.pr(`feat: clean ${n}`, file(`clean${n}`));
+  const then = lab.validations().length;
+  result = await lab.drive();
+  t.equal('four within the window: tripped, groups of one, and still not halted', [result.state, lab.ref(REFS.halt), lab.kinds().filter((kind) => kind === 'breaker-trip').length, lab.validations().slice(then)], ['idle', null, 1, ['7', '8']]);
+  invariants(t, lab);
+});
+
+// A small random number generator with a seed, so that a failing sequence can be run again.
+const seeded = (seed) => () => { seed = (seed + 0x6D2B79F5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
+
+test('T49', 'property: no sequence of planted platform failures moves main to a commit production does not serve', async (t, lab) => {
+  const seed = Number(process.env.QUEUE_SEED) || 20261224;
+  const random = seeded(seed);
+  const pick = (list) => list[Math.floor(random() * list.length)];
+  const MENU = [
+    ...['queued', 'openHeads', 'pr', 'checks', 'statuses', 'setStatus', 'label', 'commented', 'risk'].map((op) => [op, {}]),
+    ['comment', {}], ['comment', { applied: true }], ['productionServing', {}],
+    ...['dispatch-refused', 'run-not-started', 'runner-lost', 'run-timeout'].map((what) => ['validate', { what }]),
+    ...['dispatch-refused', 'run-not-started', 'run-timeout', 'not-served', 'unreadable', 'deploy-unconfirmed'].flatMap((what) => [['deploy', { what, mode: 'group' }], ['deploy', { what, mode: 'rollback' }]]),
+    ['deploy', { what: 'deploy-incomplete', mode: 'group', served: true }], ['deploy', { what: 'deploy-incomplete', mode: 'group' }], ['deploy', { what: 'deploy-incomplete', mode: 'rollback' }],
+  ];
+  const KINDS = [() => file(`clean-${random()}`), () => file(`clean-${random()}`), () => ({ ...file(`dies-${random()}`), [`plant/dies-${Math.floor(random() * 1e6)}`]: 'x\n' }), () => ({ ...file(`flaky-${random()}`), [`plant/flaky-${Math.floor(random() * 1e6)}`]: '1\n' }), () => ({ ...file(`wrong-${random()}`), 'fault.json': '{"fault": "wrong-sha"}\n' })];
+  const env = { INFRA_LIMIT: '2' };
+  let landings = 0;
+  for (let round = 1; round <= 14; round++) {
+    const story = [];
+    // wrong-sha is a file every such change adds: one at a time, or two of them conflict and the round says nothing.
+    for (let n = 1 + Math.floor(random() * 2); n > 0; n--) lab.pr(`feat: round ${round}`, pick(KINDS)());
+    for (let n = Math.floor(random() * 4); n > 0; n--) {
+      const [op, how] = pick(MENU);
+      const times = pick([1, 1, 2, 3, 40]);
+      lab.forge.plant(op, { ...how, times, after: Math.floor(random() * 3) });
+      story.push(`${op}${how.what ? `:${how.what}` : ''}${how.mode ? `/${how.mode}` : ''}x${times}`);
+    }
+    const before = lab.main();
+    let ended = '';
+    try { ended = (await lab.drive({ env })).state; } catch (error) { ended = `died: ${error.message.split('\n')[0]}`; }
+    const said = `seed ${seed}, round ${round} [${story.join(', ')}] -> ${ended}`;
+    const [main, tag, serving] = [lab.main(), lab.tag(), lab.forge.production.serving];
+    const records = lab.records();
+    const halted = lab.ref(REFS.halt) !== null;
+    const inDoubt = records.filter((r) => r.kind !== 'infra').at(-1)?.kind === 'intent';
+    // What must hold whatever was planted.
+    t.check(`${said}: main and the production tag hold the same tree`, lab.tree(main) === lab.tree(tag), `main ${main}, tag ${tag}`);
+    t.check(`${said}: production serves main, or the queue is halted, or the log says production is in doubt`, serving === main || halted || inDoubt, `serving ${serving}, main ${main}`);
+    if (main !== before) {
+      landings++;
+      const landed = records.filter((r) => r.kind === 'landed' && r.main === main).at(-1);
+      t.check(`${said}: main moved only to a commit a landing records`, Boolean(landed), `main ${main}`);
+      t.check(`${said}: and production was deployed that commit, successfully, before it moved`, lab.forge.calls.deploy.some((call) => call.ok && call.mode === 'group' && call.sha === main && !call.infra));
+    }
+    for (const pr of lab.forge.prs.values()) {
+      const merged = lab.forge.state(pr.number) === 'merged';
+      t.check(`${said}: #${pr.number} is on main only if a landing names it`, !merged || records.some((r) => r.kind === 'landed' && r.prs.some((p) => p.number === pr.number && p.head === pr.head)));
+    }
+    // The owner's repair, when the queue stopped for a person: production redeployed from main, then a clear.
+    if (lab.ref(REFS.halt) !== null) {
+      lab.forge.infra = [];
+      lab.forge.production.serving = lab.main();
+      await lab.driver().clear(`property: repaired after round ${round}`, 'owner');
+    }
+  }
+  t.check(`seed ${seed}: the sequence was not empty of landings (it would then show nothing)`, landings > 0, `${landings} landings`);
+});
+
+// Every failure class, as one short script each. Both ways in must leave the same thing behind.
+const SCRIPTS = {
+  'forge-unavailable: the list of queued pull requests stays down': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('queued', { times: 99 }); return lab.drive(); },
+  'forge-unavailable: the checks read fails twice, then answers': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('checks', { times: 2 }); return lab.drive(); },
+  'forge-unavailable: a label cannot be taken off during an ejection': async (lab) => { lab.pr('feat: red', file('one'), red); lab.forge.plant('label', { times: 99 }); return lab.drive(); },
+  'forge-unavailable: a comment arrives and is answered 502': async (lab) => { lab.pr('feat: red', file('one'), red); lab.forge.plant('comment', { applied: true }); return lab.drive(); },
+  'forge-unavailable: the telling of a landing fails, and the next run pays it': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('comment', { times: 3 }); await lab.drive(); return lab.drive(); },
+  'dispatch-refused: staging, once': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'dispatch-refused' }); return lab.drive(); },
+  'dispatch-refused: staging, every time': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'dispatch-refused', times: 99 }); return lab.drive(); },
+  'dispatch-refused: the deploy': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'dispatch-refused', mode: 'group' }); return lab.drive(); },
+  'run-not-started: staging': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'run-not-started' }); return lab.drive(); },
+  'run-not-started: the deploy': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'run-not-started', mode: 'group' }); return lab.drive(); },
+  'run-timeout: staging': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'run-timeout' }); return lab.drive(); },
+  'run-timeout: the deploy': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'run-timeout', mode: 'group' }); return lab.drive(); },
+  'runner-lost: once': async (lab) => { lab.pr('feat: one', file('one')); lab.pr('feat: two', file('two')); lab.forge.plant('validate', { what: 'runner-lost' }); return lab.drive(); },
+  'runner-lost: every run, the control too': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'runner-lost', times: 99 }); return lab.drive(); },
+  'deploy-incomplete: stopped in the build job': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'deploy-incomplete', mode: 'group' }); return lab.drive(); },
+  'deploy-incomplete: the commit is there, unverified': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'deploy-incomplete', mode: 'group', served: true }); return lab.drive(); },
+  'deploy-incomplete: and the rollback cannot be started': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'deploy-incomplete', mode: 'group', served: true }); lab.forge.plant('deploy', { what: 'dispatch-refused', mode: 'rollback' }); return lab.drive(); },
+  'deploy-unconfirmed: the step that asks finds an earlier deploy': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'not-served', mode: 'group' }); return lab.drive(); },
+  'deploy-unconfirmed: a green run and no commit': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'deploy-unconfirmed', mode: 'group' }); return lab.drive(); },
+  'observation-unavailable: at the door': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('productionServing', { times: 999 }); return lab.drive(); },
+  'observation-unavailable: after a deploy': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('productionServing', { when: (forge) => forge.lastDeploy?.mode === 'group' }); return lab.drive(); },
+  'observation-unavailable: the step that asks is never answered': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'unreadable', mode: 'group' }); return lab.drive(); },
+  'rule-unavailable: the risk rule cannot be run once a change is in a group': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('risk', { when: (forge) => forge.calls.validate.length > 0 }); return lab.drive(); },
+  'rule-unavailable: the risk rule cannot be run at the door': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('risk', { times: 99 }); return lab.drive(); },
+  'status-missing: a required check never reports': async (lab) => { const n = lab.pr('feat: one', file('one'), { checks: { gate: 'success' } }); lab.forge.prs.get(n).queuedAt = 1700000000000; return lab.drive({ clock: () => 1700000000000 + 121 * 60000 }); },
+  'no verdict: checks cancelled, timed out and stale': async (lab) => { for (const word of ['cancelled', 'timed_out', 'stale']) lab.pr(`feat: ${word}`, file(word), { checks: { gate: word, selftest: 'success' } }); return lab.drive(); },
+  'change: a red check': async (lab) => { lab.pr('feat: red', file('one'), red); return lab.drive(); },
+  'change: a failed gate, alone, twice': async (lab) => { lab.pr('feat: broken', { ...file('one'), 'fault.json': '{"fault": "adopt-missing"}\n' }); return lab.drive(); },
+  'change: the build says it is another commit': async (lab) => { lab.pr('feat: wrong', { ...file('one'), 'fault.json': '{"fault": "wrong-sha"}\n' }); return lab.drive(); },
+  'change, by evidence: it ends its runner': async (lab) => { lab.pr('feat: dies', { ...file('one'), 'plant/dies-a': 'x\n' }); lab.pr('feat: clean', file('two')); return lab.drive(); },
+  'change: not enough approvals': async (lab) => { lab.pr('feat: one', file('one'), { approvals: 0, tier: 1 }); return lab.drive(); },
+  'pass: two clean changes': async (lab) => { lab.pr('feat: one', file('one')); lab.pr('feat: two', file('two')); return lab.drive(); },
+};
+
+// What the driver has done, as someone outside would find it: nothing about how often anything was asked.
+const left = (lab, result, start) => ({
+  ended: [result.state, result.reason || null],
+  prs: [...lab.forge.prs.values()].map((pr) => [pr.number, lab.forge.state(pr.number), [...pr.labels].sort(), pr.comments.length]),
+  log: lab.records().map((r) => [r.kind, r.reason || r.what || r.outcome || '', r.where || '', (r.prs || []).map((pr) => pr.number).join('+'), Boolean(r.ended), Boolean(r.untold)].join(':')),
+  staging: lab.validations(),
+  production: lab.deploys(),
+  refs: [lab.main() === start ? 'main unmoved' : 'main moved', lab.tree(lab.main()) === lab.tree(lab.tag()) ? 'tag at main' : 'tag elsewhere', lab.forge.production.serving === lab.tag() ? 'serving the tag' : 'serving something else', lab.ref(REFS.halt) ? 'halted' : 'not halted'],
+});
+
+test('T50', 'conformance: for every failure class the stand-in forge and the real adapter over a stand-in GitHub leave the same thing behind', async (t) => {
+  if (LANE.name !== 'main') { t.check('the real adapter is exercised in the main lane only', true); return; }
+  let at = 0;
+  for (const [name, script] of Object.entries(SCRIPTS)) {
+    at++;
+    const found = {};
+    for (const adapter of ['fake', 'github']) {
+      const lab = await Lab.make(WORK, `T50-${at}-${adapter}`, { fault: FAULT, adapter });
+      const start = lab.main();
+      let result;
+      try { result = await script(lab); } catch (error) { result = { state: `died: ${error.message.split('\n')[0]}` }; }
+      found[adapter] = left(lab, result, start);
+    }
+    for (const part of Object.keys(found.fake)) t.equal(`${name}: ${part}`, found.github[part], found.fake[part]);
+  }
+  t.check('every named platform failure has a script', Object.keys(INFRA).filter((what) => what !== 'unclassified').every((what) => Object.keys(SCRIPTS).some((name) => name.startsWith(`${what}:`))), Object.keys(INFRA).join(', '));
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because
 // every case is hundreds of short git commands and the cases share nothing.
-const wanted = cases.filter(({ id }) => !only.length || only.includes(id));
+// The platform cases (T36 on) run twice in the main lane, once each way in to the estate: the stand-in as the
+// driver's forge, and the real adapter over a stand-in for GitHub. T50 compares the two itself. QUEUE_ADAPTER
+// picks one way for every case that is run.
+const twice = (id) => LANE.name === 'main' && !process.env.QUEUE_ADAPTER && Number(id.slice(1)) >= 36 && !['T50', 'T51'].includes(id);
+const wanted = cases.filter(({ id }) => !only.length || only.includes(id)).flatMap((each) => (twice(each.id) ? [{ ...each, adapter: 'fake' }, { ...each, adapter: 'github' }] : [{ ...each, adapter: ADAPTER }]));
 const unknown = only.filter((id) => !cases.some((c) => c.id === id));
 if (unknown.length) { console.error(`no such case: ${unknown.join(', ')}`); process.exit(2); }
 let bad = 0;
-if (wanted.length === 1) {
+if (wanted.length === 1 && wanted[0].adapter === ADAPTER) {
   const [{ id, title, run }] = wanted;
   const t = new Checks();
   try { await run(t, await Lab.make(WORK, id, { fault: FAULT })); } catch (error) { t.failures.push(`threw: ${error.stack || error.message}`); }
-  if (t.failures.length) { bad++; console.log(`FAIL ${id} ${title}`); for (const failure of t.failures) console.log(`       ${failure}`); }
-  else console.log(`ok   ${id} ${title} (${t.count} checks)`);
+  const way = ADAPTER === 'github' ? ' [the real adapter]' : '';
+  if (t.failures.length) { bad++; console.log(`FAIL ${id}${way} ${title}`); for (const failure of t.failures) console.log(`       ${failure}`); }
+  else console.log(`ok   ${id}${way} ${title} (${t.count} checks)`);
   if (process.env.QUEUE_TEST_CHILD) process.exit(bad ? 1 : 0);
 } else {
   const jobs = Math.max(1, Number(process.env.JOBS) || Math.min(4, Math.floor(os.availableParallelism() / 2)));
@@ -1190,9 +1566,9 @@ if (wanted.length === 1) {
   let next = 0;
   const worker = async () => {
     while (next < wanted.length) {
-      const { id } = wanted[next++];
-      results.set(id, await new Promise((resolve) => {
-        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), id], { env: { ...process.env, WORK, QUEUE_TEST_CHILD: '1' } });
+      const { id, adapter } = wanted[next++];
+      results.set(`${id} ${adapter}`, await new Promise((resolve) => {
+        const child = spawn(process.execPath, [fileURLToPath(import.meta.url), id], { env: { ...process.env, WORK: adapter === 'fake' ? WORK : `${WORK}/${adapter}`, QUEUE_ADAPTER: adapter, QUEUE_TEST_CHILD: '1' } });
         let out = '';
         child.stdout.on('data', (chunk) => { out += chunk; });
         child.stderr.on('data', (chunk) => { out += chunk; });
@@ -1201,8 +1577,8 @@ if (wanted.length === 1) {
     }
   };
   await Promise.all(Array.from({ length: jobs }, worker));
-  for (const { id, title } of wanted) {
-    const result = results.get(id);
+  for (const { id, title, adapter } of wanted) {
+    const result = results.get(`${id} ${adapter}`);
     if (result.status !== 0) bad++;
     console.log(result.out || `FAIL ${id} ${title}\n       no output, exit ${result.status}`);
   }

@@ -29,6 +29,7 @@ export const unreachable = (stderr) => /Failed to connect to |Could not resolve 
 // Cut off part way: the remote may or may not have acted. Safe to repeat for a read only.
 export const interrupted = (stderr) => /RPC failed|unexpected disconnect|remote end hung up unexpectedly|early EOF/.test(stderr || '');
 const NETWORK = new Set(['fetch', 'ls-remote', 'push']);
+const TALK_MS = 600000;
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 export class Git {
@@ -39,7 +40,9 @@ export class Git {
   // run(args, { input, ok }): ok lists the exit codes that are answers, not errors.
   run(args, { input, ok = [0] } = {}) {
     for (let attempt = 1; ; attempt++) {
-      const result = spawnSync('git', args, { cwd: this.dir, env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      // A command that talks to the remote is given ten minutes; one that does not answer by then is killed.
+      const result = spawnSync('git', args, { cwd: this.dir, env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...(NETWORK.has(args[0]) ? { timeout: TALK_MS } : {}) });
+      if (result.error?.code === 'ETIMEDOUT') throw new Error(`git ${args[0]}: no answer from the remote in ${TALK_MS / 60000} minutes`);
       if (result.error) throw result.error;
       const again = result.status !== 0 && NETWORK.has(args[0]) && attempt < 4
         && (unreachable(result.stderr) || (args[0] !== 'push' && interrupted(result.stderr)));
@@ -136,7 +139,18 @@ export class Git {
     const args = ['push', '--porcelain', ...(atomic ? ['--atomic'] : [])];
     for (const u of updates) if (u.expect !== undefined) args.push(`--force-with-lease=${u.ref}:${u.expect === ZERO ? '' : u.expect}`);
     args.push('origin', ...updates.map((u) => `${u.to || ''}:${u.ref}`));
-    const result = spawnSync('git', args, { cwd: this.dir, env: this.env, encoding: 'utf8' });
+    // A remote that could not be reached was sent nothing, so the same push is made again, four times in
+    // all. Anything else is an answer, or may have been acted on, and is not repeated: a push that was cut
+    // off part way is reported as not ok, and the caller looks at what the remote then holds.
+    let result;
+    for (let attempt = 1; ; attempt++) {
+      result = spawnSync('git', args, { cwd: this.dir, env: this.env, encoding: 'utf8', timeout: TALK_MS });
+      if (result.error?.code === 'ETIMEDOUT') { result = { status: 124, stdout: '', stderr: `git push: no answer from the remote in ${TALK_MS / 60000} minutes` }; break; }
+      if (result.error) throw result.error;
+      if (result.status === 0 || attempt === 4 || !unreachable(result.stderr)) break;
+      console.error(`queue: git push could not reach the remote (attempt ${attempt} of 4); trying again`);
+      pause((Number(this.env.QUEUE_NETWORK_PAUSE_MS) || 5000) * attempt);
+    }
     const ok = result.status === 0;
     // What was just pushed is what the remote holds: keep the copies in step without another fetch.
     const tracked = updates.filter((u) => u.ref === this.lane.refs.branch || u.ref === this.lane.refs.production || u.ref.startsWith('refs/queue/'));
