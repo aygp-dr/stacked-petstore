@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LABEL } from './driver.mjs';
 import { WORKFLOWS, VERDICTS } from './names.mjs';
-import { InfraError, isInfra, classifyStaging, classifyDeploy, checkWord, readRisk, serverSide } from './failure.mjs';
+import { InfraError, isInfra, classifyStaging, classifyDeploy, checkWord, readRisk, answered } from './failure.mjs';
 import { attest, ownStatus, runIdOf } from './attest.mjs';
 import { LANES } from './lanes.mjs';
 
@@ -75,8 +75,9 @@ export class GitHubForge {
     return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
   }
 
-  // Did the server fail, or not answer? A 4xx is an answer (429, "slow down", is not one).
-  serverFailed(stderr) { return serverSide(stderr) && !/HTTP 4\d\d/.test((stderr || '').replace(/HTTP 429/g, '')); }
+  // Was the call answered? Only an explicit HTTP 4xx that is not a rate limit is an answer (queue/failure.mjs).
+  // Anything else, words with no status in them included, is the platform.
+  serverFailed(stderr) { return !answered(stderr); }
 
   // Reads are retried here: a run waits on GitHub for many minutes, and one failed poll must not
   // kill a driver that has a group in production. Five tries, then it is the platform's failure.
@@ -86,7 +87,7 @@ export class GitHubForge {
     for (let tries = 1; ; tries++) {
       const result = this.gh(args, { ok: [0, 1, 124] });
       if (result.status === 0) return result.out;
-      if (!this.serverFailed(result.err) && /HTTP 4\d\d/.test(result.err)) throw new Error(`gh ${args.join(' ')}: ${result.err}`);
+      if (answered(result.err)) throw new Error(`gh ${args.join(' ')}: ${result.err}`);
       if (tries === 5) throw new InfraError('forge-unavailable', `gh ${args.slice(0, 4).join(' ')} failed ${tries} times: ${result.err.split('\n')[0] || 'no words'}`);
       this.t.pause(5 * tries);
     }
@@ -169,7 +170,7 @@ export class GitHubForge {
       const args = ['api', '-X', 'DELETE', `repos/${this.repo}/issues/${number}/labels/${encodeURIComponent(name)}`];
       const result = this.gh(args, { ok: [0, 1, 124] });
       if (result.status === 0 || /HTTP 404/.test(result.err)) continue;
-      if (this.serverFailed(result.err)) throw new InfraError('forge-unavailable', `taking ${name} off #${number}: ${result.err.split('\n')[0] || 'no words'}`);
+      if (!answered(result.err)) throw new InfraError('forge-unavailable', `taking ${name} off #${number}: ${result.err.split('\n')[0] || 'no words'}`);
       throw new Error(`gh ${args.join(' ')}: ${result.err}`);
     }
     if (add.length) this.post(`issues/${number}/labels`, { labels: add });
@@ -192,7 +193,9 @@ export class GitHubForge {
   async statuses(sha, context, lane = this.lane) {
     const runs = new Map();
     const runOf = (id) => {
-      if (id && !runs.has(id)) { try { runs.set(id, this.get(`actions/runs/${id}`)); } catch { runs.set(id, null); } }
+      // A run that is not there (404) vouches for nothing. A read that failed is not that: it is the platform,
+      // and the queue's own status must not be called foreign because GitHub did not answer.
+      if (id && !runs.has(id)) { try { runs.set(id, this.get(`actions/runs/${id}`)); } catch (error) { if (isInfra(error)) throw error; runs.set(id, null); } }
       return id ? runs.get(id) : null;
     };
     return this.pages(`commits/${sha}/statuses?per_page=100`).filter((status) => status.context === context)
@@ -224,15 +227,21 @@ export class GitHubForge {
     const start = ['workflow', 'run', file, '--repo', this.repo, '--ref', ref, ...Object.entries({ ...inputs, nonce }).filter(([, value]) => value !== null && value !== undefined && value !== '').flatMap(([key, value]) => ['-f', `${key}=${value}`])];
     const started = this.gh(start, { ok: [0, 1, 124] });
     if (started.status !== 0 && !this.serverFailed(started.err)) throw new InfraError('dispatch-refused', `${file} could not be started on ${ref}: ${started.err.split('\n')[0] || 'no words'}`);
+    // Three minutes by the clock, however long each look takes: a look is a read with five tries of its own.
     let run = null;
-    for (let tries = 0; tries < 36 && !run; tries++) {
+    const appearBy = this.t.now() + 180000;
+    while (!run && this.t.now() < appearBy) {
       await this.t.sleep(5000);
       run = look(find);
     }
     if (!run) throw new InfraError('run-not-started', `${file} was started on ${ref}${started.status === 0 ? '' : ' (the start was not answered)'} and no run appeared within three minutes; it may still appear`);
     const deadline = this.t.now() + minutes * 60000;
     while (run.status !== 'completed') {
-      if (this.t.now() > deadline) { this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1, 124] }); return { id: run.id, conclusion: 'timed-out', head: run.head_sha, attempt: run.run_attempt, record: run }; }
+      if (this.t.now() > deadline) {
+        // Asked to stop. Whether it stopped is another matter: a cancel that failed leaves the run going.
+        const cancel = this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1, 124] });
+        return { id: run.id, conclusion: 'timed-out', cancelled: cancel.status === 0, head: run.head_sha, attempt: run.run_attempt, record: run };
+      }
       await this.t.sleep(15000);
       run = look(() => this.get(`actions/runs/${run.id}`)) || run;
     }
@@ -240,13 +249,20 @@ export class GitHubForge {
     return { id: run.id, conclusion: run.conclusion, head: run.head_sha, attempt: run.run_attempt, record: run };
   }
 
-  // One JSON file a run uploaded as an artifact, or null: it uploaded none, or it could not be fetched.
+  // One JSON file a run uploaded as an artifact. null: the run uploaded none, which is a fact about the run.
+  // A download that failed is not that fact: it is tried three times, and then it is the platform's failure
+  // ("no report" on staging is what makes a group a suspect; GitHub not answering must not).
   artifact(run, name, file) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-`));
-    try {
-      const downloaded = this.gh(['run', 'download', String(run), '--repo', this.repo, '-n', name, '-D', dir], { ok: [0, 1, 124], seconds: 300 });
-      return downloaded.status === 0 && fs.existsSync(path.join(dir, file)) ? JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')) : null;
-    } catch { return null; } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    for (let tries = 1; ; tries++) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-`));
+      try {
+        const got = this.gh(['run', 'download', String(run), '--repo', this.repo, '-n', name, '-D', dir], { ok: [0, 1, 124], seconds: 300 });
+        if (got.status === 0) return fs.existsSync(path.join(dir, file)) ? JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')) : null;
+        if (/no artifact matches|no valid artifacts found|HTTP 404/i.test(got.err)) return null;
+        if (tries === 3) throw new InfraError('forge-unavailable', `the ${name} report of run ${run} could not be downloaded in ${tries} tries: ${got.err.split('\n')[0] || 'no words'}`);
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+      this.t.pause(5 * tries);
+    }
   }
 
   // The jobs of one attempt of a run, with their steps: where a run that did not succeed stopped.
@@ -263,7 +279,7 @@ export class GitHubForge {
     const run = await this.runWorkflow(WORKFLOWS.staging, branch, {}, { minutes: 40 });
     const verdict = run.conclusion === 'timed-out' ? null : this.artifact(run.id, 'verdict', 'verdict.json');
     const passedGate = verdict?.verdict === 'PASS';
-    const said = classifyStaging({ run: { id: run.id, conclusion: run.conclusion }, jobs: passedGate && run.conclusion !== 'success' ? this.jobsOf(run) : [], verdict, names: VERDICTS.staging });
+    const said = classifyStaging({ run: { id: run.id, conclusion: run.conclusion, cancelled: run.cancelled }, jobs: passedGate && run.conclusion !== 'success' ? this.jobsOf(run) : [], verdict, names: VERDICTS.staging });
     if (!said.ok) return said;
     // Which commit the run was on comes from GitHub, not from the run's own report: the report is
     // written by code in the group. The tree follows from the commit. Both must also match the report.
@@ -271,8 +287,10 @@ export class GitHubForge {
     const agrees = verdict.sha === run.head && verdict.tree === tree;
     // Is this run, at this attempt, the one thing that vouches for the commit? Read back from GitHub's own record.
     const checkRuns = this.pages(`commits/${run.head}/check-runs?filter=all&per_page=100`).flatMap((page) => page.check_runs || page);
+    // Where the group ref is now. Gone (404) is an answer, and the attestation says what it means. A read
+    // that failed is the platform: it must not come out as "the group ref has moved or is gone".
     let groupHead = null;
-    try { groupHead = this.get(`git/ref/heads/${branch}`).object.sha; } catch { groupHead = null; }
+    try { groupHead = this.get(`git/ref/heads/${branch}`).object.sha; } catch (error) { if (isInfra(error)) throw error; groupHead = null; }
     const unattested = attest({ run: run.record, checkRuns, sha: run.head, attempt: run.attempt, groupRefs: { [branch]: groupHead }, lane });
     return { ok: true, run: run.id, attempt: run.attempt, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree, unattested };
   }
@@ -288,7 +306,7 @@ export class GitHubForge {
     // The step that asks what production serves can fail for the build, for the deploy or for nobody answering;
     // what it was answered is in the artifact `served`, and that report is what says which.
     const failed = result.conclusion !== 'success' && result.conclusion !== 'timed-out';
-    const said = classifyDeploy({ run: { id: result.id, conclusion: result.conclusion }, jobs: failed ? this.jobsOf(result) : [], names: lane.name === 'main' ? VERDICTS.production : VERDICTS.labProduction, report: failed ? this.artifact(result.id, 'served', 'served.json') : null });
+    const said = classifyDeploy({ run: { id: result.id, conclusion: result.conclusion, cancelled: result.cancelled }, jobs: failed ? this.jobsOf(result) : [], names: lane.name === 'main' ? VERDICTS.production : VERDICTS.labProduction, report: failed ? this.artifact(result.id, 'served', 'served.json') : null });
     return { ...said, attempt: result.attempt };
   }
 
@@ -321,6 +339,13 @@ export class GitHubForge {
       if (tries < 5) await this.t.sleep(10000);
     }
     return served;
+  }
+
+  // Production runs of the main lane that are queued or going. A run that was asked for and never seen can
+  // appear late; one that is going when the door is asked means production is about to change under the queue.
+  async productionBusy(lane = this.lane) {
+    if (lane.name !== 'main') return [];   // the lab lane's mock answers this itself: mockServing() is null while a run is going
+    return this.get(`actions/workflows/${WORKFLOWS.production}/runs?event=workflow_dispatch&per_page=30`).workflow_runs.filter((run) => run.status !== 'completed').map((run) => run.id);
   }
 
   async continueLater(lane = this.lane) {

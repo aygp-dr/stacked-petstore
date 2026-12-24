@@ -35,8 +35,12 @@ test('what a forge reports is read into the three values, and a shape nobody kno
   }
   // The risk rule: exit 1 is a no; anything but 0 and 1 is nobody's answer.
   assert.equal(verdictOf(readRisk({ status: 0, stdout: 'risk: PASS' })), VERDICT.pass);
-  assert.equal(verdictOf(readRisk({ status: 1, stdout: 'risk: FAIL' })), VERDICT.fail);
-  for (const status of [2, 124, 137, null, undefined]) assert.equal(verdictOf(readRisk({ status, stderr: 'gh: Bad Gateway (HTTP 502)' })), VERDICT.unknown, String(status));
+  assert.equal(verdictOf(readRisk({ status: 1, stdout: 'risk: high: paths\npeople required: 2; have 0\nrisk: FAIL, 2 more people must approve commit abc1234' })), VERDICT.fail);
+  for (const status of [2, 3, 124, 137, null, undefined]) assert.equal(verdictOf(readRisk({ status, stderr: 'gh: Bad Gateway (HTTP 502)' })), VERDICT.unknown, String(status));
+  // Exit 1 is also how Node ends on an uncaught exception: without the rule's own line it is nobody's no. And a yes needs its line too.
+  for (const said of [{ status: 1, stdout: '', stderr: 'SyntaxError: Unexpected token' }, { status: 1, stdout: 'risk: high' }, { status: 1, stdout: 'risk: PASS' }, { status: 0, stdout: '' }, { status: 0, stdout: 'risk: FAIL' }]) {
+    assert.equal(verdictOf(readRisk(said)), VERDICT.unknown, JSON.stringify(said));
+  }
   // A staging report that does not say FAIL at a named stage is not a verdict.
   for (const verdict of [null, {}, { verdict: 'FAIL' }, { verdict: 'FAIL', stage: 'no-verdict' }, { verdict: 'FAIL', stage: '' }, { verdict: 'pass' }, { verdict: 'ERROR', stage: 'e2e' }]) {
     assert.equal(verdictOf(classifyStaging({ run: { id: 1, conclusion: 'failure' }, verdict, names: VERDICTS.staging })), VERDICT.unknown, JSON.stringify(verdict));
@@ -70,7 +74,7 @@ const SITES = [
   ["'needs-owner'", 'fail({ paths: guarded })'],              // admit: the pipeline's own files, read from git
   ["'needs-owner'", 'fail({ paths: guarded })'],              // build: the same, of what the merge adds
   ["'conflict'", 'fail({ paths: merged.conflicts })'],        // build: git could not merge it
-  ["'ends-runner'", "fail({ by: 'evidence', runs, controls: this.controls.slice(-2) })"],   // lost: no verdict twice between two controls that passed
+  ["'ends-runner'", "fail({ by: 'evidence', runs, controls })"],   // lost: no report twice, alone, each time between two controls of its own line that passed
   ["'failed'", 'answer'],                                     // failed: the planted fault `eject-group`; the staging verdict
   ["where === 'production' ? 'production' : 'failed'", 'answer'],   // failed: a staging or production verdict, alone
   ['why', 'answer'],                                          // withdrawn

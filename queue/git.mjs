@@ -22,8 +22,8 @@ const IDENTITY = {
   GIT_COMMITTER_EMAIL: 'petstore-queue@users.noreply.github.com',
 };
 
-// The remote could not be reached at all: nothing was sent, so asking again is safe for a read and
-// for a push alike. Seen 2026-12-18 from GitHub's own runners ("Failed to connect to github.com port
+// The remote could not be reached. For a read, asking again is safe. For a push the words do not say whether
+// the request had been sent (a reset or a timeout can come after it), so push() reads the refs before it decides. Seen 2026-12-18 from GitHub's own runners ("Failed to connect to github.com port
 // 443 after 14 ms") and it failed two runs of the driver. A refusal is an answer and never matches.
 export const unreachable = (stderr) => /Failed to connect to |Could not resolve host|Couldn't connect to server|Connection reset by peer|Connection timed out|Operation timed out|The requested URL returned error: 50[0234]/.test(stderr || '');
 // Cut off part way: the remote may or may not have acted. Safe to repeat for a read only.
@@ -139,19 +139,30 @@ export class Git {
     const args = ['push', '--porcelain', ...(atomic ? ['--atomic'] : [])];
     for (const u of updates) if (u.expect !== undefined) args.push(`--force-with-lease=${u.ref}:${u.expect === ZERO ? '' : u.expect}`);
     args.push('origin', ...updates.map((u) => `${u.to || ''}:${u.ref}`));
-    // A remote that could not be reached was sent nothing, so the same push is made again, four times in
-    // all. Anything else is an answer, or may have been acted on, and is not repeated: a push that was cut
-    // off part way is reported as not ok, and the caller looks at what the remote then holds.
+    // A push that was not answered: the words cannot say whether the remote got it (a connection that is reset
+    // or times out may do so after the request was sent). So the refs are READ before anything is decided:
+    //   they hold what was pushed          it arrived; the answer was lost. Reported as done.
+    //   they do not, or cannot be read     if the words say the remote could not be reached, the same push is
+    //                                      sent again, four times in all: each ref goes with its lease, so a
+    //                                      push that half arrived is refused, not repeated.
+    // A refusal is an answer and is never sent again.
     let result;
+    let arrived = false;
     for (let attempt = 1; ; attempt++) {
       result = spawnSync('git', args, { cwd: this.dir, env: this.env, encoding: 'utf8', timeout: TALK_MS });
-      if (result.error?.code === 'ETIMEDOUT') { result = { status: 124, stdout: '', stderr: `git push: no answer from the remote in ${TALK_MS / 60000} minutes` }; break; }
-      if (result.error) throw result.error;
-      if (result.status === 0 || attempt === 4 || !unreachable(result.stderr)) break;
-      console.error(`queue: git push could not reach the remote (attempt ${attempt} of 4); trying again`);
+      if (result.error?.code === 'ETIMEDOUT') result = { status: 124, stdout: '', stderr: `git push: no answer from the remote in ${TALK_MS / 60000} minutes` };
+      else if (result.error) throw result.error;
+      if (result.status === 0) break;
+      const silent = unreachable(result.stderr) || interrupted(result.stderr) || result.status === 124;
+      if (!silent) break;
+      let held = null;
+      try { held = new Map(this.out(['ls-remote', 'origin', ...updates.map((u) => u.ref)]).split('\n').filter(Boolean).map((line) => line.split('\t').reverse())); } catch { held = null; }
+      if (held && updates.every((u) => (held.get(u.ref) || null) === (u.to || null))) { arrived = true; break; }
+      if (attempt === 4 || !unreachable(result.stderr)) break;
+      console.error(`queue: git push was not answered and the remote does not hold it (attempt ${attempt} of 4); sending it again`);
       pause((Number(this.env.QUEUE_NETWORK_PAUSE_MS) || 5000) * attempt);
     }
-    const ok = result.status === 0;
+    const ok = result.status === 0 || arrived;
     // What was just pushed is what the remote holds: keep the copies in step without another fetch.
     const tracked = updates.filter((u) => u.ref === this.lane.refs.branch || u.ref === this.lane.refs.production || u.ref.startsWith('refs/queue/'));
     if (ok && tracked.length) {

@@ -44,25 +44,47 @@ test('a fetch from a remote that is not there is tried four times, then fails; a
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('a push to a remote that is not there is tried four times; a refusal and a push cut off part way are tried once', () => {
+test('a push that is not answered: the refs are read first; it is sent again only if the remote does not hold it and could not be reached', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-git-'));
   const tries = path.join(dir, 'tries');
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
-  // The stand-in speaks as the remote named in the ref being pushed: unreachable, refused, or cut off.
-  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho x >> "${tries}"\ncase "$*" in\n  *refused*) echo " ! [rejected] main -> main (stale info)" >&2; exit 1;;\n  *cutoff*) echo "fatal: the remote end hung up unexpectedly" >&2; exit 128;;\nesac\necho "fatal: unable to access 'https://github.com/o/r/': Failed to connect to github.com port 443 after 14 ms: Couldn't connect to server" >&2\nexit 128\n`, { mode: 0o755 });
+  const NEW = 'a'.repeat(40);
+  const OLD = 'b'.repeat(40);
+  // The stand-in speaks as the remote named in the ref: what a push is answered with, and what the ref then holds.
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+case "$1" in
+  push)
+    echo push >> "${tries}"
+    case "$*" in
+      *refused*) echo " ! [rejected] main -> main (stale info)" >&2; exit 1;;
+      *cutoff*) echo "fatal: the remote end hung up unexpectedly" >&2; exit 128;;
+      *reset*) echo "fatal: unable to access 'https://github.com/o/r/': Recv failure: Connection reset by peer" >&2; exit 128;;
+    esac
+    echo "fatal: unable to access 'https://github.com/o/r/': Failed to connect to github.com port 443 after 14 ms: Couldn't connect to server" >&2; exit 128;;
+  ls-remote)
+    echo ls >> "${tries}"
+    case "$*" in
+      *arrived*) for ref in "$@"; do case "$ref" in refs/*) printf '%s\\t%s\\n' "${NEW}" "$ref";; esac; done;;
+      *) for ref in "$@"; do case "$ref" in refs/*) printf '%s\\t%s\\n' "${OLD}" "$ref";; esac; done;;
+    esac;;
+esac
+`, { mode: 0o755 });
   const git = new Git(dir, { ...process.env, PATH: `${bin}:${process.env.PATH}`, QUEUE_NETWORK_PAUSE_MS: '1' });
-  const calls = () => fs.readFileSync(tries, 'utf8').split('\n').filter(Boolean).length;
-  const main = git.lane.refs.branch;
-  assert.equal(git.push([{ ref: main, to: 'a'.repeat(40) }]).ok, false);
-  assert.equal(calls(), 4, 'unreachable: four tries');
-  fs.rmSync(tries);
-  assert.equal(git.push([{ ref: `${git.lane.refs.groupPrefix}refused`, to: 'a'.repeat(40) }]).ok, false);
-  assert.equal(calls(), 1, 'a refusal is an answer');
-  fs.rmSync(tries);
-  const cut = git.push([{ ref: `${git.lane.refs.groupPrefix}cutoff`, to: 'a'.repeat(40) }]);
-  assert.equal(cut.ok, false);
-  assert.match(cut.text, /hung up/);
-  assert.equal(calls(), 1, 'cut off part way: the remote may have acted, so it is not sent again');
+  const calls = (word) => { const text = fs.existsSync(tries) ? fs.readFileSync(tries, 'utf8') : ''; fs.rmSync(tries, { force: true }); return text.split('\n').filter((line) => line === word).length; };
+  const group = (name) => `${git.lane.refs.groupPrefix}${name}`;
+  assert.equal(git.push([{ ref: git.lane.refs.branch, to: NEW }]).ok, false);
+  assert.equal(calls('push'), 4, 'could not be reached, and the remote does not hold it: four tries');
+  assert.equal(git.push([{ ref: group('refused'), to: NEW }]).ok, false);
+  assert.equal(calls('push'), 1, 'a refusal is an answer');
+  const cut = git.push([{ ref: group('cutoff'), to: NEW }]);
+  assert.deepEqual([cut.ok, /hung up/.test(cut.text)], [false, true]);
+  assert.equal(calls('push'), 1, 'cut off part way and not there: the remote may yet act, so it is not sent again');
+  assert.equal(git.push([{ ref: group('cutoff-arrived'), to: NEW }]).ok, true, 'cut off part way, and the ref holds it: it arrived');
+  assert.equal(calls('push'), 1);
+  assert.equal(git.push([{ ref: group('reset-arrived'), to: NEW }]).ok, true, 'reset after the request was sent, and the ref holds it: it arrived, and is not sent again');
+  assert.equal(calls('push'), 1);
+  assert.equal(git.push([{ ref: group('reset'), to: NEW }]).ok, false);
+  assert.equal(calls('push'), 4, 'reset, and the ref does not hold it: sent again, with its lease');
   fs.rmSync(dir, { recursive: true, force: true });
 });

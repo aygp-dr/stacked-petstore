@@ -21,19 +21,25 @@
 // it answering its `gh` calls from this same object (the methods named raw...). Everything that happens,
 // and every planted failure, is decided in the raw methods, in GitHub's terms: an HTTP status, a run's
 // conclusion, its jobs and steps, an artifact that is or is not there. What that MEANS is decided by the
-// same functions for both (queue/failure.mjs). queue/conformance.mjs runs one script through both ways
-// in and fails on any difference in what the driver ends up having done.
+// same functions for both (queue/failure.mjs). T50 in queue/test.mjs runs one script through both ways in
+// and fails on any difference in what the driver ends up having done.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LANES } from './lanes.mjs';
-import { InfraError, classifyStaging, classifyDeploy, checkWord, readRisk } from './failure.mjs';
+import { InfraError, classifyStaging, classifyDeploy, checkWord, readRisk, answered } from './failure.mjs';
 import { WORKFLOWS, VERDICTS } from './names.mjs';
 
 // What GitHub answered when it did not answer the question: a status and its words.
-export class Http extends Error { constructor(status, words) { super(`HTTP ${status}: ${words}`); this.status = status; this.words = words; } }
-const WORDS = { 404: 'Not Found', 422: 'Unprocessable Entity', 502: 'Bad Gateway', 503: 'Service Unavailable' };
+// status 0: nothing answered at all, and the words carry no status (as `gh` prints for a host it cannot reach).
+export class Http extends Error {
+  constructor(status, words) { super(status ? `HTTP ${status}: ${words}` : words); this.status = status; this.words = words; }
+  // What `gh api` prints for it on stderr.
+  said() { return this.status ? `gh: ${this.words} (HTTP ${this.status})` : `error connecting to api.github.com: ${this.words}`; }
+}
+const WORDS = { 0: 'dial tcp: lookup api.github.com: no such host', 403: 'API rate limit exceeded for installation', 404: 'Not Found', 422: 'Unprocessable Entity', 502: 'Bad Gateway', 503: 'Service Unavailable' };
+const http = (fault, fallback = 502) => new Http(fault.status ?? fallback, fault.words || WORDS[fault.status ?? fallback] || 'error');
 const ACTIONS = { id: 15368, slug: 'github-actions' };
 
 export const STAGE_OF = {
@@ -98,6 +104,7 @@ export class FakeForge {
     this.records = new Map();        // run id -> { record, jobs, artifacts, hidden }: every workflow run there has been
     this.stamps = Object.fromEntries(Object.keys(LANES).map((name) => [name, { run: 'deploy-0', attempt: 1 }]));   // which run put there what each production serves
     this.lastDeploy = null;          // { mode, lane, sha } of the last production run that got as far as deploying
+    this.late = [];                  // production runs that were started and have not appeared yet (appear())
     fs.writeFileSync(path.join(origin, 'hooks', 'update'), RULESET_HOOK, { mode: 0o755 });
   }
 
@@ -171,7 +178,9 @@ export class FakeForge {
   // however often it is asked: an adapter that asks six times and one that asks once must see the same thing.
   //
   //   queued, openHeads, pr, checks, statuses, setStatus, label, commented, risk
-  //                               the API answers that call with HTTP 502 (risk: gates/risk.mjs exits 2)
+  //                               the API answers that call with HTTP 502 (risk: gates/risk.mjs exits 2), or with
+  //                               `status` and `words`: status 0 is no answer at all, with words that carry no
+  //                               status; 403 is a rate limit. Neither is an answer to the question asked
   //   comment  `applied: true`    the comment is posted and the answer is HTTP 502
   //   validate dispatch-refused   the workflow cannot be started      run-not-started  it starts; no run appears
   //            runner-lost        the run ends with no verdict         run-timeout      the run never finishes
@@ -183,6 +192,7 @@ export class FakeForge {
   //            unreadable         the commit is deployed, and that step is never answered
   //            deploy-unconfirmed the whole run is green and production still serves the earlier deploy
   //            `mode`: only a group's deploy, or only a rollback
+  //            run-not-started with `later: true`: the run is not lost, it is late. appear() lets it happen
   //   productionServing           what production serves cannot be read
   plant(op, { what = 'forge-unavailable', times, after = 0, when = null, ...rest } = {}) {
     this.infra.push({ op, what, times: times ?? (when ? Infinity : 1), after, when, ...rest });
@@ -199,14 +209,15 @@ export class FakeForge {
   }
 
   // A plain call to the API, in GitHub's terms: HTTP 502, if one is planted.
-  rawApi(op) { if (this.due(op)) throw new Http(502, WORDS[502]); }
+  rawApi(op) { const fault = this.due(op); if (fault) throw http(fault); }
 
   // The same call, as the driver's forge: a server error is the platform's failure.
   api(op) {
     try { this.rawApi(op); } catch (error) { throw this.platform(error, op); }
   }
 
-  platform(error, where) { return error instanceof Http && error.status >= 500 ? new InfraError('forge-unavailable', `${where} answered ${error.message}`, { where }) : error; }
+  // By the same rule the real adapter applies to what `gh` printed: only an explicit 4xx that is no rate limit is an answer.
+  platform(error, where) { return error instanceof Http && !answered(error.said()) ? new InfraError('forge-unavailable', `${where}: ${error.said()}`, { where }) : error; }
 
   // ---- what the driver asks of a forge
 
@@ -270,7 +281,7 @@ export class FakeForge {
     const fault = this.due('comment');
     const pr = this.prs.get(number);
     if (!fault || fault.applied) { pr.comments.push(body); pr.commentKeys.push(key); }
-    if (fault) throw new Http(502, WORDS[502]);
+    if (fault) throw http(fault);
   }
 
   rawCommentKeys(number) { this.rawApi('commented'); return [...this.prs.get(number).commentKeys]; }
@@ -291,6 +302,7 @@ export class FakeForge {
 
   async statuses(sha, context) {
     this.api('statuses');
+    // Only what the queue's drain set: the checks a staging run reports under the same names are not the queue's status.
     const own = this.calls.status.filter((call) => call.sha === sha && call.context === context).map((call) => ({ state: call.state, by: 'the queue', ours: true }));
     const others = this.planted.filter((status) => status.sha === sha && status.context === context).map((status) => ({ state: status.state, by: status.by, ours: false }));
     return [...own, ...others];
@@ -299,8 +311,8 @@ export class FakeForge {
   async setStatus(sha, context, state) { this.api('setStatus'); this.status(sha, context, state); }
 
   // The status is recorded as asked for; whether it reaches the ruleset is another matter (dropStatus).
-  status(sha, context, state) {
-    this.calls.status.push({ sha, context, state });
+  status(sha, context, state, target = '') {
+    this.calls.status.push({ sha, context, state, target });
     if (this.dropStatus === context) return;   // planted: the status never reaches the ruleset
     const dir = path.join(this.origin, 'fake-status', sha);
     fs.mkdirSync(dir, { recursive: true });
@@ -339,7 +351,7 @@ export class FakeForge {
     if (lost && lost.what === 'dispatch-refused') {
       this.calls.validate.push({ ...call, run: null, ok: false, infra: lost.what });
       // The words seen on 2026-12-21, when a workflow that had just been renamed was started in the same second.
-      throw new Http(lost.status || 404, lost.words || `workflow ${WORKFLOWS.staging} not found on the default branch`);
+      throw new Http(lost.status ?? 404, lost.words || `workflow ${WORKFLOWS.staging} not found on the default branch`);
     }
     if (!sha) throw new Http(422, `No ref found for: ${ref}`);
     const id = `staging-${++this.runs}`;
@@ -394,11 +406,15 @@ export class FakeForge {
     await this.hooks.onValidate?.({ sha, prs });
     let run;
     try { run = this.rawStaging({ ref, lane, prs }); } catch (error) {
-      if (error instanceof Http) throw new InfraError('dispatch-refused', `the staging workflow could not be started on ${ref}: ${error.message}`, { where: 'staging' });
+      // Refused, in so many words (a 4xx): nothing was started. Anything else may have been accepted: the
+      // real adapter then looks for the run, finds none, and says so.
+      if (error instanceof Http && answered(error.said())) throw new InfraError('dispatch-refused', `the staging workflow could not be started on ${ref}: ${error.message}`, { where: 'staging' });
+      if (error instanceof Http) throw new InfraError('run-not-started', `the staging workflow was started on ${ref} (the start was not answered) and no run appeared; it may still appear`, { where: 'staging' });
       throw error;
     }
     if (run.hidden) throw new InfraError('run-not-started', `the staging workflow was started on ${ref} and no run appeared; it may still appear`, { where: 'staging' });
     const record = run.record.status === 'completed' ? run.record : { ...run.record, conclusion: 'timed-out' };
+    if (run.record.status !== 'completed') Object.assign(run.record, { status: 'completed', conclusion: 'cancelled' });   // the real adapter cancels a run it gave up on
     const said = classifyStaging({ run: record, jobs: run.jobs, verdict: run.artifacts.verdict || null, names: VERDICTS.staging });
     if (!said.ok) return said;
     const { digest, tree } = run.artifacts.verdict;
@@ -415,9 +431,11 @@ export class FakeForge {
     // A planted failure may be for one mode only (`mode`): a group's deploy, or the rollback after it.
     const lost = this.due('deploy', (fault) => !fault.mode || fault.mode === mode);
     const call = { sha, mode, lane: lane.name };
+    // For a test that changes the estate while production is being deployed, whichever way in the driver came by.
+    this.hooks.onRawProduction?.(call);
     if (lost && lost.what === 'dispatch-refused') {
       this.calls.deploy.push({ ...call, run: null, ok: false, infra: lost.what });
-      throw new Http(lost.status || 404, lost.words || `workflow ${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction} not found on the default branch`);
+      throw new Http(lost.status ?? 404, lost.words || `workflow ${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction} not found on the default branch`);
     }
     const id = `deploy-${++this.runs}`;
     const record = { id, path: `.github/workflows/${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction}`, event: 'workflow_dispatch', head_branch: lane.name === 'main' ? 'main' : lane.branch, head_sha: sha,
@@ -431,7 +449,13 @@ export class FakeForge {
     const was = `${production.serving} ${this.stamps[lane.name].run} ${this.stamps[lane.name].attempt}`;
     const put = (serving) => { production.serving = serving; this.stamps[lane.name] = { run: id, attempt: 1 }; this.lastDeploy = { mode, lane: lane.name, sha }; };
     const ends = (conclusion, shape, fields) => { record.conclusion = conclusion; made.jobs = shape; this.calls.deploy.push({ ...call, run: id, ...fields }); return made; };
-    if (lost && lost.what === 'run-not-started') { made.hidden = true; this.calls.deploy.push({ ...call, run: null, ok: false, infra: lost.what }); return made; }
+    if (lost && lost.what === 'run-not-started') {
+      made.hidden = true;
+      this.calls.deploy.push({ ...call, run: null, ok: false, infra: lost.what });
+      // Not lost: late. It sits where nobody can see it until appear() lets it run, with the estate as it is by then.
+      if (lost.later) { this.records.delete(id); this.late.push({ sha, mode, run, attempt, digest, lane, nonce }); }
+      return made;
+    }
     if (lost && lost.what === 'run-timeout') { record.status = 'in_progress'; record.conclusion = null; this.calls.deploy.push({ ...call, run: id, ok: false, infra: lost.what }); return made; }
     // Green, and production was never given the commit.
     if (lost && lost.what === 'deploy-unconfirmed') return ends('success', jobs('success', 'success', 'success'), { ok: true, infra: lost.what });
@@ -467,6 +491,10 @@ export class FakeForge {
       put(sha);
       return ends('success', jobs('success', 'success', 'success'), { ok: true });
     }
+    // A rollback is of the commit the production tag names, and of no other: the workflow asks the tag itself.
+    if (mode !== 'group' && sha !== readRef(this.origin, lane.refs.production)) {
+      return ends('failure', jobs('failure', 'skipped', 'skipped'), { ok: false, why: 'not the production tag' });
+    }
     if (this.failRollback) {
       put('unknown');
       made.artifacts.served = { want, served: `unknown ${id} 1` };
@@ -481,13 +509,34 @@ export class FakeForge {
     await this.hooks.onDeploy?.({ sha, mode, lane: lane.name });
     let made;
     try { made = this.rawProduction({ sha, mode, run, attempt, digest, lane }); } catch (error) {
-      if (error instanceof Http) throw new InfraError('dispatch-refused', `the ${mode} deploy of ${sha} could not be started: ${error.message}`, { where: 'production' });
+      if (error instanceof Http && answered(error.said())) throw new InfraError('dispatch-refused', `the ${mode} deploy of ${sha} could not be started: ${error.message}`, { where: 'production' });
+      if (error instanceof Http) throw new InfraError('run-not-started', `the ${mode} deploy of ${sha} was started (the start was not answered) and no run appeared; it may still appear`, { where: 'production' });
       throw error;
     }
     if (made.hidden) throw new InfraError('run-not-started', `the ${mode} deploy of ${sha} was started and no run appeared; it may still appear`, { where: 'production' });
     const record = made.record.status === 'completed' ? made.record : { ...made.record, conclusion: 'timed-out' };
+    if (made.record.status !== 'completed') Object.assign(made.record, { status: 'completed', conclusion: 'cancelled' });   // the real adapter cancels a run it gave up on
     return { ...classifyDeploy({ run: record, jobs: made.jobs, names: lane.name === 'main' ? VERDICTS.production : VERDICTS.labProduction, report: made.artifacts.served || null }), attempt: 1 };
   }
+
+  // A run that was started and never seen is let happen now: it appears, and does what it was asked to do to
+  // the estate as it is by now. `going: true` leaves it in progress instead, for a door to find.
+  appear({ going = false } = {}) {
+    const late = this.late.splice(0);
+    for (const asked of late) {
+      const made = this.rawProduction(asked);
+      if (going) Object.assign(made.record, { status: 'in_progress', conclusion: null });
+    }
+    return late.length;
+  }
+
+  // The production runs of a lane that are queued or going, as the list of runs has them.
+  rawProductionGoing(lane = this.lane) {
+    const file = `.github/workflows/${lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction}`;
+    return [...this.records.values()].filter((run) => run.production && !run.hidden && run.record.path === file && run.record.status !== 'completed').map((run) => run.record.id);
+  }
+
+  async productionBusy(lane = this.lane) { return this.rawProductionGoing(lane); }
 
   // What production answers when asked which build it serves, as version.json has it. Throws when nobody answers.
   rawServing(lane = this.lane) {

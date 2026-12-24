@@ -97,3 +97,70 @@ test('what production serves: asked six times at most, and no answer is null, no
   assert.equal(await forge.productionServing(LANES.main, { expect: head }), null);
   assert.equal(stub.fetched - before, 6);
 });
+
+test('reads the adapter used to swallow: a group ref, and the run behind a status, that could not be read are the platform, not tampering', async () => {
+  const { lab, forge, stub } = await estate();
+  lab.change('queue/group-cccccccccccc', file('z'));
+  const ref = 'refs/heads/queue/group-cccccccccccc';
+  // The staging run passes; the read of where the group ref is now fails, five times over.
+  stub.inject(/git\/ref\/heads\/queue\/group-cccccccccccc/, { status: 502, times: 5 });
+  const error = await failure(() => forge.validate({ ref }));
+  assert.ok(isInfra(error) && error.what === 'forge-unavailable', `a failed read must not come out as "the group ref has moved or is gone": ${error}`);
+  // Gone is an answer, and the attestation says what it means.
+  stub.inject(/git\/ref\/heads\/queue\/group-cccccccccccc/, { status: 404 });
+  const said = await forge.validate({ ref });
+  assert.ok(said.ok && said.unattested.some((finding) => /moved or is gone/.test(finding)), JSON.stringify(said.unattested));
+  // The queue's own status links to the drain's run. If that run cannot be read, the status is not called foreign.
+  const sha = lab.main();
+  await forge.setStatus(sha, 'queue', 'success', 'validated');
+  assert.deepEqual((await forge.statuses(sha, 'queue')).map((status) => status.ours), [true]);
+  stub.inject(/actions\/runs\/777$/, { status: 502, times: 5 });
+  const unread = await failure(() => forge.statuses(sha, 'queue'));
+  assert.ok(isInfra(unread), `a failed read of the run behind a status must not make the status foreign: ${unread}`);
+});
+
+test('a report that could not be downloaded is not a run with no report', async () => {
+  const { lab, forge, stub } = await estate();
+  lab.change('queue/group-dddddddddddd', file('w'));
+  const ref = 'refs/heads/queue/group-dddddddddddd';
+  stub.inject(/^run download /, { status: 502, times: 2 });
+  assert.equal((await forge.validate({ ref })).ok, true, 'tried again, and read');
+  stub.inject(/^run download /, { status: 0, words: 'error connecting to api.github.com', times: 3 });
+  const error = await failure(() => forge.validate({ ref }));
+  assert.ok(isInfra(error) && error.what === 'forge-unavailable' && !error.suspect, `not runner-lost, which is what makes a group a suspect: ${error?.what}`);
+  // No report at all is a fact about the run, and is said at once.
+  lab.forge.plant('validate', { what: 'runner-lost' });
+  const lost = await forge.validate({ ref });
+  assert.deepEqual([lost.ok, lost.what], [false, 'runner-lost']);
+});
+
+test('a run the adapter gave up on: the cancel is asked for, and its failing is said', async () => {
+  const { lab, forge, stub } = await estate();
+  lab.change('queue/group-eeeeeeeeeeee', file('v'));
+  lab.forge.plant('validate', { what: 'run-timeout' });
+  stub.inject(/^run cancel /, { status: 502 });
+  const said = await forge.validate({ ref: 'refs/heads/queue/group-eeeeeeeeeeee' });
+  assert.deepEqual([said.ok, said.what], [false, 'run-timeout']);
+  assert.match(said.detail, /could not be cancelled: it is still going/);
+});
+
+test('a started run is waited for three minutes by the clock, however slow each look is', async () => {
+  const { lab, forge, stub } = await estate();
+  lab.change('queue/group-ffffffffffff', file('u'));
+  stub.inject(/^workflow run/, { status: 502 });
+  stub.inject(/actions\/workflows\/.*\/runs/, { status: 502, times: 100000 });
+  const began = stub.now();
+  const error = await failure(() => forge.validate({ ref: 'refs/heads/queue/group-ffffffffffff' }));
+  assert.equal(error.what, 'run-not-started');
+  const minutes = (stub.now() - began) / 60000;
+  assert.ok(minutes >= 3 && minutes < 5, `waited ${minutes.toFixed(1)} minutes of the stub's clock; a look that fails takes 50 seconds of its own`);
+});
+
+test('words with no status in them are the platform, for a comment and for a read', async () => {
+  const { lab, forge, stub } = await estate();
+  const n = lab.pr('feat: one', file('one'));
+  stub.inject(/-X POST .*issues\/\d+\/comments /, { status: 0, words: 'error connecting to api.github.com' });
+  assert.ok(isInfra(await failure(() => forge.comment(n, 'hello', 'key'))));
+  stub.inject(/pulls\/\d+$/, { status: 403, words: 'API rate limit exceeded for installation ID 1.', times: 2 });
+  assert.equal((await forge.pr(n)).state, 'open', 'a rate limit is asked through, not thrown as an answer');
+});
