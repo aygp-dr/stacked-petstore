@@ -167,6 +167,13 @@ jobs:
     outputs:
       url: ${{ steps.pages.outputs.page_url }}
     steps:
+      - name: a rollback is still of the production tag, asked again right before the deploy
+        # The build job asked this once. This job can wait behind another deploy for a long time after that, and a
+        # rollback that was started, lost, and appears late would put production back on a tag that has since moved.
+        if: inputs.mode == 'rollback'
+        run: |
+          at=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/tags/production | cut -f1)
+          [ "$at" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($at), not $SHA: the tag moved while this run waited"; exit 1; }
       - id: pages
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
   verify:

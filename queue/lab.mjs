@@ -14,7 +14,7 @@ import { Driver, config } from './driver.mjs';
 import { LANES, laneNamed, otherLanes } from './lanes.mjs';
 import { FakeForge, readRef } from './forge-fake.mjs';
 import { GitHubForge } from './forge-github.mjs';
-import { GitHubStub } from './github-stub.mjs';
+import { GitHubStub, DRAIN_RUN } from './github-stub.mjs';
 
 // No global or system git configuration, fixed identities: the same hashes for anyone.
 export const GIT_ENV = {
@@ -174,7 +174,7 @@ export class Lab {
   forgeFor(lane) {
     if (this.adapter === 'fake') return this.forge;
     this.stub ||= new GitHubStub(this.forge, this.driverDir);
-    return new GitHubForge({ GITHUB_REPOSITORY: 'o/r', GITHUB_REF_NAME: 'main', GITHUB_ACTOR: 'owner', PRODUCTION_URL: 'https://production.invalid/' }, lane, { transport: this.stub, cwd: this.driverDir });
+    return new GitHubForge({ GITHUB_REPOSITORY: 'o/r', GITHUB_REF_NAME: 'main', GITHUB_ACTOR: 'owner', GITHUB_RUN_ID: DRAIN_RUN, PRODUCTION_URL: 'https://production.invalid/' }, lane, { transport: this.stub, cwd: this.driverDir });
   }
 
   driver({ env = {}, hooks = {}, fault, lane = this.lane, clock } = {}) {

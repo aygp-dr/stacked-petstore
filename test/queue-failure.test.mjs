@@ -5,7 +5,7 @@
 // runner was lost, and one whose verify job failed while installing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyStaging, classifyDeploy, classOf, asInfra, InfraError, isInfra, serverSide, INFRA } from '../queue/failure.mjs';
+import { classifyStaging, classifyDeploy, classOf, asInfra, InfraError, isInfra, serverSide, answered, INFRA } from '../queue/failure.mjs';
 import { VERDICTS } from '../queue/names.mjs';
 
 const ok = (name) => ({ name, conclusion: 'success' });
@@ -120,7 +120,19 @@ test('a result nobody classified is the platform\'s: not knowing is not a verdic
   assert.throws(() => new InfraError('no-such-thing', 'x'), /unknown infra failure/);
 });
 
-test('a server error is the platform; a refusal is an answer', () => {
-  for (const words of ['HTTP 502: Bad Gateway', 'HTTP 503', 'HTTP 429: secondary rate limit', 'dial tcp: i/o timeout', 'unexpected EOF', 'connection reset by peer']) assert.equal(serverSide(words), true, words);
-  for (const words of ['HTTP 404: Not Found', 'HTTP 422: Unprocessable Entity', 'HTTP 403: Resource not accessible by integration', '']) assert.equal(serverSide(words), false, words);
+test('a `gh` failure is an answer only when it says so: an explicit 4xx that is no rate limit. Everything else is the platform', () => {
+  for (const words of ['gh: Not Found (HTTP 404)', 'HTTP 422: Unprocessable Entity', 'gh: Resource not accessible by integration (HTTP 403)', 'could not create workflow dispatch event: HTTP 404: workflow x.yml not found on the default branch']) {
+    assert.equal(answered(words), true, words);
+    assert.equal(serverSide(words), false, words);
+  }
+  for (const words of ['HTTP 502: Bad Gateway', 'HTTP 503', 'gh: API rate limit exceeded for installation ID 1. (HTTP 403)', 'gh: You have exceeded a secondary rate limit (HTTP 403)', 'HTTP 429: too many requests', 'dial tcp: i/o timeout',
+    'error connecting to api.github.com', 'Post "https://api.github.com/graphql": dial tcp: lookup api.github.com: no such host', 'unexpected EOF', 'connection reset by peer', 'tls: handshake failure', 'words nobody has seen before', '']) {
+    assert.equal(answered(words), false, words);
+    assert.equal(serverSide(words), true, words);
+  }
+});
+
+test('a run the driver gave up on and could not cancel is said to be still going', () => {
+  assert.match(staging({ run: { id: 4, conclusion: 'timed-out', cancelled: false }, verdict: null }).detail, /could not be cancelled: it is still going/);
+  assert.match(staging({ run: { id: 4, conclusion: 'timed-out', cancelled: true }, verdict: null }).detail, /was cancelled/);
 });

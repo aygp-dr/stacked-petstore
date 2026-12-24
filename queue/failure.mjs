@@ -57,6 +57,7 @@ export const INFRA = Object.freeze({
   // suspect: a run existed on the group's own commit and gave no verdict, so what the group holds could
   // be what ended it. Only such a failure starts the attribution of section 13 (a control, then halves).
   'runner-lost': { again: true, suspect: true, what: 'a run ended before a gate gave a verdict' },
+  'production-busy': { again: false, what: 'a production run this run did not start is queued or going' },
   'rule-unavailable': { again: false, what: 'the risk rule could not be run, so nobody can say who has approved' },
   'deploy-incomplete': { again: false, what: 'a deploy ended before its verification gave a verdict' },
   'deploy-unconfirmed': { again: false, what: 'a deploy reported success and production does not serve the commit' },
@@ -109,7 +110,7 @@ const failedStep = (job) => (job?.steps || []).find((step) => step.conclusion ==
 // already installed that change once.
 export function classifyStaging({ run, jobs = [], verdict, names }) {
   const id = run.id;
-  if (run.conclusion === 'timed-out') return { ok: false, class: CLASS.infra, what: 'run-timeout', run: id, detail: `staging run ${id} did not finish in time and was cancelled` };
+  if (run.conclusion === 'timed-out') return { ok: false, class: CLASS.infra, what: 'run-timeout', run: id, detail: `staging run ${id} did not finish in time${run.cancelled === false ? ', and could not be cancelled: it is still going' : ' and was cancelled'}` };
   // A verdict is a report that says FAIL and names the stage that failed. A report that says anything
   // else (nothing; `no-verdict`, which queue/verdict.mjs writes when the gate printed no result; a word
   // this file does not know) is a gate that did not finish, and that is not a verdict.
@@ -141,7 +142,7 @@ export function classifyStaging({ run, jobs = [], verdict, names }) {
 export function classifyDeploy({ run, jobs = [], names, report = null }) {
   const id = run.id;
   if (run.conclusion === 'success') return { ok: true, run: id };
-  if (run.conclusion === 'timed-out') return { ok: false, class: CLASS.infra, what: 'run-timeout', run: id, detail: `deploy run ${id} did not finish in time and was cancelled` };
+  if (run.conclusion === 'timed-out') return { ok: false, class: CLASS.infra, what: 'run-timeout', run: id, detail: `deploy run ${id} did not finish in time${run.cancelled === false ? ', and could not be cancelled: it is still going' : ' and was cancelled'}` };
   const verify = jobs.find((job) => job.name === names.verifyJob);
   const failed = failedStep(verify);
   const incomplete = (why) => ({ ok: false, class: CLASS.infra, what: 'deploy-incomplete', run: id, detail: `deploy run ${id} ended (${run.conclusion}) ${why}` });
@@ -166,15 +167,27 @@ export function checkWord(run) {
   return 'pending';
 }
 
-// The risk rule's answer, from how gates/risk.mjs exited: 0 enough people have approved, 1 not enough,
-// anything else "could not be computed", which is nobody's no.
+// The risk rule's answer, from what gates/risk.mjs printed AND how it exited. A no is exit 1 together with
+// the rule's own line, `risk: FAIL`: Node exits 1 for any uncaught exception too, and a rule that died has
+// not counted anybody's approvals. A yes is exit 0 with `risk: PASS`. Anything else "could not be computed",
+// which is nobody's no.
 export function readRisk({ status, stdout = '', stderr = '' }) {
-  if (status === 0) return { ok: true, text: stdout.trim() };
-  if (status === 1) return { ok: false, class: CLASS.change, text: stdout.trim() };
+  const said = (word) => new RegExp(`^risk: ${word}\\b`, 'm').test(stdout);
+  if (status === 0 && said('PASS')) return { ok: true, text: stdout.trim() };
+  if (status === 1 && said('FAIL')) return { ok: false, class: CLASS.change, text: stdout.trim() };
   return { ok: false, unknown: true, text: `risk: could not be computed (exit ${status})\n${stderr.trim()}`.trim() };
 }
 
-// A failed `gh` call. A server error, or no answer at all, is the platform. A 4xx is an
-// answer: the caller decides what it means (a refused dispatch is infra; anything else is a
-// bug in the request, and is thrown as it is).
-export const serverSide = (stderr) => /HTTP 5\d\d|HTTP 429|rate limit|timeout|timed out|connection reset|connection refused|could not resolve|EOF|TLS handshake|i\/o timeout|bad gateway|service unavailable/i.test(stderr || '');
+// A `gh` call that exited non-zero: was it answered, or not? ANSWERED is the narrow reading: the words
+// carry an explicit HTTP 4xx, and it is not a rate limit (429; or 403 whose words say rate limit or abuse).
+// A refusal, a missing thing, a bad request: the caller decides what it means. EVERYTHING ELSE is the
+// platform: a 5xx, a rate limit, a timeout, and any words with no status in them at all ("error connecting
+// to api.github.com", a DNS failure, a TLS error, words this file has never seen). Until 2026-12-25 it was
+// the other way round: the platform was a list of known words, and anything not on it was an answer.
+export const answered = (stderr) => {
+  const words = String(stderr || '');
+  if (/HTTP 429/.test(words) || /rate limit|abuse detection/i.test(words)) return false;
+  return /HTTP 4\d\d/.test(words);
+};
+// The name this had before; it now means "not answered".
+export const serverSide = (stderr) => !answered(stderr);

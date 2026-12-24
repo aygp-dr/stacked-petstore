@@ -18,6 +18,7 @@ import { WORKFLOWS } from './names.mjs';
 import { LANES } from './lanes.mjs';
 
 const REPO = 'o/r';
+export const DRAIN_RUN = '777';   // the id the test lab gives the driver's own run
 const WORDS = { 403: 'Resource not accessible by integration', 404: 'Not Found', 422: 'Unprocessable Entity', 502: 'Bad Gateway', 503: 'Service Unavailable' };
 
 export class GitHubStub {
@@ -46,6 +47,8 @@ export class GitHubStub {
       if (planted.applied) this.answer(args, input);
       if (planted.status === 124) return { status: 124, stdout: '', stderr: planted.words || `gh ${args[0]}: no answer in 120 seconds (timeout)` };
       const words = planted.words || WORDS[planted.status] || 'error';
+      // status 0: words with no status in them, as `gh` prints when nothing answered at all.
+      if (planted.status === 0) return { status: 1, stdout: '', stderr: words };
       return { status: 1, stdout: '', stderr: args[0] === 'workflow' ? `could not create workflow dispatch event: HTTP ${planted.status}: ${words}` : `gh: ${words} (HTTP ${planted.status})` };
     }
     try {
@@ -53,8 +56,8 @@ export class GitHubStub {
       return { status: 0, stdout: typeof out === 'string' ? out : JSON.stringify(out), stderr: '' };
     } catch (error) {
       if (!(error instanceof Http)) throw error;
-      const said = args[0] === 'workflow' ? `could not create workflow dispatch event: HTTP ${error.status}: ${error.words}` : `gh: ${WORDS[error.status] || error.words} (HTTP ${error.status})`;
-      return { status: 1, stdout: '', stderr: said };
+      const words = args[0] === 'workflow' ? `could not create workflow dispatch event: ${error.status ? `HTTP ${error.status}: ` : ''}${error.words}` : error.said();
+      return { status: 1, stdout: '', stderr: words };
     }
   }
 
@@ -82,6 +85,7 @@ export class GitHubStub {
   answer(args, input) {
     const world = this.world;
     if (args[0] === 'workflow' && args[1] === 'run') return this.dispatch(args);
+    // Cancelling here is at once and always works. On GitHub it is a request: the run stops some time later, or not.
     if (args[0] === 'run' && args[1] === 'cancel') { const run = world.records.get(args[2]); if (run) Object.assign(run.record, { status: 'completed', conclusion: 'cancelled' }); return ''; }
     if (args[0] === 'run' && args[1] === 'download') {
       const run = world.records.get(args[2]);
@@ -136,16 +140,19 @@ export class GitHubStub {
     if (parts[0] === 'commits' && parts[2] === 'check-runs') return page([{ check_runs: world.rawCheckRuns(parts[1]) }]);
     if (parts[0] === 'commits' && parts[2] === 'statuses') {
       world.rawApi('statuses');
-      const own = world.calls.status.filter((call) => call.sha === parts[1]).map((call) => ({ context: call.context, state: call.state, creator: { login: 'github-actions[bot]' }, target_url: '' }));
+      // A status links to the run that set it, and nothing else says who did: the adapter follows the link.
+      const own = world.calls.status.filter((call) => call.sha === parts[1]).map((call) => ({ context: call.context, state: call.state, creator: { login: 'github-actions[bot]' }, target_url: call.target || '' }));
       const others = world.planted.filter((status) => status.sha === parts[1]).map((status) => ({ context: status.context, state: status.state, creator: { login: status.by }, target_url: '' }));
       return page([...own, ...others]);
     }
-    if (parts[0] === 'statuses' && method === 'POST') { world.rawApi('setStatus'); world.status(parts[1], body.context, body.state); return {}; }
+    if (parts[0] === 'statuses' && method === 'POST') { world.rawApi('setStatus'); world.status(parts[1], body.context, body.state, body.target_url || ''); return {}; }
     if (parts[0] === 'actions' && parts[1] === 'workflows' && parts[3] === 'runs') {
       const file = `.github/workflows/${parts[2]}`;
       return { workflow_runs: [...world.records.values()].filter((run) => run.record.path === file && !run.hidden).map((run) => run.record).reverse() };
     }
     if (parts[0] === 'actions' && parts[1] === 'runs' && parts.length === 3) {
+      // The run of the drain itself: what the queue's own statuses link to.
+      if (parts[2] === DRAIN_RUN) return { id: Number(DRAIN_RUN), path: `.github/workflows/${WORKFLOWS.drain}`, head_branch: 'main', event: 'workflow_dispatch', status: 'in_progress', conclusion: null };
       const run = world.records.get(parts[2]);
       if (!run) throw new Http(404, 'Not Found');
       return run.record;

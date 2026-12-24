@@ -35,8 +35,12 @@ test('what a forge reports is read into the three values, and a shape nobody kno
   }
   // The risk rule: exit 1 is a no; anything but 0 and 1 is nobody's answer.
   assert.equal(verdictOf(readRisk({ status: 0, stdout: 'risk: PASS' })), VERDICT.pass);
-  assert.equal(verdictOf(readRisk({ status: 1, stdout: 'risk: FAIL' })), VERDICT.fail);
-  for (const status of [2, 124, 137, null, undefined]) assert.equal(verdictOf(readRisk({ status, stderr: 'gh: Bad Gateway (HTTP 502)' })), VERDICT.unknown, String(status));
+  assert.equal(verdictOf(readRisk({ status: 1, stdout: 'risk: high: paths\npeople required: 2; have 0\nrisk: FAIL, 2 more people must approve commit abc1234' })), VERDICT.fail);
+  for (const status of [2, 3, 124, 137, null, undefined]) assert.equal(verdictOf(readRisk({ status, stderr: 'gh: Bad Gateway (HTTP 502)' })), VERDICT.unknown, String(status));
+  // Exit 1 is also how Node ends on an uncaught exception: without the rule's own line it is nobody's no. And a yes needs its line too.
+  for (const said of [{ status: 1, stdout: '', stderr: 'SyntaxError: Unexpected token' }, { status: 1, stdout: 'risk: high' }, { status: 1, stdout: 'risk: PASS' }, { status: 0, stdout: '' }, { status: 0, stdout: 'risk: FAIL' }]) {
+    assert.equal(verdictOf(readRisk(said)), VERDICT.unknown, JSON.stringify(said));
+  }
   // A staging report that does not say FAIL at a named stage is not a verdict.
   for (const verdict of [null, {}, { verdict: 'FAIL' }, { verdict: 'FAIL', stage: 'no-verdict' }, { verdict: 'FAIL', stage: '' }, { verdict: 'pass' }, { verdict: 'ERROR', stage: 'e2e' }]) {
     assert.equal(verdictOf(classifyStaging({ run: { id: 1, conclusion: 'failure' }, verdict, names: VERDICTS.staging })), VERDICT.unknown, JSON.stringify(verdict));
@@ -72,7 +76,7 @@ const SITES = [
   ["'contract-migration'", 'fail({ migrations: noDown })'],   // admit, in a lane that rolls out: a migration with no down, read from the change's own tree
   ["'held-unchanged'", 'fail({ record: before.seq })'],       // admit, in a lane that rolls out: the head a telemetry verdict set aside, come back as it was; the verdict is the record named
   ["'conflict'", 'fail({ paths: merged.conflicts })'],        // build: git could not merge it
-  ["'ends-runner'", "fail({ by: 'evidence', runs, controls: this.controls.slice(-2) })"],   // lost: no verdict twice between two controls that passed
+  ["'ends-runner'", "fail({ by: 'evidence', runs, controls })"],   // lost: no report twice, alone, each time between two controls of its own line that passed
   ["'failed'", 'answer'],                                     // failed: the planted fault `eject-group`; the staging verdict
   ["where === 'production' ? 'production' : 'failed'", 'answer'],   // failed: a staging or production verdict, alone
   ["'held'", 'answer'],                                       // failed: a rollout's verdict on the business metric alone (queue/rollout.mjs), which is a fail read from telemetry
@@ -103,4 +107,23 @@ test('every place the driver ejects is on the list, with the answer it stands on
   const blaming = [...withdrawn.matchAll(/why = '([a-z-]+)'/g)].map((match) => match[1]).filter((reason) => BLAME[reason]);
   assert.deepEqual(blaming.sort(), ['checks', 'risk']);
   for (const reason of blaming) assert.match(withdrawn, new RegExp(`why = '${reason}'; answer = fail\\(`), reason);
+});
+
+test('the risk rule dying is not the risk rule saying no: an unparseable risk.json exits 3, and reads as unknown', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'risk-dies-'));
+  for (const part of ['gates', 'lib']) fs.cpSync(path.join(root, part), path.join(dir, part), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'risk.json'), '{ not json');
+  const died = spawnSync(process.execPath, ['gates/risk.mjs', '--fixture', 'nothing.json'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(died.status, 3, died.stderr);
+  assert.equal(verdictOf(readRisk(died)), VERDICT.unknown);
+  // And a fixture that cannot be read, with a risk.json that can: the same.
+  fs.cpSync(path.join(root, 'risk.json'), path.join(dir, 'risk.json'));
+  const lost = spawnSync(process.execPath, ['gates/risk.mjs', '--fixture', 'nothing.json'], { cwd: dir, encoding: 'utf8' });
+  assert.equal(lost.status, 3, lost.stderr);
+  assert.equal(verdictOf(readRisk(lost)), VERDICT.unknown);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
