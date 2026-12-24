@@ -1046,6 +1046,9 @@ test('T38', 'a status that never arrives: a staging run that never reports ends 
 
 test('T39', 'a deploy half applied: the step that asks finds an earlier deploy; the run is green and production was never given the commit; the commit is there and nothing verified it; the rollback cannot be started. Nothing lands on a report alone, production is put back or the log says it is in doubt, and nothing is ejected', async (t, lab) => {
   const env = { INFRA_LIMIT: '9' };
+  // The clock is stopped for the whole case: the same change is built into a group five times on the same base,
+  // and each build must be a commit of its own, or the second staging run would vouch for the first one's commit.
+  lab.dates = { GIT_AUTHOR_DATE: '2026-12-24T00:00:00Z', GIT_COMMITTER_DATE: '2026-12-24T00:00:00Z' };
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   // 1. As GitHub shows it: the deploy step is green, the edge still serves the earlier deploy, and the step that asks says so.
@@ -1084,6 +1087,8 @@ test('T39', 'a deploy half applied: the step that asks finds an earlier deploy; 
   result = await lab.drive({ env });
   t.equal('4: recovered, then landed', [result.state, lab.kinds().slice(-3), lab.forge.state(1)], ['idle', ['rolled-back:recovered', 'intent', 'landed'], 'merged']);
   t.equal('4: told once, that it landed', [lab.labels(1), told(lab, 1)], [[LABEL.landed], 1]);
+  const built = lab.forge.calls.validate.map((call) => call.sha);
+  t.equal('every build of the group was a commit of its own, with the clock stopped', [built.length, new Set(built).size], [5, 5]);
   invariants(t, lab);
 });
 

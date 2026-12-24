@@ -179,7 +179,8 @@ export class Lab {
 
   driver({ env = {}, hooks = {}, fault, lane = this.lane, clock } = {}) {
     return new Driver({
-      git: new Git(this.driverDir, GIT_ENV, lane), forge: this.forgeFor(lane), cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane, clock,
+      // dates: a test may stop the clock git stamps commits with (GIT_AUTHOR_DATE, GIT_COMMITTER_DATE).
+      git: new Git(this.driverDir, { ...GIT_ENV, ...(this.dates || {}) }, lane), forge: this.forgeFor(lane), cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane, clock,
       fault: fault === undefined ? this.fault : fault, say: (line) => this.lines.push(line),
     });
   }

@@ -104,6 +104,7 @@ export const DRIVER_FAULTS = {
   'forget-the-untold': { caughtBy: 'T47', what: 'does not go back to a pull request that was taken out, or landed, and never told' },
   'row-not-consecutive': { caughtBy: 'T48', what: 'counts platform-ended runs as a row even when runs that ended well came between them' },
   'lost-answer-is-refusal': { caughtBy: 'T48', what: 'takes a landing push whose answer was lost for a refused one' },
+  'build-by-the-clock': { caughtBy: 'T39', what: 'builds the same members on the same base into the same commit when the clock has not moved, so two staging runs come to vouch for one commit' },
   'count-rollback-too': { caughtBy: 'T51', what: 'counts a production verdict toward the circuit breaker twice: its rollback, and its ejection' },
 };
 
@@ -182,6 +183,7 @@ export class Driver {
     this.log = new UpdateLog(git, now);
     this.infraLeft = this.cfg.infraRetries;
     this.controls = [];   // the control runs that passed in this run of the driver: the platform, shown to work
+    this.builds = 0;      // how many group commits this run has built
   }
 
   // The forge, asked patiently. A call that is safe to repeat (a read; a label or a status, which
@@ -739,6 +741,7 @@ export class Driver {
   // its author pushed it. A member that does not merge cleanly is ejected and the group
   // goes on without it.
   async build(base, members) {
+    this.builds++;
     let tip = base;
     const included = [];
     for (const member of members) {
@@ -748,7 +751,12 @@ export class Driver {
       const guarded = adds.filter((path) => this.cfg.protectedPaths.some((prefix) => path.startsWith(prefix)));
       if (guarded.length && this.fault !== 'admit-workflow-changes') { await this.eject(member, 'needs-owner', { paths: guarded }, fail({ paths: guarded })); continue; }
       if (merged.tree) {
-        const message = `${member.title} (#${member.number})\n\nQueue-PR: ${member.number}\nQueue-Head: ${member.head}\nQueue-Base: ${base}\n`;
+        // Queue-Build makes every build of a group its own commit: the length of the log, and which build of
+        // this run it is. Without it the same members on the same base, built twice inside one second, are one
+        // commit, and a second staging run on it is a second run vouching for the same commit, which the
+        // attestation refuses (seen 2026-12-24, when the real adapter first ran in the cases on a fast machine).
+        const build = this.fault === 'build-by-the-clock' ? '' : `Queue-Build: ${this.log.records().length}.${this.builds}\n`;
+        const message = `${member.title} (#${member.number})\n\nQueue-PR: ${member.number}\nQueue-Head: ${member.head}\nQueue-Base: ${base}\n${build}`;
         tip = this.git.commitTree(merged.tree, [tip, member.head], message);
         included.push({ ...member, commit: tip });
         continue;

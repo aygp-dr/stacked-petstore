@@ -475,7 +475,7 @@ A step is tried again only where the second try cannot act twice. The log is the
 | a read | the same run | nothing is written |
 | a label, a status | the same run | saying it twice leaves the same state |
 | a comment | the same run | it carries a key (the reason, the head, and the number of the record it is the word for); the forge is asked for that key before it is posted again |
-| a staging run that gave no report | the same run, once | the group is built again, which after a second has passed is a new commit with a new run. The lost run can then vouch for nothing: its commit is no group ref any more. Inside the same second the commit is the same one, and if the lost run turned out green after all there would be two green runs on it, which the attestation refuses: a halt (`unattested`), not a landing |
+| a staging run that gave no report | the same run, once | the group is built again, and every build is a commit of its own (`Queue-Build` in its message: the length of the log and which build of the run it is), with a run of its own. The lost run can then vouch for nothing: its commit is no group ref any more. Before 2026-12-24 a group built twice inside one second was one commit, and two green runs on it are a halt (`unattested`); the real adapter running in the cases on a fast machine is what showed it |
 | a staging run that may still be going | the next run | it builds the group again from what is then queued |
 | a group's deploy | never in the same run | the next run starts again from admission |
 | a rollback that could not be carried out | the next run's recovery | it reads the intent record; rollback mode deploys the commit the production tag names and no other |
