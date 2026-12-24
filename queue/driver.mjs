@@ -936,10 +936,12 @@ export class Driver {
     }
     // An answer that never came back is not a refusal. If the branch, the tag and the log are where this
     // push put them, it landed: say so and go on. Nothing else could have put that log record there.
-    if (!pushed.ok) {
+    const arrived = () => {
       this.git.sync();
-      const there = this.git.ref(target.branch) === head && this.git.ref(target.production) === head && this.git.ref(this.log.ref) === prepared.commit;
-      if (there && this.fault !== 'lost-answer-is-refusal') {
+      return this.fault !== 'lost-answer-is-refusal' && this.git.ref(target.branch) === head && this.git.ref(target.production) === head && this.git.ref(this.log.ref) === prepared.commit;
+    };
+    if (!pushed.ok) {
+      if (arrived()) {
         this.say(`queue: the landing push of ${short(head)} was not answered (${pushed.text.split('\n').filter(Boolean).slice(-1)[0] || 'no words'}), and the remote holds it: it landed`);
         pushed = { ok: true, text: pushed.text };
       }
@@ -948,15 +950,13 @@ export class Driver {
     // same push is safe to send again; it is sent three more times before the queue stops for it.
     const unanswered = (text) => unreachable(text) || interrupted(text) || /no answer from the remote/.test(text);
     let asked = 1;
-    while (!pushed.ok && unanswered(pushed.text) && asked < 4 && this.fault !== 'unanswered-is-refused') {
+    // (Sending again a push that did arrive is answered "up to date", so either planted fault must stop this too.)
+    while (!pushed.ok && unanswered(pushed.text) && asked < 4 && !['unanswered-is-refused', 'lost-answer-is-refusal'].includes(this.fault)) {
       asked++;
       this.say(`queue: the landing push of ${short(head)} was not answered and the remote does not hold it; sending it again (${asked} of 4)`);
       await this.forge.wait(5000 * asked);
       pushed = this.cfg.atomic ? this.git.push(updates, { atomic: true }) : await this.pushInOrder(updates);
-      if (!pushed.ok) {
-        this.git.sync();
-        if (this.git.ref(target.branch) === head && this.git.ref(target.production) === head && this.git.ref(this.log.ref) === prepared.commit) pushed = { ok: true, text: pushed.text };
-      }
+      if (!pushed.ok && arrived()) pushed = { ok: true, text: pushed.text };
     }
     if (!pushed.ok) {
       // Fail closed: production goes back to what main describes, and a person looks.
