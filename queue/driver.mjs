@@ -9,6 +9,13 @@
 //
 // A group that fails is split in two; a pull request that fails alone on staging
 // is retried once and then ejected; a production verdict is never retried.
+//
+// That is what a VERDICT costs. Everything the driver asks of something outside itself can
+// also fail without saying anything about a change: the forge, a runner, a workflow that will
+// not start, a status that never arrives, a production nobody can read. queue/failure.mjs
+// names the two classes. An infra failure ejects nothing: the attempt is abandoned,
+// production is put back if it was touched, the changes keep their label, and the log says
+// what failed. A run that ends that way exits 4; INFRA_LIMIT of them in a row halt the queue.
 // docs/queue-model.md has the states, the messages and the invariants (I1 to I8)
 // this file is tested against. Faults planted in this file (QUEUE_FAULT) exist so
 // queue/selftest.mjs can prove the tests notice each one.
@@ -21,6 +28,7 @@ import { Git, ZERO } from './git.mjs';
 import { LANES, laneNamed, otherLanes } from './lanes.mjs';
 import { WORKFLOWS, CHECKS } from './names.mjs';
 import { UpdateLog } from './log.mjs';
+import { CLASS, INFRA, InfraError, isInfra, classOf, asInfra } from './failure.mjs';
 
 export const LABEL = {
   queue: 'queue',
@@ -67,9 +75,25 @@ export const DRIVER_FAULTS = {
   'admit-other-base': { caughtBy: 'T30', lanes: ['main', 'lab'], what: 'admits a pull request whose base is another lane\'s branch' },
   'group-in-other-namespace': { caughtBy: 'T31', lanes: ['main', 'lab'], what: 'pushes its group ref under another lane\'s prefix' },
   'reset-unvalidated': { caughtBy: 'T32', lanes: ['lab'], what: 'resets the lane to a commit staging never validated' },
+  // The platform failing (queue/failure.mjs; docs/queue-model.md, section 13).
+  'eject-on-infra': { caughtBy: 'T37', what: 'charges a run that gave no verdict to the group, as a failed gate' },
+  'double-comment': { caughtBy: 'T36', what: 'posts a comment again without asking whether the first one arrived' },
+  'forget-the-told': { caughtBy: 'T36', what: 'does not go back to a landing whose pull requests were never told' },
+  'no-infra-limit': { caughtBy: 'T37', what: 'lets any number of runs in a row end on the platform without halting' },
+  'retry-timeout': { caughtBy: 'T38', what: 'starts staging again in the same run after a status that never arrived' },
+  'trust-deploy-report': { caughtBy: 'T39', what: 'lands on the deploy run\'s own report, without asking what production serves' },
+  'no-infra-rollback': { caughtBy: 'T39', what: 'leaves production where a deploy that never verified put it' },
+  'promote-on-no-data': { caughtBy: 'T41', what: 'lands when what production serves cannot be read' },
+  'count-infra-in-breaker': { caughtBy: 'T42', what: 'counts the platform\'s failures toward the circuit breaker' },
 };
 
 const list = (text, fallback) => (text === undefined || text === '' ? fallback : text.split(',').map((item) => item.trim()).filter(Boolean));
+const count = (name, text, fallback) => {
+  if (text === undefined || text === '') return fallback;
+  const value = Number(text);
+  if (!Number.isInteger(value) || value < 0) throw new Error(`${name} must be a whole number, zero or more, got ${JSON.stringify(text)}`);
+  return value;
+};
 const positive = (name, text, fallback) => {
   if (text === undefined || text === '') return fallback;
   const value = Number(text);
@@ -97,8 +121,27 @@ export function config(env = {}, lane = LANES.main) {
     protectedPaths: list(env.PROTECTED_PATHS, [...lane.protectedPaths]),
     atomic: env.QUEUE_ATOMIC !== '0',
     budgetMinutes: positive('DRAIN_BUDGET_MINUTES', env.DRAIN_BUDGET_MINUTES, 300),
+    // The platform failing (queue/failure.mjs). Every one of these is a bound on a retry or a wait.
+    // How many times one call to the forge that is safe to repeat is asked again.
+    askRetries: count('ASK_RETRIES', env.ASK_RETRIES, 2),
+    // How many times in one run a group is built and validated again after staging gave no verdict.
+    infraRetries: count('INFRA_RETRIES', env.INFRA_RETRIES, 1),
+    // Runs in a row that may end on the platform before the queue halts for a person.
+    infraLimit: positive('INFRA_LIMIT', env.INFRA_LIMIT, 3),
+    // How long a required check may stay unreported on a queued head before its author is told.
+    pendingMinutes: positive('PENDING_MINUTES', env.PENDING_MINUTES, 120),
   };
 }
+
+// Where in a run the platform failed: what an `infra` record's `where` may say. A forge names the call
+// that failed; the driver says which of these it was part of.
+const PHASES = ['checkpoint', 'admission', 'staging', 'production', 'rollback', 'announce'];
+const during = async (phase, work) => {
+  try { return await work(); } catch (error) {
+    if (isInfra(error) && !PHASES.includes(error.where)) error.where = phase;
+    throw error;
+  }
+};
 
 // Thrown to end a run in a recorded state; not an error.
 class Stop extends Error { constructor(state) { super(state); this.state = state; } }
@@ -109,13 +152,50 @@ const brief = (members) => members.map((m) => ({ number: m.number, head: m.head,
 
 export class Driver {
   // hooks are for tests only: they plant a crash or a concurrent writer at a named point.
-  constructor({ git, forge, cfg, say = console.log, fault = '', hooks = {}, now, lane = git.lane }) {
+  constructor({ git, forge, cfg, say = console.log, fault = '', hooks = {}, now, clock = () => Date.now(), lane = git.lane }) {
     if (fault && !DRIVER_FAULTS[fault]) throw new Error(`unknown driver fault: ${fault}`);
     if (git.lane !== lane) throw new Error(`the driver is for the ${lane.name} lane and its git is for ${git.lane.name}`);
-    Object.assign(this, { git, forge, cfg: cfg || config({}, lane), say, fault, hooks, lane });
+    Object.assign(this, { git, cfg: cfg || config({}, lane), say, fault, hooks, lane, clock });
+    this.forge = this.patient(forge);
     this.refs = lane.refs;
     this.branch = lane.branch;
     this.log = new UpdateLog(git, now);
+    this.infraLeft = this.cfg.infraRetries;
+  }
+
+  // The forge, asked patiently. A call that is safe to repeat (a read; a label or a status, which
+  // say the same thing the second time) is asked again, ASK_RETRIES times, when the platform fails.
+  // A comment is not safe to repeat: the first one may have arrived. It carries a key, and before
+  // it is posted again the forge is asked whether a comment with that key is there. Starting a
+  // workflow is never repeated here: validate and deploy are the driver's to decide about.
+  patient(forge) {
+    const REPEATABLE = new Set(['queued', 'openHeads', 'pr', 'checks', 'lastReported', 'risk', 'label', 'statuses', 'setStatus', 'productionServing', 'commented']);
+    const again = async (name, tries, error) => {
+      if (!isInfra(error) || !error.again || tries >= this.cfg.askRetries) throw error;
+      this.say(`queue: ${name}: ${error.detail}; asking again (${tries + 1} of ${this.cfg.askRetries})`);
+      await forge.wait(2000 * (tries + 1));
+    };
+    const repeat = (name) => async (...args) => {
+      for (let tries = 0; ; tries++) {
+        try { return await forge[name](...args); } catch (error) { await again(name, tries, error); }
+      }
+    };
+    const comment = async (number, body, key) => {
+      for (let tries = 0; ; tries++) {
+        try { return await forge.comment(number, body, key); } catch (error) {
+          await again('comment', tries, error);
+          if (key && this.fault !== 'double-comment' && await repeat('commented')(number, key)) return undefined;
+        }
+      }
+    };
+    return new Proxy(forge, {
+      get: (target, name) => {
+        if (name === 'comment') return comment;
+        if (REPEATABLE.has(name) && typeof target[name] === 'function') return repeat(name);
+        const value = target[name];
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
   }
 
   // Only the planted lane faults ask for this: the lane this driver must never touch.
@@ -136,25 +216,76 @@ export class Driver {
         return { state: 'absent' };
       }
       if (this.halted()) throw new Stop('halted');
-      await this.recover();
+      await during('rollback', () => this.recover());
       this.sweep();
+      await during('announce', () => this.settle());
       for (;;) {
-        await this.checkpoint();
-        const batch = await this.admit();
+        await during('checkpoint', () => this.checkpoint());
+        const batch = await during('admission', () => this.admit());
         if (!batch.length) return this.report('idle');
         await this.attempt(batch, { retries: 0, split: false });
         if (Date.now() - started > this.cfg.budgetMinutes * 60000) { await this.forge.continueLater(this.lane); return this.report('continued'); }
       }
-    } catch (stop) {
+    } catch (error) {
+      let stop = error;
+      // The platform failed and nothing more can be done in this run. That is a recorded end, not a crash.
+      if (isInfra(error)) { try { await this.ended(error); stop = new Stop('infra'); } catch (inner) { stop = inner; } }
       if (!(stop instanceof Stop)) throw stop;
-      return this.report(stop.state);
+      return this.report(stop.state, isInfra(error) ? error.what : undefined);
     }
   }
 
-  report(state) {
+  report(state, what) {
     const halt = this.haltRecord();
     this.say(state === 'halted' ? `queue: HALTED (${halt?.reason || 'unknown'}): ${halt?.detail || ''}` : `queue: ${state}`);
-    return { state, reason: state === 'halted' ? halt?.reason : undefined };
+    return { state, reason: state === 'halted' ? halt?.reason : what };
+  }
+
+  // ---- the platform failing
+
+  // How many runs in a row, up to now, ended because the platform failed. A record that shows the
+  // pipeline gave a verdict or finished something (a landing, a split, a retry, an ejection for a
+  // failed gate, a clear, a reset) ends the row.
+  infraRuns(records) {
+    let runs = 0;
+    for (let i = records.length - 1; i >= 0; i--) {
+      const r = records[i];
+      if (r.kind === 'infra' && r.ended) runs++;
+      else if (['landed', 'split', 'retry', 'clear', 'reset'].includes(r.kind) || (r.kind === 'ejected' && ['failed', 'production'].includes(r.reason))) break;
+    }
+    return runs;
+  }
+
+  // One line in the log for a platform failure. `ended`: the run stopped for it.
+  note(error, fields = {}) {
+    return this.log.append({ kind: 'infra', class: CLASS.infra, where: error.where || 'unknown', what: error.what, detail: error.detail, ...(error.prs ? { prs: error.prs } : {}), ...(error.run ? { run: error.run } : {}), ...fields });
+  }
+
+  // The run ends here, for something that is not a verdict on any change. Nothing is ejected and
+  // what was queued is still queued. INFRA_LIMIT such runs in a row and the queue halts: a queue
+  // that cannot get a verdict is not operating, and that is a state for a person, not a silent stall.
+  async ended(error) {
+    this.git.sync();
+    const row = this.infraRuns(this.log.records()) + 1;
+    this.note(error, { ended: true, row });
+    this.say(`queue: INFRA (${error.what}) at ${error.where || 'unknown'}: ${error.detail}. Nothing was ejected; what was queued is still queued. ${row} run(s) in a row ended this way (limit ${this.cfg.infraLimit}).`);
+    if (row >= this.cfg.infraLimit && this.fault !== 'no-infra-limit') {
+      await this.halt('infra', `${row} runs in a row ended because the platform failed, the last at ${error.where || 'unknown'} (${error.what}): ${error.detail}. No change was ejected for it. Read the \`infra\` records, take the \`queue\` label off a change if one of them is what breaks its runner, then clear.`);
+    }
+  }
+
+  // A landing whose pull requests were never told: the forge failed after the push. The landed
+  // record is the intent; the label says whether it was carried out; the comment's key keeps a
+  // second telling from being a second comment.
+  async settle() {
+    if (this.fault === 'forget-the-told') return;
+    const landed = [...this.log.records()].reverse().find((r) => r.kind === 'landed');
+    if (!landed) return;
+    for (const member of landed.prs) {
+      if ((await this.forge.pr(member.number)).labels.includes(LABEL.landed)) continue;
+      this.say(`queue: #${member.number} landed in record ${landed.seq} and was never told; telling it now`);
+      await this.announce([member], landed.main, landed.seq, { again: true });
+    }
   }
 
   halted() { return this.fault !== 'ignore-halt' && this.git.ref(this.refs.halt) !== null; }
@@ -189,14 +320,15 @@ export class Driver {
     }
     if (!sameTree) await this.halt('production-differs', `${b} (${main}) and the production tag (${production}) hold different trees`);
     const serving = await this.forge.productionServing(this.lane);
-    if (!serving) throw new Error('could not read what production serves; nothing was admitted');
+    if (!serving) throw new InfraError('observation-unavailable', 'what production serves could not be read, so nothing was admitted and nothing was deployed', { where: 'checkpoint' });
     if (serving !== production) await this.halt('production-drift', `production serves ${serving}; the production tag is ${production}`);
   }
 
   // A run that died between writing its intent and its outcome left production in doubt.
   // The intent record says what it was doing; the refs say how far it got.
   async recover() {
-    const last = this.log.records().at(-1);
+    // An `infra` record after an intent is a run saying it could not put production back. The intent stands.
+    const last = this.log.records().filter((r) => r.kind !== 'infra').at(-1);
     if (!last || last.kind !== 'intent' || this.fault === 'no-recovery') return;
     const main = this.git.ref(this.refs.branch);
     const production = this.git.ref(this.refs.production);
@@ -213,7 +345,7 @@ export class Driver {
       const pushed = this.git.push(updates, { atomic: true });
       if (!pushed.ok) throw new Error(`recovery could not complete the landing of ${last.group_head}\n${pushed.text}`);
       this.git.sync();
-      await this.announce(members, main);
+      await this.told(members, main);
     } else if (main === last.base && production === last.production) {
       this.say(`queue: recovering group ${short(last.group_head)}: it never landed; putting production back on ${short(production)}`);
       // Always redeploy, even if the public URL still shows the tag: the dead run's deploy may be
@@ -245,7 +377,10 @@ export class Driver {
       if (records[i].kind === 'landed' && ++landings === this.cfg.breakerWindow) { from = i; break; }
     }
     const window = records.slice(Math.max(from, cleared + 1));
-    const count = window.filter((r) => (r.kind === 'ejected' && ['failed', 'production'].includes(r.reason)) || (r.kind === 'rolled-back' && r.reason === 'production' && !r.split)).length;
+    // Only verdicts count. The platform's failures (`infra` records, and a rollback made for one) do not:
+    // they say nothing about the changes, and they have a limit of their own (INFRA_LIMIT).
+    const infra = (r) => this.fault === 'count-infra-in-breaker' && ((r.kind === 'infra') || (r.kind === 'rolled-back' && r.reason === 'infra'));
+    const count = window.filter((r) => (r.kind === 'ejected' && ['failed', 'production'].includes(r.reason)) || (r.kind === 'rolled-back' && r.reason === 'production' && !r.split) || infra(r)).length;
     if (count <= this.cfg.breakerThreshold || this.fault === 'breaker-off') return false;
     this.log.append({ kind: 'breaker-trip', count, threshold: this.cfg.breakerThreshold, window: this.cfg.breakerWindow });
     this.say(`queue: circuit breaker tripped: ${count} real failures and production rollbacks within the last ${this.cfg.breakerWindow} landings (threshold ${this.cfg.breakerThreshold}); groups of one until it is cleared`);
@@ -290,7 +425,7 @@ export class Driver {
       if (pr.draft) continue;
       const checks = this.checkState(await this.checksOf(pr));
       if (this.fault !== 'ignore-checks') {
-        if (checks.state === 'pending') continue;
+        if (checks.state === 'pending') { await this.waiting(pr, checks); continue; }
         if (checks.state === 'failed') { await this.eject(pr, 'checks', { checks: checks.failed }); continue; }
       }
       // The risk rule is run here, from main's copy of it. The pull request's own run is advice.
@@ -312,6 +447,22 @@ export class Driver {
     }
     if (batch.length) this.say(`queue: admitted ${numbers(batch)} (group of ${batch.length}, limit ${max})`);
     return batch;
+  }
+
+  // A queued head whose checks have not all reported. It keeps its place and is passed over, for as long
+  // as it takes: a status that never arrives is not a verdict, and the queue ejects nothing for it. But a
+  // wait with no end and no word is how a change is forgotten, so past PENDING_MINUTES its author is told,
+  // once for that head, and the log says so.
+  async waiting(pr, checks) {
+    const names = checks.missing?.length ? checks.missing : ['a check'];
+    this.say(`queue: #${pr.number} passed over: ${names.join(', ')} ${names.length > 1 ? 'have' : 'has'} not reported success on ${short(pr.head)}`);
+    if (!pr.queuedAt) return;
+    const minutes = Math.floor((this.clock() - pr.queuedAt) / 60000);
+    if (minutes < this.cfg.pendingMinutes) return;
+    const key = `waiting:${pr.head}`;
+    if (await this.forge.commented(pr.number, key)) return;
+    await this.forge.comment(pr.number, `**Still queued, and waiting.** ${names.map((name) => `\`${name}\``).join(', ')} ${names.length > 1 ? 'have' : 'has'} not reported success on \`${short(pr.head)}\` in the ${minutes} minutes since \`queue\` was added. The queue takes nothing out for a check that has not answered: this keeps its place. Run the check again, or push; the queue admits it when the checks are green.`, key);
+    this.log.append({ kind: 'infra', class: CLASS.infra, where: 'admission', what: 'status-missing', detail: `${names.join(', ')} not reported on ${pr.head} after ${minutes} minutes`, prs: brief([pr]) });
   }
 
   // The open pull requests this one sits on top of: it carries commits of theirs that have not landed, so
@@ -376,12 +527,12 @@ export class Driver {
   // ---- one group
 
   async attempt(members, { retries, split }) {
-    await this.checkpoint();
-    const gone = await this.withdrawn(members);
+    await during('checkpoint', () => this.checkpoint());
+    const gone = await during('admission', () => this.withdrawn(members));
     const present = members.filter((m) => !gone.includes(m));
     if (!present.length) return;
     const base = this.git.ref(this.refs.branch);
-    const { head, included } = await this.build(base, present);
+    const { head, included } = await during('admission', () => this.build(base, present));
     if (!included.length) return;
     const groupRef = `${(this.fault === 'group-in-other-namespace' ? this.otherLane() : this.lane).refs.groupPrefix}${head.slice(0, 12)}`;
     const created = this.git.push([{ ref: groupRef, to: head }]);
@@ -392,7 +543,19 @@ export class Driver {
     } catch (error) {
       // A halted queue keeps the group ref for whoever repairs it; the next run sweeps it.
       if (!(error instanceof Stop)) this.git.push([{ ref: groupRef, to: null }]);
-      throw error;
+      if (!isInfra(error)) throw error;
+      error.prs = brief(included);
+      // Staging gave no verdict, in a way that says nothing was left running: the same members are
+      // built and validated again, INFRA_RETRIES times a run. Nothing is split and nobody is blamed.
+      // A run that may still be going (it never appeared, or never finished) is not started again here.
+      const may = error.where === 'staging' && (error.again || this.fault === 'retry-timeout') && this.infraLeft > 0;
+      if (!may) throw error;
+      this.infraLeft--;
+      this.note(error, { again: true });
+      this.say(`queue: group ${short(head)}: staging gave no verdict (${error.what}: ${error.detail}); validating ${numbers(included)} again, ejecting nothing`);
+      await this.forge.wait(5000);
+      await this.attempt(included, { retries, split });
+      return;
     }
     this.git.push([{ ref: groupRef, to: null }]);
     if (outcome.kind === 'failed') await this.failed(included, { ...outcome, retries, split });
@@ -429,10 +592,20 @@ export class Driver {
   async carry({ base, head, included, groupRef, retries, split }) {
     const tree = this.git.tree(head);
     this.say(`queue: group ${short(head)} = ${numbers(included)} on ${short(base)}: validating on staging`);
-    const verdict = this.fault === 'land-without-validating'
-      ? { ok: true, sha: head, tree, run: null, digest: null }
-      : await this.forge.validate({ ref: groupRef, sha: head, prs: included.map((m) => m.number), lane: this.lane });
-    if (!verdict.ok) return { kind: 'failed', where: 'staging', stage: verdict.stage || 'unknown', run: verdict.run };
+    let verdict;
+    try {
+      verdict = this.fault === 'land-without-validating'
+        ? { ok: true, sha: head, tree, run: null, digest: null }
+        : await this.forge.validate({ ref: groupRef, sha: head, prs: included.map((m) => m.number), lane: this.lane });
+    } catch (error) {
+      if (isInfra(error)) error.where = 'staging';
+      throw error;
+    }
+    if (!verdict.ok) {
+      // Only a verdict is charged to the group. A run that gave none is the platform's (queue/failure.mjs).
+      if (classOf(verdict) === CLASS.infra && this.fault !== 'eject-on-infra') throw asInfra(verdict, 'staging');
+      return { kind: 'failed', where: 'staging', stage: verdict.stage || 'setup', run: verdict.run };
+    }
     // I2: what staging says it validated must be this commit, not merely a green run.
     if (verdict.sha !== head || verdict.tree !== tree) {
       await this.halt('validation-mismatch', `staging reported commit ${verdict.sha} (tree ${verdict.tree}); the group head is ${head} (tree ${tree})`);
@@ -443,33 +616,52 @@ export class Driver {
     }
 
     // Second look, before production is touched.
-    await this.checkpoint();
-    let gone = await this.withdrawn(included);
+    await during('checkpoint', () => this.checkpoint());
+    let gone = await during('admission', () => this.withdrawn(included));
     if (gone.length) return { kind: 'changed', rest: included.filter((m) => !gone.includes(m)) };
     const production = this.git.ref(this.refs.production);
     // Write-ahead: from here until the outcome is recorded, production is in doubt.
     this.log.append({ kind: 'intent', prs: brief(included), base, group_head: head, production, staging_run: verdict.run, staging_attempt: verdict.attempt ?? null, digest: verdict.digest });
 
     let deployed = { ok: true, run: null };
-    if (this.fault !== 'skip-production') {
-      this.say(`queue: group ${short(head)}: staging passed; deploying that build to production`);
-      deployed = await this.forge.deploy({ sha: head, mode: 'group', run: verdict.run, attempt: verdict.attempt ?? null, digest: verdict.digest, lane: this.fault === 'deploy-to-other-production' ? this.otherLane() : this.lane });
-      if (!deployed.ok) {
-        await this.rollback({ head, members: included }, 'production', { split });
-        return { kind: 'failed', where: 'production', stage: 'production', run: deployed.run };
+    try {
+      if (this.fault !== 'skip-production') {
+        this.say(`queue: group ${short(head)}: staging passed; deploying that build to production`);
+        deployed = await this.forge.deploy({ sha: head, mode: 'group', run: verdict.run, attempt: verdict.attempt ?? null, digest: verdict.digest, lane: this.fault === 'deploy-to-other-production' ? this.otherLane() : this.lane });
+        // A deploy that ended without its verification saying anything is not a verdict on the group.
+        if (!deployed.ok && classOf(deployed) === CLASS.infra && this.fault !== 'eject-on-infra') throw asInfra(deployed, 'production');
+        if (!deployed.ok) {
+          await this.rollback({ head, members: included }, 'production', { split });
+          return { kind: 'failed', where: 'production', stage: 'production', run: deployed.run };
+        }
+        // The deploy run's own report is not the evidence: production is asked. No answer never promotes.
+        if (this.fault !== 'trust-deploy-report') {
+          const serving = await this.forge.productionServing(this.lane, { expect: head });
+          if (!serving && this.fault !== 'promote-on-no-data') throw new InfraError('observation-unavailable', `the deploy of ${head} reported success (run ${deployed.run}) and what production serves could not be read`, { where: 'production', run: deployed.run });
+          if (serving && serving !== head) throw new InfraError('deploy-unconfirmed', `the deploy of ${head} reported success (run ${deployed.run}) and production serves ${serving}`, { where: 'production', run: deployed.run });
+        }
       }
-    }
 
-    // Third look, before main moves.
-    this.git.sync();
-    if (this.halted()) { await this.rollback({ head, members: included }, 'halted'); throw new Stop('halted'); }
-    gone = await this.withdrawn(included);
-    if (gone.length) {
-      await this.rollback({ head, members: included }, 'member-changed');
-      return { kind: 'changed', rest: included.filter((m) => !gone.includes(m)) };
+      // Third look, before main moves.
+      this.git.sync();
+      if (this.halted()) { await this.rollback({ head, members: included }, 'halted'); throw new Stop('halted'); }
+      gone = await this.withdrawn(included);
+      if (gone.length) {
+        await this.rollback({ head, members: included }, 'member-changed');
+        return { kind: 'changed', rest: included.filter((m) => !gone.includes(m)) };
+      }
+      await this.land({ base, head, tree: verdict.tree, included, production, verdict, deployed, retries });
+      return { kind: 'landed' };
+    } catch (error) {
+      // The platform failed with the group in production, or on its way there, and before main moved.
+      // Production goes back to the tag; nothing is ejected; the run ends. If production cannot be put
+      // back either, rollback() says so and the intent record stands for the next run's recovery.
+      if (!isInfra(error) || error.where === 'rollback') throw error;
+      error.where = 'production';
+      this.say(`queue: group ${short(head)}: ${error.what} (${error.detail}); putting production back, ejecting nothing`);
+      if (this.fault !== 'no-infra-rollback') await this.rollback({ head, members: included }, 'infra');
+      throw error;
     }
-    await this.land({ base, head, tree: verdict.tree, included, production, verdict, deployed, retries });
-    return { kind: 'landed' };
   }
 
   // I1, I2, I3: main, the production tag and the log record move together, to the commit
@@ -519,7 +711,7 @@ export class Driver {
     this.git.sync();
     // The landing is a fact from here on: the members are told before anything else can stop the run.
     this.say(`queue: LANDED ${numbers(included)}: ${this.branch} ${short(base)} -> ${short(head)}, record ${prepared.record.seq}`);
-    await this.announce(included, head, prepared.record.seq);
+    await this.told(included, head, prepared.record.seq);
     if (this.fault !== 'skip-tree-check') {
       const main = this.git.ref(this.refs.branch);
       if (main !== head || this.git.tree(main) !== tree) {
@@ -550,8 +742,24 @@ export class Driver {
     const to = this.git.ref(this.refs.production);
     const source = [...this.log.records()].reverse().find((r) => ['landed', 'reset'].includes(r.kind) && r.main === to);
     this.say(`queue: group ${short(head)}: rolling production back to ${short(to)} (${reason})`);
-    const result = await this.forge.deploy({ sha: to, mode: 'rollback', run: source?.staging_run || null, attempt: source?.staging_attempt ?? null, digest: source?.digest || null, lane: this.lane });
+    let result;
+    try {
+      result = await this.forge.deploy({ sha: to, mode: 'rollback', run: source?.staging_run || null, attempt: source?.staging_attempt ?? null, digest: source?.digest || null, lane: this.lane });
+    } catch (error) {
+      if (!isInfra(error)) throw error;
+      result = { ok: false, class: CLASS.infra, what: error.what, detail: error.detail, run: error.run };
+    }
+    // The rollback could not be carried out, which is not the same as carried out and failed. Nobody
+    // can say production is back, so nothing is recorded as rolled back: the intent record stands, this
+    // run ends, and the next run's recovery puts production back. INFRA_LIMIT bounds how often.
+    if (!result.ok && classOf(result) === CLASS.infra) {
+      throw new InfraError(INFRA[result.what] ? result.what : 'unclassified', `production was to go back to ${to} after group ${head} (${reason}), and the rollback could not be carried out: ${result.detail || 'no verdict'}. Production is in doubt until the next run puts it back`, { where: 'rollback', run: result.run });
+    }
     if (!result.ok) await this.halt('rollback-failed', `production was to go back to ${to} after group ${head} (${reason}); the rollback did not verify (run ${result.run})`);
+    // And the rollback's own report is not the evidence either. An answer that disagrees halts; no answer
+    // leaves the run's verification as what is known.
+    const serving = this.fault === 'trust-deploy-report' ? to : await this.forge.productionServing(this.lane, { expect: to });
+    if (serving && serving !== to) await this.halt('rollback-failed', `production was to go back to ${to} after group ${head} (${reason}); the rollback reported success (run ${result.run}) and production serves ${serving}`);
     this.log.append({ kind: 'rolled-back', reason, prs: brief(members), group_head: head, to, deploy_run: result.run, deploy_attempt: result.attempt ?? null, ...(split ? { split: true } : {}) });
   }
 
@@ -597,15 +805,30 @@ export class Driver {
     }[reason];
     const add = { conflict: [LABEL.conflict], failed: [LABEL.ejected], production: [LABEL.ejected], checks: [LABEL.ejected], risk: [LABEL.ejected], stacked: [LABEL.ejected], 'needs-owner': [LABEL.needsOwner] }[reason] || [];
     await this.forge.label(member.number, { add, remove: [LABEL.queue] });
-    await this.forge.comment(member.number, text);
+    await this.forge.comment(member.number, text, `${reason}:${member.head}`);
     this.log.append({ kind: 'ejected', reason, prs: brief([member]), ...(details.stage ? { stage: details.stage } : {}), ...(details.paths ? { paths: details.paths } : {}), ...(details.against ? { against: details.against } : {}), ...(details.run ? { run: details.run } : {}) });
     this.say(`queue: ejected #${member.number} (${reason}${details.stage ? ` at ${details.stage}` : ''})`);
   }
 
-  async announce(members, main, seq) {
+  // The comment first, the label last: the label is what settle() reads to know the telling was finished.
+  // `again`: this is a second telling (settle()), so the comment may already be there.
+  async announce(members, main, seq, { again = false } = {}) {
     for (const member of members) {
+      const key = `landed:${member.head}`;
+      if (!again || !(await this.forge.commented(member.number, key))) await this.forge.comment(member.number, `**Landed.** \`${this.branch}\` is now \`${main}\`${seq ? ` (queue record ${seq})` : ''}, and production served that commit before it landed. This pull request is \`${member.commit || member.head}\` in it.`, key);
       await this.forge.label(member.number, { add: [LABEL.landed], remove: [LABEL.queue] });
-      await this.forge.comment(member.number, `**Landed.** \`${this.branch}\` is now \`${main}\`${seq ? ` (queue record ${seq})` : ''}, and production served that commit before it landed. This pull request is \`${member.commit || member.head}\` in it.`);
+    }
+  }
+
+  // Telling the members of a landing that has happened. The landing is a fact whatever the forge does
+  // next, so the platform failing here undoes nothing: it is noted, and the next run tells them (settle()).
+  async told(members, main, seq) {
+    try { await this.announce(members, main, seq); } catch (error) {
+      if (!isInfra(error)) throw error;
+      error.where = 'announce';
+      error.prs = brief(members);
+      this.note(error);
+      this.say(`queue: ${numbers(members)} landed and could not be told (${error.what}: ${error.detail}); the next run tells them`);
     }
   }
 
@@ -733,6 +956,7 @@ export class Driver {
       `production  ${this.git.ref(this.refs.production)}`,
       `halted      ${halt ? `yes: ${halt.reason}: ${halt.detail}` : 'no'}`,
       `breaker     ${lastIndex('breaker-trip') > lastIndex('breaker-clear') ? 'tripped: groups of one' : 'closed'}`,
+      `platform    ${this.infraRuns(records)} run(s) in a row ended on the platform (limit ${this.cfg.infraLimit})`,
       `records     ${records.length}`,
       ...records.slice(-10).map((r) => `  ${r.seq} ${r.at} ${r.kind}${r.reason ? ` (${r.reason})` : ''} ${(r.prs || []).map((pr) => `#${pr.number}`).join(' ')}`),
     ];
@@ -761,7 +985,8 @@ async function main() {
   const forge = new GitHubForge(process.env, lane);
   const driver = new Driver({ git: new Git(process.cwd(), process.env, lane), forge, cfg: config(process.env, lane), fault: process.env.QUEUE_FAULT || '', lane });
   const reason = rest.join(' ') || process.env.REASON || '';
-  if (action === 'run') { const result = await driver.run(); process.exit(result.state === 'halted' ? 3 : 0); }
+  // 3: halted. 4: the platform failed and the run ended for it; nothing was ejected, and the next run tries again.
+  if (action === 'run') { const result = await driver.run(); process.exit(result.state === 'halted' ? 3 : result.state === 'infra' ? 4 : 0); }
   if (action === 'status') { await driver.status(); return; }
   if (action === 'clear' || action === 'clear-breaker' || action === 'reset') {
     await forge.requireMayClear(lane);

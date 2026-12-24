@@ -17,7 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WORKFLOWS, CHECKS } from './names.mjs';
+import { WORKFLOWS, CHECKS, VERDICTS } from './names.mjs';
 
 const WRITER = WORKFLOWS.drain;   // the one workflow that may hold write permissions on the repository
 const GUARDED = ['contents', 'statuses', 'checks']; // can move main, the tag or the queue's refs, or report a required check
@@ -101,7 +101,7 @@ export function actionPins(dir = '.github/actions') {
 }
 
 // The names: stage numbers, the workflows the queue knows by name, and the checks it waits for.
-export function structure(dir = '.github/workflows', { workflows = WORKFLOWS, required = CHECKS.required } = {}) {
+export function structure(dir = '.github/workflows', { workflows = WORKFLOWS, required = CHECKS.required, verdicts = VERDICTS } = {}) {
   const findings = [];
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => /\.ya?ml$/.test(name)).sort() : [];
   const reportedOnPullRequests = new Set();
@@ -118,6 +118,17 @@ export function structure(dir = '.github/workflows', { workflows = WORKFLOWS, re
   for (const [role, file] of Object.entries(workflows)) if (!files.includes(file)) findings.push(`${file}: named in queue/names.mjs (${role}) and not in ${dir}`);
   for (const file of files) if (!Object.values(workflows).includes(file)) findings.push(`${file}: not named in queue/names.mjs`);
   for (const check of required) if (!reportedOnPullRequests.has(check)) findings.push(`required check "${check}": no workflow that runs on a pull request has a job of that name`);
+  // The jobs and steps whose failure the queue reads as a verdict on a change (queue/failure.mjs). If a
+  // workflow no longer has one under that name, a real verdict would be read as the platform failing.
+  for (const [role, { selftestJob, selftestStep, verifyJob, verdictSteps = [] }] of Object.entries(verdicts)) {
+    const file = workflows[role];
+    if (!file || !files.includes(file)) continue;
+    const lines = fs.readFileSync(path.join(dir, file), 'utf8').split('\n');
+    const jobs = lines.filter((line) => /^ {4}name:/.test(line)).map((line) => line.slice(9).trim());
+    const steps = lines.map((line) => line.match(/^ {6}- name:\s*(.*)$/)).filter(Boolean).map((match) => match[1].trim());
+    for (const job of [selftestJob, verifyJob].filter(Boolean)) if (!jobs.includes(job)) findings.push(`${file}: no job named "${job}", whose failure the queue reads as a verdict (queue/names.mjs)`);
+    for (const step of [selftestStep, ...verdictSteps].filter(Boolean)) if (!steps.includes(step)) findings.push(`${file}: no step named "${step}", whose failure the queue reads as a verdict (queue/names.mjs)`);
+  }
   return { findings, files };
 }
 

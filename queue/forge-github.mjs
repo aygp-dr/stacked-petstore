@@ -12,7 +12,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { LABEL } from './driver.mjs';
-import { WORKFLOWS } from './names.mjs';
+import { WORKFLOWS, VERDICTS } from './names.mjs';
+import { InfraError, classifyStaging, classifyDeploy, serverSide } from './failure.mjs';
 import { attest, ownStatus, runIdOf } from './attest.mjs';
 import { LANES } from './lanes.mjs';
 
@@ -32,20 +33,30 @@ export class GitHubForge {
     this.runUrl = env.GITHUB_RUN_ID ? `${env.GITHUB_SERVER_URL || 'https://github.com'}/${this.repo}/actions/runs/${env.GITHUB_RUN_ID}` : undefined;
   }
 
+  // A call that fails because the server failed, or did not answer, is the platform's failure
+  // (queue/failure.mjs): the driver ends its run for it and ejects nothing. A 4xx is an answer, and
+  // is thrown as it is: it is a refusal or a bug in the request, and trying again would not change it.
   gh(args, { ok = [0], input } = {}) {
     const result = spawnSync('gh', args, { env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (result.error) throw result.error;
-    if (!ok.includes(result.status)) throw new Error(`gh ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
+    if (!ok.includes(result.status)) {
+      const said = `gh ${args.slice(0, 4).join(' ')}: exit ${result.status}: ${result.stderr.trim().split('\n')[0] || 'no words'}`;
+      if (serverSide(result.stderr) && !/HTTP 4\d\d/.test(result.stderr.replace(/HTTP 429/g, ''))) throw new InfraError('forge-unavailable', said);
+      throw new Error(`gh ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
+    }
     return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
   }
 
-  // Reads are retried: a run waits on GitHub for many minutes, and one failed poll must not
-  // kill a driver that has a group in production. Writes are not, so nothing is posted twice.
+  // Reads are retried here: a run waits on GitHub for many minutes, and one failed poll must not
+  // kill a driver that has a group in production. Five tries, then it is the platform's failure.
+  // Writes are not retried here, so nothing is posted twice; the driver decides which of them are
+  // safe to repeat (Driver.patient).
   read(args) {
     for (let tries = 1; ; tries++) {
       const result = this.gh(args, { ok: [0, 1] });
       if (result.status === 0) return result.out;
-      if (tries === 5 || /HTTP 4\d\d/.test(result.err)) throw new Error(`gh ${args.join(' ')}: ${result.err}`);
+      if (/HTTP 4\d\d/.test(result.err) && !/HTTP 429/.test(result.err)) throw new Error(`gh ${args.join(' ')}: ${result.err}`);
+      if (tries === 5) throw new InfraError('forge-unavailable', `gh ${args.slice(0, 4).join(' ')} failed ${tries} times: ${result.err.split('\n')[0] || 'no words'}`);
       spawnSync('sleep', [String(5 * tries)]);
     }
   }
@@ -93,6 +104,8 @@ export class GitHubForge {
       return {
         number: pr.number, title: pr.title, head: pr.head.sha, fetchRef: `refs/pull/${pr.number}/head`, base: pr.base.ref, draft: pr.draft,
         labels: pr.labels.map((label) => label.name), labeledAt: added.length ? Math.max(...added) : Date.parse(pr.created_at),
+        // When `queue` was last added, as a time: how long a head has waited for a check that has not reported.
+        queuedAt: added.length ? Math.max(...added) : Date.parse(pr.created_at),
       };
     });
   }
@@ -127,7 +140,17 @@ export class GitHubForge {
     if (add.length) this.post(`issues/${number}/labels`, { labels: add });
   }
 
-  async comment(number, body) { this.post(`issues/${number}/comments`, { body: this.runUrl ? `${body}\n\n<sub>[queue run](${this.runUrl})</sub>` : body }); }
+  // `key` says what the comment is. It goes into the body as an HTML comment nobody sees, so that after a
+  // call that failed the driver can ask whether the comment arrived before it posts it again.
+  async comment(number, body, key = '') {
+    const marked = key ? `${body}\n\n<!-- queue:${key} -->` : body;
+    this.post(`issues/${number}/comments`, { body: this.runUrl ? `${marked}\n\n<sub>[queue run](${this.runUrl})</sub>` : marked });
+  }
+
+  async commented(number, key) {
+    if (!key) return false;
+    return this.pages(`issues/${number}/comments?per_page=100`).some((comment) => (comment.body || '').includes(`<!-- queue:${key} -->`));
+  }
 
   // Every status with this name on the commit, and whether a run of the queue set it. A status
   // carries no proof of which workflow posted it, only a link; the link is followed and checked.
@@ -149,15 +172,31 @@ export class GitHubForge {
 
   // Start a workflow and wait for it. The run is found by a nonce in its name, so two
   // runs on the same commit (a retry) are never confused.
+  //
+  // Every wait here has an end, and each end is the platform's failure, never a change's:
+  //   the start is refused       tried three times, twenty seconds apart, looking for the run first each
+  //                              time (a start that "failed" may have been accepted); then `dispatch-refused`
+  //   no run appears             three minutes; then `run-not-started`. The run may still appear later.
+  //   the run does not finish    `minutes`; it is cancelled and reported as `timed-out`
   async runWorkflow(file, ref, inputs, { minutes }) {
     const nonce = crypto.randomUUID().slice(0, 8);
-    this.gh(['workflow', 'run', file, '--repo', this.repo, '--ref', ref, ...Object.entries({ ...inputs, nonce }).filter(([, value]) => value !== null && value !== undefined && value !== '').flatMap(([key, value]) => ['-f', `${key}=${value}`])]);
+    const find = () => this.get(`actions/workflows/${file}/runs?event=workflow_dispatch&per_page=30`).workflow_runs.find((candidate) => (candidate.display_title || candidate.name || '').includes(nonce)) || null;
+    const start = ['workflow', 'run', file, '--repo', this.repo, '--ref', ref, ...Object.entries({ ...inputs, nonce }).filter(([, value]) => value !== null && value !== undefined && value !== '').flatMap(([key, value]) => ['-f', `${key}=${value}`])];
     let run = null;
+    let refused = '';
+    for (let tries = 1; tries <= 3 && !run; tries++) {
+      const started = this.gh(start, { ok: [0, 1] });
+      if (started.status === 0) { refused = ''; break; }
+      refused = started.err.split('\n')[0] || 'no words';
+      await sleep(20000);
+      run = find();
+    }
+    if (refused && !run) throw new InfraError('dispatch-refused', `${file} could not be started on ${ref} in three tries: ${refused}`);
     for (let tries = 0; tries < 36 && !run; tries++) {
       await sleep(5000);
-      run = this.get(`actions/workflows/${file}/runs?event=workflow_dispatch&per_page=30`).workflow_runs.find((candidate) => (candidate.display_title || candidate.name || '').includes(nonce)) || null;
+      run = find();
     }
-    if (!run) throw new Error(`${file} was dispatched on ${ref} and no run appeared within three minutes; nothing is blamed on a change for that`);
+    if (!run) throw new InfraError('run-not-started', `${file} was started on ${ref} and no run appeared within three minutes; it may still appear`);
     const deadline = Date.now() + minutes * 60000;
     while (run.status !== 'completed') {
       if (Date.now() > deadline) { this.gh(['run', 'cancel', String(run.id), '--repo', this.repo], { ok: [0, 1] }); return { id: run.id, conclusion: 'timed-out', head: run.head_sha, attempt: run.run_attempt, record: run }; }
@@ -168,21 +207,28 @@ export class GitHubForge {
     return { id: run.id, conclusion: run.conclusion, head: run.head_sha, attempt: run.run_attempt, record: run };
   }
 
+  // The jobs of one attempt of a run, with their steps: where a run that did not succeed stopped.
+  jobsOf(run) { return this.get(`actions/runs/${run.id}/attempts/${run.attempt}/jobs?per_page=100`).jobs || []; }
+
   // The staging workflow on the group ref: the gate (and the gate's selftest) on exactly that commit.
   // The run reports what it checked out and the digest of what it built; the driver compares.
+  //
+  // What a run that did not pass says about the group is decided by classifyStaging (queue/failure.mjs):
+  // the gate's own report saying FAIL, or the selftest step failing, is a verdict. A run that timed out,
+  // or ended before the gate reported, is the platform's failure and is returned as that.
   async validate({ ref, lane = this.lane }) {
     const branch = ref.replace(/^refs\/heads\//, '');
     const run = await this.runWorkflow(WORKFLOWS.staging, branch, {}, { minutes: 40 });
-    // The platform running out of time is not a verdict on the change: fail this run of the queue instead.
-    if (run.conclusion === 'timed-out') throw new Error(`staging run ${run.id} did not finish in 40 minutes and was cancelled; nothing is blamed on a change for that`);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verdict-'));
-    const downloaded = this.gh(['run', 'download', String(run.id), '--repo', this.repo, '-n', 'verdict', '-D', dir], { ok: [0, 1] });
-    const verdict = downloaded.status === 0 && fs.existsSync(path.join(dir, 'verdict.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8')) : null;
-    fs.rmSync(dir, { recursive: true, force: true });
-    // No verdict: the run ended before the gate could say anything (the change broke the install, say).
-    if (!verdict) return { ok: false, stage: 'setup', run: run.id };
-    if (verdict.verdict !== 'PASS') return { ok: false, stage: verdict.stage || 'unknown', run: run.id };
-    if (run.conclusion !== 'success') return { ok: false, stage: 'selftest', run: run.id };
+    let verdict = null;
+    if (run.conclusion !== 'timed-out') {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verdict-'));
+      const downloaded = this.gh(['run', 'download', String(run.id), '--repo', this.repo, '-n', 'verdict', '-D', dir], { ok: [0, 1] });
+      verdict = downloaded.status === 0 && fs.existsSync(path.join(dir, 'verdict.json')) ? JSON.parse(fs.readFileSync(path.join(dir, 'verdict.json'), 'utf8')) : null;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const passedGate = verdict?.verdict === 'PASS';
+    const said = classifyStaging({ run: { id: run.id, conclusion: run.conclusion }, jobs: passedGate && run.conclusion !== 'success' ? this.jobsOf(run) : [], verdict, names: VERDICTS.staging });
+    if (!said.ok) return said;
     // Which commit the run was on comes from GitHub, not from the run's own report: the report is
     // written by code in the group. The tree follows from the commit. Both must also match the report.
     const tree = spawnSync('git', ['rev-parse', `${run.head}^{tree}`], { encoding: 'utf8' }).stdout.trim();
@@ -201,7 +247,11 @@ export class GitHubForge {
   async deploy({ sha, mode, run, attempt, digest, lane = this.lane }) {
     const [file, ref] = lane.name === 'main' ? [WORKFLOWS.production, 'main'] : [WORKFLOWS.labProduction, this.ref];
     const result = await this.runWorkflow(file, ref, { sha, mode, artifact_run: run, artifact_attempt: attempt, digest }, { minutes: 40 });
-    return { ok: result.conclusion === 'success', run: result.id, attempt: result.attempt };
+    // Only a verification step that failed is production saying no (classifyDeploy, queue/failure.mjs). A run
+    // that stopped anywhere else verified nothing, and production may or may not hold the commit.
+    const failed = result.conclusion !== 'success' && result.conclusion !== 'timed-out';
+    const said = classifyDeploy({ run: { id: result.id, conclusion: result.conclusion }, jobs: failed ? this.jobsOf(result) : [], names: lane.name === 'main' ? VERDICTS.production : VERDICTS.labProduction });
+    return { ...said, attempt: result.attempt };
   }
 
   // What the mock production serves: the commit of the last run of 61-env-lab.yml that got as far as deploying.
@@ -221,9 +271,11 @@ export class GitHubForge {
   }
 
   // What the public URL serves, read a few times because the edge can lag a deploy. null: could not tell.
-  async productionServing(lane = this.lane) {
+  // `expect`: the commit the caller has reason to think is there (a group just deployed); otherwise the
+  // production tag's. The reads stop early when that is what is served, and never go on past six.
+  async productionServing(lane = this.lane, { expect } = {}) {
     if (lane.name !== 'main') return this.mockServing();
-    const expected = spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/seen/tags/production^{commit}'], { encoding: 'utf8' }).stdout.trim();
+    const expected = expect || spawnSync('git', ['rev-parse', '-q', '--verify', 'refs/seen/tags/production^{commit}'], { encoding: 'utf8' }).stdout.trim();
     let served = null;
     for (let tries = 0; tries < 6; tries++) {
       try {

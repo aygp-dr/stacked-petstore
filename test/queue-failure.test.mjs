@@ -1,0 +1,101 @@
+// What a run that did not pass says: a verdict on the change, or nothing about it
+// (queue/failure.mjs). The job and step shapes are the ones GitHub returned for failed runs
+// of this repository's staging and production workflows; each case names the one it is.
+// Two shapes have not been seen here and are written from the documented fields: a run whose
+// runner was lost, and one whose verify job failed while installing.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyStaging, classifyDeploy, classOf, asInfra, InfraError, isInfra, serverSide, INFRA } from '../queue/failure.mjs';
+import { VERDICTS } from '../queue/names.mjs';
+
+const ok = (name) => ({ name, conclusion: 'success' });
+const failed = (name) => ({ name, conclusion: 'failure' });
+const job = (name, conclusion, steps = []) => ({ name, status: 'completed', conclusion, steps });
+const S = VERDICTS.staging;
+const P = VERDICTS.production;
+const staging = (fields) => classifyStaging({ names: S, jobs: [], ...fields });
+const deploy = (fields) => classifyDeploy({ names: P, ...fields });
+const pick = (said) => [said.ok, said.class, said.what || said.stage];
+
+test('staging: a green run with a PASS report passes', () => {
+  assert.deepEqual(pick(staging({ run: { id: 1, conclusion: 'success' }, verdict: { verdict: 'PASS' } })), [true, undefined, undefined]);
+});
+
+test('staging: the gate reported FAIL at a stage: a verdict, whatever else the run did', () => {
+  // The shape of staging runs 50380411747 and 50383274094 (2026-12-18): report FAIL at budget, both jobs failed.
+  const jobs = [job(S.selftestJob, 'failure', [failed(S.selftestStep)]), job('exec / gate', 'failure', [failed('Run ./.github/actions/validate-group')])];
+  assert.deepEqual(pick(staging({ run: { id: 2, conclusion: 'failure' }, jobs, verdict: { verdict: 'FAIL', stage: 'budget' } })), [false, 'change', 'budget']);
+});
+
+test('staging: no report at all is the platform, whatever the run concluded', () => {
+  for (const conclusion of ['failure', 'cancelled', 'startup_failure', null]) {
+    assert.deepEqual(pick(staging({ run: { id: 3, conclusion }, verdict: null })), [false, 'infra', 'runner-lost'], String(conclusion));
+  }
+});
+
+test('staging: the driver gave up waiting: the platform, and not to be started again beside itself', () => {
+  const said = staging({ run: { id: 4, conclusion: 'timed-out' }, verdict: null });
+  assert.deepEqual(pick(said), [false, 'infra', 'run-timeout']);
+  assert.equal(INFRA[said.what].again, false);
+});
+
+test('staging: the gate passed and the selftest step itself failed: a verdict', () => {
+  const jobs = [job('exec / gate', 'success', [ok('the gate, on exactly this commit')]), job(S.selftestJob, 'failure', [ok('Run npm ci'), failed(S.selftestStep)])];
+  assert.deepEqual(pick(staging({ run: { id: 5, conclusion: 'failure' }, jobs, verdict: { verdict: 'PASS' } })), [false, 'change', 'selftest']);
+});
+
+test('staging: the gate passed and the selftest job stopped anywhere else: the platform', () => {
+  const stopped = [
+    [job(S.selftestJob, 'failure', [failed('Run npm ci')])],                                   // the install failed
+    [job(S.selftestJob, 'cancelled', [{ name: S.selftestStep, conclusion: 'cancelled' }])],   // cancelled under it
+    [job(S.selftestJob, 'failure', [{ name: S.selftestStep, conclusion: null }])],            // lost: no step concluded
+    [],                                                                                        // the job cannot be read
+  ];
+  for (const jobs of stopped) assert.deepEqual(pick(staging({ run: { id: 6, conclusion: 'failure' }, jobs, verdict: { verdict: 'PASS' } })), [false, 'infra', 'runner-lost']);
+});
+
+test('production: a verification step failed: production said no, a verdict', () => {
+  // The shape of deploy run 50382350741 (2026-12-18): build and deploy succeeded, verify failed at its first question.
+  for (const step of P.verdictSteps) {
+    const jobs = [job('production / build', 'success'), job('production / deploy', 'success'), job(P.verifyJob, 'failure', [ok('Run npm ci'), failed(step)])];
+    assert.deepEqual(pick(deploy({ run: { id: 7, conclusion: 'failure' }, jobs })), [false, 'change', 'production'], step);
+  }
+});
+
+test('production: the build job refused the commit: nothing was verified, the platform', () => {
+  // The shape of deploy run 50670043332 (2026-12-20): build failed at "this commit is what the mode is for"; deploy and verify skipped.
+  const jobs = [job('production / build', 'failure', [failed('this commit is what the mode is for')]), job('production / deploy', 'skipped'), job(P.verifyJob, 'skipped')];
+  assert.deepEqual(pick(deploy({ run: { id: 8, conclusion: 'failure' }, jobs })), [false, 'infra', 'deploy-incomplete']);
+});
+
+test('production: the deploy step failed, the verify job failed while installing, the run was cancelled or timed out: the platform', () => {
+  const deployFailed = [job('production / build', 'success'), job('production / deploy', 'failure', [failed('Run actions/deploy-pages')]), job(P.verifyJob, 'skipped')];
+  const installFailed = [job('production / build', 'success'), job('production / deploy', 'success'), job(P.verifyJob, 'failure', [failed('Run npm ci')])];
+  assert.deepEqual(pick(deploy({ run: { id: 9, conclusion: 'failure' }, jobs: deployFailed })), [false, 'infra', 'deploy-incomplete']);
+  assert.deepEqual(pick(deploy({ run: { id: 9, conclusion: 'failure' }, jobs: installFailed })), [false, 'infra', 'deploy-incomplete']);
+  assert.deepEqual(pick(deploy({ run: { id: 9, conclusion: 'cancelled' }, jobs: [] })), [false, 'infra', 'deploy-incomplete']);
+  assert.deepEqual(pick(deploy({ run: { id: 9, conclusion: 'timed-out' }, jobs: [] })), [false, 'infra', 'run-timeout']);
+});
+
+test('the lab lane\'s mock production is read by its own step names', () => {
+  const L = VERDICTS.labProduction;
+  const jobs = [job(L.verifyJob, 'failure', [failed(L.verdictSteps[0])])];
+  assert.deepEqual(pick(classifyDeploy({ run: { id: 10, conclusion: 'failure' }, jobs, names: L })), [false, 'change', 'production']);
+  // The public site's names do not blame anything in the mock, and the reverse.
+  assert.deepEqual(pick(classifyDeploy({ run: { id: 10, conclusion: 'failure' }, jobs, names: P })), [false, 'infra', 'deploy-incomplete']);
+});
+
+test('a result nobody classified is the platform\'s: not knowing is not a verdict', () => {
+  assert.equal(classOf({ ok: false }), 'infra');
+  assert.equal(classOf({ ok: false, class: 'something-else' }), 'infra');
+  assert.equal(classOf({ ok: false, class: 'change' }), 'change');
+  const error = asInfra({ ok: false, stage: 'e2e', run: 11 }, 'staging');
+  assert.ok(isInfra(error));
+  assert.deepEqual([error.what, error.where, error.run, error.again], ['unclassified', 'staging', 11, false]);
+  assert.throws(() => new InfraError('no-such-thing', 'x'), /unknown infra failure/);
+});
+
+test('a server error is the platform; a refusal is an answer', () => {
+  for (const words of ['HTTP 502: Bad Gateway', 'HTTP 503', 'HTTP 429: secondary rate limit', 'dial tcp: i/o timeout', 'unexpected EOF', 'connection reset by peer']) assert.equal(serverSide(words), true, words);
+  for (const words of ['HTTP 404: Not Found', 'HTTP 422: Unprocessable Entity', 'HTTP 403: Resource not accessible by integration', '']) assert.equal(serverSide(words), false, words);
+});

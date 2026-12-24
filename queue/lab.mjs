@@ -164,9 +164,9 @@ export class Lab {
     return this.ref(lane.refs.branch);
   }
 
-  driver({ env = {}, hooks = {}, fault, lane = this.lane } = {}) {
+  driver({ env = {}, hooks = {}, fault, lane = this.lane, clock } = {}) {
     return new Driver({
-      git: new Git(this.driverDir, GIT_ENV, lane), forge: this.forge, cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane,
+      git: new Git(this.driverDir, GIT_ENV, lane), forge: this.forge, cfg: config({ ...LAB_CHECKS, ...env }, lane), hooks, lane, clock,
       fault: fault === undefined ? this.fault : fault, say: (line) => this.lines.push(line),
     });
   }

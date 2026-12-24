@@ -78,13 +78,17 @@ jobs:
           MERGE_AFTER: ${{ vars.MERGE_AFTER }}
           BREAKER_WINDOW: ${{ vars.BREAKER_WINDOW }}
           BREAKER_THRESHOLD: ${{ vars.BREAKER_THRESHOLD }}
+          INFRA_RETRIES: ${{ vars.INFRA_RETRIES }}
+          INFRA_LIMIT: ${{ vars.INFRA_LIMIT }}
+          ASK_RETRIES: ${{ vars.ASK_RETRIES }}
+          PENDING_MINUTES: ${{ vars.PENDING_MINUTES }}
           REQUIRED_CHECKS: ${{ vars.REQUIRED_CHECKS }}
           IGNORED_CHECKS: ${{ vars.IGNORED_CHECKS }}
           QUEUE_CLEAR_PERMISSION: ${{ vars.QUEUE_CLEAR_PERMISSION }}
           QUEUE_LAB_CLEAR_PERMISSION: ${{ vars.QUEUE_LAB_CLEAR_PERMISSION }}
           QUEUE_LANE: ${{ inputs.lane || 'main' }}
         run: |
-          set +e   # exit 3 means "halted", which is a state to report, not a crash
+          set +e   # exit 3 means "halted" and 4 "the platform failed": states to report, not crashes
           node queue/driver.mjs "$ACTION"
           status=$?
           {
@@ -94,6 +98,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY" 2>&1
           if [ "$status" = 3 ]; then echo "::error::the queue is halted; see the summary and docs/queue-model.md"; fi
+          if [ "$status" = 4 ]; then echo "::error::the platform failed under the queue and this run ended for it; nothing was ejected, and the next run tries again (docs/queue-model.md, section 13)"; fi
           exit "$status"
       - name: the lab lane, in a run of its own
         # Nothing but the clock drains a lane unasked, and the clock only starts this workflow on main.
