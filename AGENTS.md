@@ -60,7 +60,7 @@ A halt means the queue found something it cannot explain (`main` moved without i
 
 A run of the queue that ends red without a halt (exit 4, `queue: INFRA ...` in its output) means the platform failed under it: the forge, a runner, a workflow that would not start. Nothing was ejected for it and your pull request is where it was; the next run tries again. Do not take the label off and put it back: that gives up your place. Three such runs, one after another, halt the queue with the reason `infra`.
 
-If your pull request is ejected with "its staging run ends before any gate reports", no gate gave a verdict on it: the queue ran it alone, twice, between two runs of `main` alone that passed, and it did not get through either time. The comment names the four runs. Look at what the change does to its runner (memory, a process that never exits, something that kills the job) before adding `queue` again.
+If your pull request is ejected with "its staging run ends before any gate reports", no gate gave a verdict on it: the queue ran it alone and it ended its run twice, each time between two runs of `main` alone that passed. The comment names the two runs and the three controls. Look at what the change does to its runner (memory, a process that never exits, something that kills the job) before adding `queue` again.
 
 ## The lab lane
 
