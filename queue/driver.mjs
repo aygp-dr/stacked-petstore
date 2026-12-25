@@ -163,6 +163,7 @@ export const DRIVER_FAULTS = {
   'breaker-count-changes': { caughtBy: 'T94', what: 'counts a head once toward the breaker however many verdicts it was given' },
   'rollout-stop-after-placing': { caughtBy: 'T95', lanes: ['lab'], what: 'sees a stop only once a rollout is under way, so a stop during staging still places the candidate' },
   'rollout-any-settings': { caughtBy: 'T96', lanes: ['lab'], what: 'starts a rollout whose settings cannot be carried out' },
+  'rollout-doubt-leaves-split': { caughtBy: 'T97', lanes: ['lab'], what: 'leaves traffic split between two builds when the git remote cannot be reached and the rollout has to go back' },
   'rollout-reset-over-migration': { caughtBy: 'T66', lanes: ['lab'], what: 'resets the lane to a tree that does not carry a migration with no down that production\'s schema holds' },
   'rollout-blame-probe': { caughtBy: 'T69', lanes: ['lab'], what: 'takes a verification nobody answered, or the stable slot answered, for the candidate saying it is another commit' },
   'rollout-flag-recovery': { caughtBy: 'T71', lanes: ['lab'], what: 'puts a production left split back by deploying whole, when the recovering run was not asked for a rollout' },
@@ -1444,7 +1445,15 @@ export class Driver {
   // (`roll-forward-only`) with traffic where it is, and nothing is recorded as rolled back.
   async rollback({ head, members }, reason, { split = false, rollout = null } = {}) {
     if (this.fault === 'no-rollback') return;
-    this.fresh('rollback');
+    try { this.fresh('rollback'); } catch (error) {
+      // The remote cannot be reached: nothing can be read, decided about main, or recorded, and a group that
+      // was deployed whole is left where it is. A rollout before promotion is another matter. Its candidate
+      // sits beside the build that was there, and moving the traffic back needs nothing from the remote: so
+      // that is done, on what the refs last read say, and then the run ends as it would have. Nothing is
+      // recorded (nothing can be); the intent stands, and the next run's recovery writes down what it finds.
+      if (isInfra(error) && error.doubt && this.fault !== 'rollout-doubt-leaves-split') await this.shiftBack(head);
+      throw error;
+    }
     const to = this.git.ref(this.refs.production);
     const source = [...this.log.records()].reverse().find((r) => ['landed', 'reset'].includes(r.kind) && r.main === to);
     this.say(`queue: group ${short(head)}: rolling production back to ${short(to)} (${reason})`);
@@ -1512,6 +1521,22 @@ export class Driver {
       ...(this.rollsOut() || how === 'shift' ? { how, took_minutes: result.took ?? null, migrations_down: result.down || [], data: 'not restored', ...(result.lost ? { answer: 'lost; read from the slots' } : {}) } : {}),
       ...(rollout ? { rollout } : {}),
     });
+  }
+
+  // With the remote out of reach: put the traffic back on the stable build if, and only if, the slots show
+  // this group's candidate beside the build the production tag was last seen to name, with no migration in
+  // the way. Any doubt about any of it, or a failure of the call, and nothing is done: the run ends either way.
+  async shiftBack(head) {
+    try {
+      const to = this.git.ref(this.refs.production);
+      const slots = await this.slotsOf();
+      if (!slots?.candidate || slots.candidate !== head || slots.stable !== to || this.noWayBackTo(slots, to).length) return;
+      await this.forge.abandon({ lane: this.lane });
+      this.say(`queue: group ${short(head)}: the git remote cannot be reached, so nothing can be recorded; the traffic is back on ${short(to)} all the same, and the candidate is out of its slot`);
+    } catch (error) {
+      if (!isInfra(error)) throw error;
+      this.say(`queue: group ${short(head)}: the git remote cannot be reached, and the traffic could not be moved back either (${error.detail}); production is as the rollout left it`);
+    }
   }
 
   // A failed group is split in two and each half goes through the whole path again, the

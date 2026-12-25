@@ -2754,6 +2754,36 @@ rolled('T96', 'settings that could not be carried out are refused before anythin
   invariants(t, lab);
 });
 
+rolled('T97', 'two ways a run ends that are not the rollout\'s own, and where each leaves the traffic. The git remote cannot be reached when a rollout has to go back: nothing can be recorded, and the traffic goes back all the same. A halt for an evidence streak comes before anything is placed', async (t, lab, production) => {
+  lab.dates = { QUEUE_NETWORK_PAUSE_MS: '1' };
+  lab.pr('feat: a new column, and errors', { ...file('bad'), 'plant/migration-m1': '{"kind": "expand"}\n', 'plant/errors-1': '0.2\n' });
+  const before = lab.main();
+  const url = lab.sh(lab.driverDir, ['remote', 'get-url', 'origin']);
+  // 1. During the first bake the remote goes away. The candidate then fails on its error rate, and the way
+  //    back starts by reading the remote. Nothing listens on port 1: the real git is refused a connection.
+  lab.forge.hooks.onBake = () => { lab.forge.hooks.onBake = null; lab.sh(lab.driverDir, ['remote', 'set-url', 'origin', 'http://127.0.0.1:1/o/r.git']); };
+  let died = '';
+  let result = await lab.drive({ env: ROLL }).catch((error) => { died = error.message.split('\n')[0]; return { state: 'dead' }; });
+  lab.sh(lab.driverDir, ['remote', 'set-url', 'origin', url]);
+  t.equal('1: the driver did not die: the run ends for the platform', [died, result.state, result.reason], ['', 'infra', 'remote-unreachable']);
+  t.equal('1: the traffic is back on the build that was there, alone, and the candidate\'s migration is out', [production.answer(), production.candidate, production.weight, schemaOf(production)], [before, null, 0, []]);
+  t.check('1: nothing could be written: the intent stands, and nothing says the change failed', lab.kinds().at(-1) === 'intent' && unsettled(lab.records())?.kind === 'intent' && same(untouched(lab, 1), QUEUED), `${lab.kinds().join(' ')} ${JSON.stringify(untouched(lab, 1))}`);
+  t.equal('1: main and the tag are where they were', [lab.main(), lab.tag()], [before, before]);
+  // 2. The remote is back. Recovery writes down what it finds, and the change is rolled out again to its verdict.
+  const from = lab.records().length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('2: recovered; then rolled out again and ejected on its error rate', [result.state, lab.kinds().slice(from).filter((kind) => kind.startsWith('rolled-back') || kind.startsWith('ejected')), lab.labels(1)], ['idle', ['rolled-back:recovered', 'rolled-back:production', 'ejected:production'], [LABEL.ejected]]);
+  invariants(t, lab);
+  // 3. Every run with a change on it loses its runner, and the base alone gets through: after the streak of
+  //    ejections on evidence the queue halts. All of that is staging: no candidate was ever placed.
+  for (const n of [2, 3, 4]) lab.pr(`feat: clean ${n}`, file(`c${n}`));
+  lab.forge.plant('validate', { what: 'runner-lost', when: (forge, about) => !about.control });
+  const asked = ops(lab).length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: halted for the streak, with nothing placed and the traffic where it was', [result.state, result.reason, opsSince(lab, asked), production.candidate, production.weight, production.answer()], ['halted', 'evidence-streak', [], null, 0, before]);
+  invariants(t, lab, { halted: 'evidence-streak' });
+});
+
 // ---------------------------------------------------------------------------------------------
 
 // One case runs in this process. Several run as child processes, a few at a time, because
