@@ -126,10 +126,10 @@ export class FakeForge {
 
   // ---- what tests do to the forge
 
-  open({ number, title, ref, labels = ['queue'], checks = { gate: 'success', selftest: 'success' }, draft = false, approvals = 2, tier = 0, base = this.lane.branch }) {
+  open({ number, title, ref, labels = ['queue'], checks = { gate: 'success', selftest: 'success' }, draft = false, approvals = 2, tier = 0, base = this.lane.branch, author = 'author' }) {
     const head = readRef(this.origin, `refs/heads/${ref}`);
     this.git(['update-ref', `refs/pull/${number}/head`, head]);   // GitHub keeps every pull request's head under this name
-    this.prs.set(number, { number, title, ref, base, head, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], commentKeys: [], closed: false, opened: head, replaced: [] });
+    this.prs.set(number, { number, title, ref, base, head, author, labels: [...labels], labeledAt: ++this.clock, checks: { [head]: { ...checks } }, draft, approvals, tier, comments: [], commentKeys: [], closed: false, opened: head, replaced: [] });
     return this.prs.get(number);
   }
 
@@ -235,7 +235,7 @@ export class FakeForge {
   async queued() {
     this.api('queued');
     return [...this.prs.values()].filter((pr) => this.state(pr.number) === 'open' && pr.labels.includes('queue'))
-      .map((pr) => ({ number: pr.number, title: pr.title, head: pr.head, fetchRef: `refs/heads/${pr.ref}`, labels: [...pr.labels], labeledAt: pr.labeledAt, draft: pr.draft, base: pr.base, ...(pr.queuedAt ? { queuedAt: pr.queuedAt } : {}) }));
+      .map((pr) => ({ number: pr.number, title: pr.title, head: pr.head, author: pr.author, fetchRef: `refs/heads/${pr.ref}`, labels: [...pr.labels], labeledAt: pr.labeledAt, draft: pr.draft, base: pr.base, ...(pr.queuedAt ? { queuedAt: pr.queuedAt } : {}) }));
   }
 
   // Every open pull request, whatever its base: its head, where to fetch it, the branch it is on, the

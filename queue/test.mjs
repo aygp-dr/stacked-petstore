@@ -1892,7 +1892,7 @@ rolled('T60', 'only the business metric is worse (adoption requests per visit): 
   const alone = lab.records().filter((r) => r.kind === 'rolled-back')[1].rollout.steps;
   t.equal('1: on a verdict read from telemetry, on the business metric, at the first step, with no extension', [out.by, out.metric, alone.at(-1).verdict, alone.at(-1).metric, alone.at(-1).reason, alone.length], ['telemetry', 'business', 'fail', 'business', 'adoptions', 1]);
   t.check('1: its error rate was not worse', alone.at(-1).z.errors < 2, JSON.stringify(alone.at(-1).z));
-  t.check('1: it is told what was seen, that nothing landed, that the queue went on, and what it takes to come back', ['Set aside for a person', 'adoption requests per visit are', 'the queue has gone on without it', 'Add `queue` again'].every((words) => lab.comments(1).includes(words)), lab.comments(1));
+  t.check('1: it is told what was seen, that nothing landed, that the queue went on, and what it takes to come back', ['Set aside for a person', 'adoption requests per visit are', 'the queue has gone on without it', 'Adding `queue` again on its own is refused'].every((words) => lab.comments(1).includes(words)), lab.comments(1));
   t.check('1: nothing of #1 is on main', !lab.has(lab.main(), 'files/dull.txt') && lab.has(lab.main(), 'files/clean.txt') && lab.main() !== before);
   invariants(t, lab);
   // 2. ROLLOUT_HOLD=halt, and again a group of two. The group is split all the same: the halt is for the one
@@ -2316,7 +2316,7 @@ rolled('T72', 'the quick way back does its work and its answer is lost: it is no
   invariants(t, lab);
 });
 
-rolled('T73', 'a change that was set aside does not come back by its label alone: the same head is refused at admission until it changes, or until a person says to roll it out again as it is, and the log says who. The breaker counts changes, not records', async (t, lab, production) => {
+rolled('T73', 'a change that was set aside does not come back by its label alone: the same head is refused at admission until it changes, or until a person says to roll it out again as it is, and the log says who. Set aside twice, the same commit counts once toward the breaker', async (t, lab, production) => {
   const env = { ...ROLL, BREAKER_THRESHOLD: '1' };
   lab.pr('feat: half as many visitors ask to adopt', { ...file('dull'), 'plant/adoptions-1': '0.05\n' });
   await lab.drive({ env });
@@ -2329,7 +2329,7 @@ rolled('T73', 'a change that was set aside does not come back by its label alone
   let result = await lab.drive({ env });
   t.equal('1: refused at admission: not staged, no visitor sent to it again', [result.state, lab.validations().length, production.samples.length, [lab.forge.state(1), lab.labels(1)]], ['idle', seen, visitors, HELD]);
   t.equal('1: with a reason of its own that points at the verdict', [lab.kinds().at(-1), lab.records().at(-1).of], ['ejected:held-unchanged', held.seq]);
-  t.check('1: and it is told the two ways back', ['Still set aside', 'Push a change', LABEL.again, 'the log records who'].every((words) => lab.comments(1).includes(words)), lab.comments(1));
+  t.check('1: and it is told the two ways back', ['Still set aside', 'Push a new commit', `someone other than its author adds \`${LABEL.again}\``, 'the log records who'].every((words) => lab.comments(1).includes(words)), lab.comments(1));
   invariants(t, lab);
   // 2. The label that asks for it, with nobody known to have put it there, is nobody's word.
   lab.forge.prs.get(1).labels.push(LABEL.again);
@@ -2345,7 +2345,7 @@ rolled('T73', 'a change that was set aside does not come back by its label alone
   const override = lastRecord(lab, 'override');
   t.equal('3: rolled out again on that word, which is in the log with who gave it and is used up', [lab.validations().length, [override.by, override.of, override.prs[0].number], lab.labels(1)], [seen + 1, ['a-person', held.seq, 1], [LABEL.held]]);
   t.equal('3: and set aside again: the same answer about the same build', lab.kinds().slice(-4), ['override:held', 'intent', 'rolled-back:held', 'ejected:held']);
-  t.check('3: twice taken out is one change: at a threshold of one, the breaker is untouched', !lab.kinds().includes('breaker-trip'), lab.kinds().join(' '));
+  t.check('3: set aside twice is one: at a threshold of one, the breaker is untouched', !lab.kinds().includes('breaker-trip'), lab.kinds().join(' '));
   invariants(t, lab);
   // 4. A new head needs nobody's word.
   lab.push('change-1', { 'plant/adoptions-1': null }, 'fix: the adoption form is back where it was');
@@ -2391,7 +2391,7 @@ rolled('T74', 'with a change that carries a migration with no down in the queue,
 });
 
 rolled('T75', 'a candidate this run did not place is in a slot: a rollout is going, so the door stays shut, at any weight, and nothing is placed over it; it opens when that rollout has ended, and what it left is judged as any drift is', async (t, lab, production) => {
-  const env = { ...ROLL, INFRA_LIMIT: '99' };
+  const env = ROLL;   // the default INFRA_LIMIT: T91 is the case that meets it
   lab.pr('feat: one', file('one'));
   const before = lab.main();
   const elsewhere = lab.forge.prs.get(1).head;
@@ -2425,6 +2425,216 @@ rolled('T75', 'a candidate this run did not place is in a slot: a rollout is goi
   production.promote();
   result = await lab.drive({ env });
   t.equal('4: it ended by being promoted, and production is not what the queue left: halted', [result.state, result.reason, untouched(lab, 2)], ['halted', 'production-drift', QUEUED]);
+});
+
+rolled('T90', 'a person\'s word to roll a set-aside head out again is spent when the rollout it bought has an answer, and not before: a run that ends for the platform leaves it standing. The author\'s own label, and a bot\'s, are nobody\'s word', async (t, lab, production) => {
+  lab.pr('feat: half as many visitors ask to adopt', { ...file('dull'), 'plant/adoptions-1': '0.05\n' });
+  await lab.drive({ env: ROLL });
+  const held = lastRecord(lab, 'ejected');
+  t.equal('0: set aside', [[lab.forge.state(1), lab.labels(1)], held.reason], [HELD, 'held']);
+  // 1. Its author adds the label that asks for it; then something that is not a person does.
+  let seen = lab.validations().length;
+  for (const who of [lab.forge.prs.get(1).author, 'queue-helper[bot]']) {
+    lab.forge.labelled(1, LABEL.again, who);
+    lab.forge.relabel(1);
+    await lab.drive({ env: ROLL });
+    t.equal(`1: ${who} is not a person other than its author: refused, not staged`, [lab.kinds().at(-1), lab.validations().length, lab.kinds().includes('override:held')], ['ejected:held-unchanged', seen, false]);
+  }
+  // 2. A person does, and who it was cannot be read: that is the platform's, and costs the change nothing.
+  lab.forge.labelled(1, LABEL.again, 'a-person');
+  lab.forge.relabel(1);
+  lab.forge.plant('labelledBy', { times: 9 });
+  let result = await lab.drive({ env: ROLL });
+  t.equal('2: the run ends for the platform; it is still queued, with the word still on it', [result.state, result.reason, lab.forge.state(1), lab.labels(1).includes('queue'), lab.labels(1).includes(LABEL.again), lab.validations().length], ['infra', 'forge-unavailable', 'open', true, true, seen]);
+  lab.forge.infra.length = 0;
+  // 3. The rollout that word bought ends with no answer: the provider cannot be read.
+  lab.forge.plant('telemetry', { times: 3 });
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: rolled out on that word, and the run ends for the platform', [result.state, result.reason, lab.kinds().slice(-4)], ['infra', 'telemetry-unavailable', ['override:held', 'intent', 'rolled-back:infra', 'infra']]);
+  t.equal('3: it keeps its place', [lab.forge.state(1), lab.labels(1).includes('queue')], ['open', true]);
+  invariants(t, lab);
+  // 4. The next run. The word has bought no answer yet, so it stands: nobody is asked again, and nothing is refused.
+  const from = lab.records().length;
+  result = await lab.drive({ env: ROLL });
+  t.equal('4: rolled out again on the same word, to an answer: set aside again', [result.state, lab.kinds().slice(from)], ['idle', ['infra-end', 'intent', 'rolled-back:held', 'ejected:held'].filter((kind) => lab.kinds().slice(from).includes(kind))]);
+  t.equal('4: not refused for being unchanged, and one word in the log, not two', [lab.kinds().slice(from).includes('ejected:held-unchanged'), lab.kinds().slice(from).includes('ejected:held'), lab.kinds().filter((kind) => kind === 'override:held').length], [false, true, 1]);
+  invariants(t, lab);
+  // 5. Now it has had its answer, and the word is spent.
+  const again = lastRecord(lab, 'ejected');
+  lab.forge.relabel(1);
+  seen = lab.validations().length;
+  await lab.drive({ env: ROLL });
+  t.equal('5: `queue` alone is refused, and points at the new verdict', [lab.kinds().at(-1), lab.records().at(-1).of, lab.validations().length], ['ejected:held-unchanged', again.seq, seen]);
+  invariants(t, lab);
+});
+
+rolled('T91', 'no way round on `production-busy`: a candidate left in a slot halts the lane at the default limit, the halt says what removes it, a clear is refused while it is there and says the same, and those steps as printed get the lane out', async (t, lab, production) => {
+  // 1. The candidate is placed and the answer is lost; then it cannot be taken out again, run after run.
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  lab.forge.plant('candidate', { applied: true });
+  lab.forge.plant('abandon', { times: 99 });
+  let result;
+  for (let run = 1; run <= 3; run++) result = await lab.drive({ env: ROLL });
+  t.equal('1: three runs end for the platform, and the lane halts at the default limit', [result.state, result.reason, lab.kinds().filter((kind) => kind === 'infra').length], ['halted', 'infra', 3]);
+  t.equal('1: the candidate is still in its slot, taking no traffic: production answers as if nothing were there', [typeof production.candidate, production.weight, production.answer()], ['string', 0, before]);
+  const placed = production.candidate;
+  const halt = lastRecord(lab, 'halt').detail;
+  t.check('1: the halt names the candidate and prints the step that removes it, then the clear', [placed.slice(0, 7), `-f mode=sync -f sha=${before}`, '-f action=clear'].every((words) => halt.includes(words)), halt);
+  lab.forge.infra.length = 0;
+  // 2. A clear on its own, as the halt once said.
+  let refused = '';
+  await lab.driver({ env: ROLL }).clear('the platform is back', 'owner').catch((error) => { refused = error.message; });
+  t.check('2: refused while a candidate is in a slot, naming it and the step that removes it', refused.includes('not cleared') && refused.includes(placed.slice(0, 7)) && refused.includes('mode sync'), refused);
+  t.equal('2: and the lane is still halted', lab.ref(REFS.halt) !== null, true);
+  // 3. The steps as printed: deploy the lane's head, which replaces what is in both slots; then clear.
+  const deployed = await lab.forge.deploy({ sha: before, mode: 'sync', lane: LANE });
+  const cleared = await lab.driver({ env: ROLL }).clear('the lane\'s head is deployed; no candidate is left', 'owner');
+  t.equal('3: both succeed, and no candidate is left', [deployed.ok, cleared.kind, production.candidate, lab.ref(REFS.halt)], [true, 'clear', null, null]);
+  result = await lab.drive({ env: ROLL });
+  t.equal('3: the queue runs: #1 is rolled out and lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  invariants(t, lab);
+  // 4. The same from the other side: a rollout nobody in the log knows of sits in a slot. Three runs find the door shut.
+  lab.pr('feat: two', file('two'));
+  const elsewhere = lab.forge.prs.get(2).head;
+  production.place(elsewhere, 'candidate-elsewhere');
+  for (let run = 1; run <= 3; run++) result = await lab.drive({ env: ROLL });
+  t.equal('4: halted at the default limit, with the change untouched', [result.state, result.reason, untouched(lab, 2), production.candidate], ['halted', 'infra', QUEUED, elsewhere]);
+  t.check('4: and the halt prints the same way out', [elsewhere.slice(0, 7), `-f mode=sync -f sha=${lab.main()}`, '-f action=clear'].every((words) => lastRecord(lab, 'halt').detail.includes(words)), lastRecord(lab, 'halt').detail);
+  await lab.forge.deploy({ sha: lab.main(), mode: 'sync', lane: LANE });
+  await lab.driver({ env: ROLL }).clear('that rollout is ended', 'owner');
+  result = await lab.drive({ env: ROLL });
+  t.equal('4: out again, by the steps as printed: #2 lands', [result.state, lab.forge.state(2)], ['idle', 'merged']);
+  invariants(t, lab);
+});
+
+rolled('T92', 'a change that is set aside is told what will let it in again, and each thing it is told works. `queue` alone does not; nor does the same commit in another pull request; nor a run that was not asked for a rollout', async (t, lab, production) => {
+  lab.pr('feat: half as many visitors ask to adopt', { ...file('dull'), 'plant/adoptions-1': '0.05\n' });
+  await lab.drive({ env: ROLL });
+  const held = lastRecord(lab, 'ejected');
+  t.equal('0: set aside', [[lab.forge.state(1), lab.labels(1)], held.reason], [HELD, 'held']);
+  const told = lab.comments(1);
+  t.check('0: it is told that `queue` alone will not do, and the two things that will', ['Adding `queue` again on its own is refused', 'Push a new commit', `someone other than its author adds \`${LABEL.again}\``].every((words) => told.includes(words)) && !told.includes('Add `queue` again and it is rolled out again'), told);
+  // 1. `queue` alone: refused, as it was told.
+  lab.forge.relabel(1);
+  let seen = lab.validations().length;
+  await lab.drive({ env: ROLL });
+  t.equal('1: refused, not staged', [lab.kinds().at(-1), lab.validations().length], ['ejected:held-unchanged', seen]);
+  // 2. The same commit, in a new pull request: the verdict was about the commit.
+  lab.forge.prs.get(1).closed = true;
+  const second = ++lab.numbers;
+  lab.author(['push', '-q', 'origin', `${held.prs[0].head}:refs/heads/again`]);
+  lab.forge.open({ number: second, title: 'feat: the same commit again', ref: 'again' });
+  t.equal('2: another pull request, the same commit', [lab.forge.prs.get(second).head, second !== 1], [held.prs[0].head, true]);
+  await lab.drive({ env: ROLL });
+  t.equal('2: refused under the verdict on that commit, not staged', [lab.kinds().at(-1), lab.records().at(-1).of, lab.validations().length, lab.labels(second)], ['ejected:held-unchanged', held.seq, seen, [LABEL.held]]);
+  // 3. A run that was not asked for a rollout does not land it whole.
+  lab.forge.relabel(second);
+  await lab.drive();
+  t.equal('3: refused there too: nothing staged, nothing deployed, not merged', [lab.kinds().at(-1), lab.validations().length, lab.deploys().filter((deploy) => deploy.startsWith('group')), lab.forge.state(second)], ['ejected:held-unchanged', seen, [], 'open']);
+  // 4. The first thing it was told: someone other than its author adds the label, beside `queue`.
+  lab.forge.labelled(second, LABEL.again, 'a-person');
+  lab.forge.relabel(second);
+  await lab.drive({ env: ROLL });
+  t.equal('4: rolled out again as it is, on that word (and set aside again: it is the same build)', [lab.validations().length, lab.kinds().slice(-4)], [seen + 1, ['override:held', 'intent', 'rolled-back:held', 'ejected:held']]);
+  // 5. The second thing it was told: a new commit.
+  //    (The commit is rewritten, not added to, so that the one that was set aside is in no branch that lands.)
+  lab.amend('again', { 'plant/adoptions-1': null });
+  lab.forge.pushed(second, { gate: 'success', selftest: 'success' });
+  lab.forge.approved(second, 2);
+  lab.forge.relabel(second);
+  const result = await lab.drive({ env: ROLL });
+  t.equal('5: rolled out with nobody\'s word, and it lands; the commit that was set aside never did', [result.state, lab.forge.state(second), lab.forge.state(1), lab.kinds().filter((kind) => kind === 'override:held').length], ['idle', 'merged', 'closed', 1]);
+  invariants(t, lab);
+});
+
+rolled('T93', 'recovery puts back only what its own group left: a candidate in the slot that is not the unfinished group\'s is somebody else\'s rollout. It is left where it is, nothing is recorded as rolled back, and the door answers that production is busy', async (t, lab, production) => {
+  const env = { ...ROLL, INFRA_LIMIT: '99' };
+  lab.pr('feat: one', file('one'));
+  lab.pr('feat: two', file('two'), { labels: [] });
+  const before = lab.main();
+  // A run dies in the middle of #1's rollout: no answer, and the traffic could not be moved back.
+  lab.forge.plant('telemetry', { times: 3 });
+  lab.forge.plant('abandon', { times: 3 });
+  let result = await lab.drive({ env });
+  t.equal('0: production is in doubt, with an intent that stands', [result.state, lab.records().at(-1).where, unsettled(lab.records())?.kind], ['infra', 'rollback', 'intent']);
+  // Before the next run, that candidate is gone and another build is in the slot, with a tenth of the traffic.
+  const elsewhere = lab.forge.prs.get(2).head;
+  production.abandon();
+  production.place(elsewhere, 'candidate-elsewhere');
+  production.weight = 10;
+  const from = lab.records().length;
+  const asked = ops(lab).length;
+  result = await lab.drive({ env });
+  t.equal('1: the other rollout is not touched', [production.candidate, production.weight, opsSince(lab, asked).filter((op) => ['abandon', 'weight', 'promote', 'candidate'].includes(op))], [elsewhere, 10, []]);
+  t.equal('1: nothing is recorded as this group\'s rollback, and the intent still stands', [lab.kinds().slice(from).filter((kind) => kind.startsWith('rolled-back')), unsettled(lab.records())?.kind], [[], 'intent']);
+  t.equal('1: the run ends because production is busy, and nothing was deployed over it', [result.state, result.reason, lab.deploys().filter((deploy) => deploy.startsWith('rollback'))], ['infra', 'production-busy', []]);
+  t.equal('1: #1 is where it was', untouched(lab, 1), QUEUED);
+  // That rollout ends. Now the unfinished group is recovered, and the queue goes on.
+  production.abandon();
+  result = await lab.drive({ env });
+  t.equal('2: recovered, and #1 is rolled out and lands', [result.state, lab.kinds().slice(from).filter((kind) => kind.startsWith('rolled-back')), lab.forge.state(1), production.answer() === lab.main(), lab.main() !== before], ['idle', ['rolled-back:recovered'], 'merged', true, true]);
+  invariants(t, lab);
+});
+
+test('T94', 'the breaker counts a verdict each time one is given, in every lane and whatever the run asked for: one head that fails staging, is labelled again as it was and fails again is two', async (t, lab) => {
+  const env = { BREAKER_THRESHOLD: '1' };
+  lab.pr('feat: always broken', { ...file('broken'), 'fault.json': '{"fault": "js-error"}\n' });
+  await lab.drive({ env });
+  t.equal('1: ejected on a failed gate; one verdict is not above a threshold of one', [lab.labels(1), lab.kinds().filter((kind) => kind === 'ejected:failed').length, lab.kinds().includes('breaker-trip')], [[LABEL.ejected], 1, false]);
+  lab.forge.relabel(1);
+  await lab.drive({ env });
+  t.equal('2: the same head, ejected again', [lab.labels(1), lab.kinds().filter((kind) => kind === 'ejected:failed').length], [[LABEL.ejected], 2]);
+  lab.pr('feat: clean', file('clean'));
+  const result = await lab.drive({ env });
+  const trip = lastRecord(lab, 'breaker-trip');
+  t.equal('3: two verdicts are two: the breaker trips, with the count in the log', [result.state, trip?.count, trip?.threshold, lab.forge.state(2)], ['idle', 2, 1, 'merged']);
+  invariants(t, lab);
+});
+
+rolled('T95', 'a run told to stop while staging is running places nothing: the candidate is not put in a slot and its migration is not applied, only to be taken out again', async (t, lab, production) => {
+  lab.pr('feat: a new column', { ...file('good'), 'plant/migration-m1': '{"kind": "expand"}\n' });
+  const driver = lab.driver({ env: ROLL });
+  lab.forge.hooks.onValidate = () => { lab.forge.hooks.onValidate = null; driver.cancel('SIGTERM'); };
+  const result = await driver.run();
+  t.equal('the run ends, told to stop', [result.state, result.reason], ['infra', 'run-cancelled']);
+  t.equal('nothing was placed, no migration was applied, and no visitor was sent anywhere', [ops(lab), schemaOf(production), production.candidate, production.samples.filter((sample) => sample.slot === 'candidate').length], [[], [], null, 0]);
+  t.check('no intent was written: production was never in doubt', !lab.kinds().includes('intent'), lab.kinds().join(' '));
+  t.equal('the change keeps its place', untouched(lab, 1), QUEUED);
+  invariants(t, lab);
+  const again = await lab.drive({ env: ROLL });
+  t.equal('and the next run rolls it out', [again.state, lab.forge.state(1), schemaOf(production)], ['idle', 'merged', ['m1']]);
+});
+
+rolled('T96', 'settings that could not be carried out are refused before anything is placed; and a reset, refused while production\'s schema holds a migration with no down that the branch it follows does not carry, goes through once that branch carries it', async (t, lab, production) => {
+  // 1. A step that is longer than the whole rollout may take, and a warm-up that leaves the first step nothing to judge.
+  lab.pr('feat: one', file('one'));
+  for (const [bad, words] of [[{ ROLLOUT_STEPS: '10:200', ROLLOUT_MAX_MINUTES: '120' }, 'ROLLOUT_MAX_MINUTES'], [{ ROLLOUT_STEPS: '10:5,50:10', ROLLOUT_WARMUP_MINUTES: '5' }, 'ROLLOUT_WARMUP_MINUTES']]) {
+    let refused = '';
+    try { await lab.drive({ env: { ...ROLL, ...bad } }); } catch (error) { refused = error.message; }
+    t.check(`1: ${Object.keys(bad).join(' with ')} is refused, by name`, refused.includes(words), refused || 'not refused');
+    t.equal('1: before anything was validated or placed', [lab.validations(), ops(lab), untouched(lab, 1)], [[], [], QUEUED]);
+  }
+  // 2. A setting given as an empty string is not given: the default, as for the others.
+  const result = await lab.drive({ env: { ...ROLL, ROLLOUT_FAIL_Z: '', ROLLOUT_MARGIN_Z: '', ROLLOUT_BUSINESS_Z: '', ROLLOUT_STEPS: '' } });
+  t.equal('2: rolled out with the defaults, and it lands', [result.state, lab.forge.state(1), lab.forge.calls.rollout.filter((call) => call.op === 'weight').map((call) => call.to)], ['idle', 'merged', [10, 50]]);
+  invariants(t, lab);
+  // 3. A migration with no down is landed by hand, as the queue asks, and deployed. The lane cannot be reset
+  //    to a branch that does not carry it, and can once it does.
+  const SOURCE = laneNamed(LANE.resetsTo);
+  const fixed = lab.outside({ ...file('dropped'), 'plant/migration-m9': '{"kind": "contract"}\n' }, 'feat: the old column dropped, landed by hand', { lane: LANE });
+  await lab.forge.deploy({ sha: fixed, mode: 'sync', lane: LANE });
+  await lab.driver({ env: ROLL }).clear('landed by hand and deployed', 'owner');
+  t.equal('3: production serves it, on a schema with the migration', [production.answer(), schemaOf(production)], [fixed, ['m9']]);
+  let refused = '';
+  await lab.driver({ env: ROLL }).reset('start over', 'owner').catch((error) => { refused = error.message; });
+  t.check('3: a reset is refused, and says what would let it through', refused.includes('not reset') && refused.includes('m9') && refused.includes(`until \`${SOURCE.branch}\` carries it`), refused);
+  lab.outside({ 'plant/migration-m9': '{"kind": "contract"}\n' }, 'feat: the same migration, where the lane follows', { lane: SOURCE });
+  lab.forge.productions[SOURCE.name].serving = lab.ref(SOURCE.refs.branch);
+  lab.otherRefs = lab.snapshot(OTHER);   // the branch the lane follows was moved by this case, on purpose
+  const record = await lab.driver({ env: ROLL }).reset('the branch it follows carries the migration now', 'owner');
+  t.equal('3: and goes through once it does; the schema keeps the migration', [record.kind, schemaOf(production), production.broken], ['reset', ['m9'], '']);
+  invariants(t, lab);
 });
 
 // ---------------------------------------------------------------------------------------------

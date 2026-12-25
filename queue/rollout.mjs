@@ -27,8 +27,8 @@
 //             the run ends, the change keeps its label and its place.
 //
 // AN ANSWER IS READ BEFORE IT IS BELIEVED. A count that is missing is not zero. Each slot's
-// visits, errors and adoptions must be whole numbers, none negative, errors and adoptions no
-// more than visits; anything else, on either slot, is unknown. analyse() gives one of the
+// visits, errors and adoptions must be whole numbers, none negative, none too large to be
+// exact, errors and adoptions no more than visits; anything else, on either slot, is unknown. analyse() gives one of the
 // three values for ANY input and never throws: the driver has traffic split while it asks.
 //
 // MISSING DATA NEVER PROMOTES, AND NEVER BLAMES. No visits recorded for the candidate is not
@@ -81,17 +81,20 @@ export function parseSteps(text) {
 }
 
 // Settings, from repository variables passed in as environment. Every one is a bound.
+// A setting given as an empty string is not given: a repository variable that was never set arrives that way.
+const given = (text, fallback) => (text === undefined || text === '' ? fallback : text);
+
 export function settings(env = {}) {
-  const failZ = Number(env.ROLLOUT_FAIL_Z ?? 3);
-  const marginZ = Number(env.ROLLOUT_MARGIN_Z ?? 2);
+  const failZ = Number(given(env.ROLLOUT_FAIL_Z, 3));
+  const marginZ = Number(given(env.ROLLOUT_MARGIN_Z, 2));
   if (!(failZ > 0) || !(marginZ > 0) || marginZ > failZ) throw new Error(`ROLLOUT_MARGIN_Z (${marginZ}) and ROLLOUT_FAIL_Z (${failZ}) must be positive, the margin not above the failure`);
   // The business metric has a threshold of its own: it is a different question, asked of a noisier number.
-  const businessZ = Number(env.ROLLOUT_BUSINESS_Z ?? 3);
+  const businessZ = Number(given(env.ROLLOUT_BUSINESS_Z, 3));
   if (!(businessZ > 0)) throw new Error(`ROLLOUT_BUSINESS_Z must be positive, got ${JSON.stringify(env.ROLLOUT_BUSINESS_Z)}`);
   const hold = env.ROLLOUT_HOLD || 'aside';
   if (!['aside', 'halt'].includes(hold)) throw new Error(`ROLLOUT_HOLD must be aside or halt, got ${JSON.stringify(hold)}`);
   return {
-    steps: parseSteps(env.ROLLOUT_STEPS ?? '10:10,50:10'),
+    steps: parseSteps(given(env.ROLLOUT_STEPS, '10:10,50:10')),
     // Minutes after the deployment marker that are not judged: a build that has just started is not what is being asked about.
     warmupMinutes: whole('ROLLOUT_WARMUP_MINUTES', env.ROLLOUT_WARMUP_MINUTES, 2),
     // Organic visits each slot must have in the window before anything is said. A wait needs data points, not only minutes.
@@ -115,6 +118,17 @@ export function settings(env = {}) {
   };
 }
 
+// Settings that are each allowed and together cannot be carried out, in words, or '' if they can. The
+// driver refuses them when a run starts, before anything is validated or placed.
+//   a step longer than the whole rollout may take: it would be stopped for the clock before its first answer
+//   a warm-up as long as the first step: the window that step is judged on would be empty
+export function unworkable(cfg) {
+  const long = cfg.steps.find((step) => step.minutes > cfg.maxMinutes);
+  if (long) return `ROLLOUT_MAX_MINUTES (${cfg.maxMinutes}) is shorter than a step of ROLLOUT_STEPS (${long.weight}:${long.minutes}): that step could never be judged`;
+  if (cfg.warmupMinutes >= cfg.steps[0].minutes) return `ROLLOUT_WARMUP_MINUTES (${cfg.warmupMinutes}) leaves the first step of ROLLOUT_STEPS (${cfg.steps[0].weight}:${cfg.steps[0].minutes}) no minutes to judge`;
+  return '';
+}
+
 // How far apart two proportions are, in standard errors (the pooled two-proportion z). Positive: the
 // first is higher. It is a plain test, looked at once a step; it is not a sequential test, and the
 // thresholds are settings because of that.
@@ -128,7 +142,8 @@ export function zScore(x1, n1, x2, n2) {
 
 const rate = (part, all) => (all > 0 ? Number((part / all).toFixed(4)) : null);
 const FIELDS = ['visits', 'errors', 'adoptions'];
-const count = (value) => Number.isInteger(value) && value >= 0;
+// Whole, not negative, and small enough to be exact: above 2^53 a count is no longer the number it says it is.
+const count = (value) => Number.isSafeInteger(value) && value >= 0;
 
 // What is wrong with one slot's answer, in words, or '' if it can be used. A slot that is absent is not
 // wrong: it has no data, which is its own answer.
@@ -156,7 +171,7 @@ const NOTHING = { visits: 0, errors: 0, adoptions: 0 };
 export function analyse(data, cfg, planted = '') {
   try { return judge(data, cfg, planted); } catch (error) {
     // Nothing above should throw. If something does, that is one more way of not knowing.
-    return unknown({ reason: 'malformed', why: `the analysis could not read the answer (${error.message})`, candidate: { ...NOTHING, error_rate: null, adoption_rate: null, synthetic_visits: 0 }, stable: { ...NOTHING, error_rate: null, adoption_rate: null } });
+    return unknown({ reason: 'malformed', why: `the analysis could not read the answer (${error instanceof Error ? error.message : String(error)})`, candidate: { ...NOTHING, error_rate: null, adoption_rate: null, synthetic_visits: 0 }, stable: { ...NOTHING, error_rate: null, adoption_rate: null } });
   }
 }
 

@@ -34,7 +34,7 @@ import { LANES, laneNamed, otherLanes } from './lanes.mjs';
 import { WORKFLOWS, CHECKS } from './names.mjs';
 import { UpdateLog } from './log.mjs';
 import { CLASS, INFRA, VERDICT, InfraError, isInfra, classOf, asInfra, verdictOf, blames, pass, fail, unknown } from './failure.mjs';
-import { ACTION, settings as rolloutSettings, analyse, decide, describe, summary } from './rollout.mjs';
+import { ACTION, settings as rolloutSettings, unworkable, analyse, decide, describe, summary } from './rollout.mjs';
 
 export const LABEL = {
   queue: 'queue',
@@ -59,9 +59,9 @@ export const BLAME = Object.freeze({
   checks: [LABEL.ejected], risk: [LABEL.ejected], stacked: [LABEL.ejected], 'needs-owner': [LABEL.needsOwner],
   conflict: [LABEL.conflict], failed: [LABEL.ejected], production: [LABEL.ejected], 'ends-runner': [LABEL.ejected],
   held: [LABEL.held],
-  // A head that was set aside and comes back unchanged: the answer it stands on is the one already in the log.
+  // A commit that was set aside and comes back unchanged: the answer it stands on is the one already in the log.
   'held-unchanged': [LABEL.held],
-  // A migration with no down, in a lane that rolls out: read from the change's own tree. A person lands it.
+  // A migration with no down, in a run that rolls out: read from the change's own tree. A person lands it.
   'contract-migration': [LABEL.needsOwner],
 });
 // The reasons that are a verdict of the pipeline on a change, or the evidence of a control. Each ends a row
@@ -150,12 +150,21 @@ export const DRIVER_FAULTS = {
   'rollout-no-deadline': { caughtBy: 'T68', lanes: ['lab'], what: 'lets a rollout go on for as long as it likes' },
   'rollout-ignore-cancel': { caughtBy: 'T68', lanes: ['lab'], what: 'goes on with a rollout after the run was told to stop' },
   'rollout-door-open': { caughtBy: 'T75', lanes: ['lab'], what: 'admits while a candidate this run did not place is in a slot' },
+  'rollout-override-spent-early': { caughtBy: 'T90', lanes: ['lab'], what: 'takes a person\'s word to roll a held commit out again as spent once it is written down, whether or not the rollout had an answer' },
+  'rollout-anyone-overrides': { caughtBy: 'T90', lanes: ['lab'], what: 'takes the label of the change\'s author, or of a bot, for a person\'s word' },
+  'rollout-clear-blind': { caughtBy: 'T91', lanes: ['lab'], what: 'clears on what production answers alone, with a candidate that takes no traffic still in a slot' },
+  'rollout-held-by-number': { caughtBy: 'T92', lanes: ['lab'], what: 'knows a commit that was set aside by its pull request\'s number, so the same commit in another pull request is rolled out again' },
+  'rollout-held-rollout-only': { caughtBy: 'T92', lanes: ['lab'], what: 'refuses a commit that was set aside only in a run asked for a rollout, so a run that was not lands it whole' },
+  'rollout-recover-any-candidate': { caughtBy: 'T93', lanes: ['lab'], what: 'drops whatever candidate is in the slot when it recovers an unfinished group, and records it as that group\'s rollback' },
+  'breaker-count-changes': { caughtBy: 'T94', what: 'counts a head once toward the breaker however many verdicts it was given' },
+  'rollout-stop-after-placing': { caughtBy: 'T95', lanes: ['lab'], what: 'sees a stop only once a rollout is under way, so a stop during staging still places the candidate' },
+  'rollout-any-settings': { caughtBy: 'T96', lanes: ['lab'], what: 'starts a rollout whose settings cannot be carried out' },
   'rollout-reset-over-migration': { caughtBy: 'T66', lanes: ['lab'], what: 'resets the lane to a tree that does not carry a migration with no down that production\'s schema holds' },
   'rollout-blame-probe': { caughtBy: 'T69', lanes: ['lab'], what: 'takes a verification nobody answered, or the stable slot answered, for the candidate saying it is another commit' },
   'rollout-flag-recovery': { caughtBy: 'T71', lanes: ['lab'], what: 'puts a production left split back by deploying whole, when the recovering run was not asked for a rollout' },
   'rollout-blind-retry': { caughtBy: 'T72', lanes: ['lab'], what: 'asks the router to abandon again after a lost answer, without reading what the first call did' },
-  'rollout-readmit-held': { caughtBy: 'T73', lanes: ['lab'], what: 'rolls out again, unchanged and unasked, a head that was set aside' },
-  'rollout-count-records': { caughtBy: 'T73', lanes: ['lab'], what: 'counts every record of a change taken out toward the circuit breaker, not every change' },
+  'rollout-readmit-held': { caughtBy: 'T73', lanes: ['lab'], what: 'rolls out again, unchanged and unasked, a commit that was set aside' },
+  'rollout-count-records': { caughtBy: 'T73', lanes: ['lab'], what: 'counts a commit toward the circuit breaker each time it is set aside on telemetry, not once' },
 };
 
 const list = (text, fallback) => (text === undefined || text === '' ? fallback : text.split(',').map((item) => item.trim()).filter(Boolean));
@@ -237,6 +246,11 @@ export function unsettled(records) {
   return records[at];
 }
 
+// Who may say that a commit set aside on a telemetry verdict is to be rolled out again as it is: somebody
+// the forge can name, who is not the change's author (their label is the same wish that queued it) and is
+// not a bot (an account whose name ends in `[bot]`, as the forge writes an app's).
+export const isPerson = (who, author) => typeof who === 'string' && who.trim() !== '' && who !== author && !/\[bot\]$/i.test(who);
+
 // Thrown to end a run in a recorded state; not an error.
 class Stop extends Error { constructor(state) { super(state); this.state = state; } }
 
@@ -312,6 +326,9 @@ export class Driver {
     if (this.rollsOut() && !this.forge.rollsOut?.(this.lane)) {
       throw new Error(`ROLLOUT=telemetry: this forge cannot hold two builds in the ${this.lane.name} lane's production and split traffic between them. It is built for the local stand-in (queue/production-fake.mjs); docs/rollout-model.md says what the workflow would need.`);
     }
+    // Settings that could not be carried out are refused here, before anything is validated or placed.
+    const wrong = this.rollsOut() && this.fault !== 'rollout-any-settings' ? unworkable(this.cfg.roll) : '';
+    if (wrong) throw new Error(wrong);
     const started = Date.now();
     try {
       this.git.sync();
@@ -385,8 +402,26 @@ export class Driver {
     const owed = this.owed().length;
     this.say(`queue: INFRA (${error.what}) at ${error.where || 'unknown'}: ${error.detail}. No change was ejected for it; what was queued is still queued.${owed ? ` ${owed} pull request(s) left the queue or landed and could not be told; the next run tells them.` : ''} ${row} run(s) one after another ended this way (limit ${this.cfg.infraLimit}). Nothing asks for the next run: it is the schedule's, or a person's (gh workflow run ${WORKFLOWS.drain} --ref main${this.lane.name === 'main' ? '' : ` -f lane=${this.lane.name}`}).`);
     if (row >= this.cfg.infraLimit && this.fault !== 'no-infra-limit') {
-      await this.halt('infra', `${row} runs in a row ended because the platform failed, the last at ${error.where || 'unknown'} (${error.what}): ${error.detail}. No change was ejected for it. Read the \`infra\` records, take the \`queue\` label off a change if one of them is what breaks its runner, then clear.`);
+      await this.halt('infra', `${row} runs in a row ended because the platform failed, the last at ${error.where || 'unknown'} (${error.what}): ${error.detail}. No change was ejected for it. Read the \`infra\` records, take the \`queue\` label off a change if one of them is what breaks its runner, then clear.${await this.candidateLeft()}`);
     }
+  }
+
+  // For a halt's words, in a lane whose production has slots: is a candidate in one? A clear is refused
+  // while one is (clear()), so the halt has to say so and print the step that removes it, or its "then
+  // clear" leads nowhere. If the slots cannot be read either, it says that instead.
+  async candidateLeft() {
+    if (!this.forge.rollsOut?.(this.lane)) return '';
+    let slots = null;
+    try { slots = await this.slotsOf(); } catch (error) {
+      if (!isInfra(error)) throw error;
+      return ` What production's slots hold could not be read (${error.detail}). A clear is refused while a candidate is in one, and says what removes it.`;
+    }
+    if (!slots?.candidate) return '';
+    return ` Before the clear: ${this.candidateWords(slots)}, and a clear is refused while one is. If that is a rollout somebody is carrying out, let it end. Otherwise deploy \`${this.branch}\`'s head, which replaces what is in both slots: \`gh workflow run ${WORKFLOWS.labProduction} --ref main -f mode=sync -f sha=${this.git.ref(this.refs.branch)}\`. Then: \`gh workflow run ${WORKFLOWS.drain} --ref main -f lane=${this.lane.name} -f action=clear -f reason='...'\`.`;
+  }
+
+  candidateWords(slots) {
+    return `a candidate (${short(slots.candidate)}${slots.by ? `, placed by ${slots.by}` : ''}, taking ${slots.weight}% of traffic) is in a slot of the ${this.lane.name} lane's production`;
   }
 
   // What the log says is owed: a pull request that was taken out, or landed, and could not be told, with
@@ -450,6 +485,9 @@ export class Driver {
   async checkpoint() {
     this.git.sync();
     if (this.halted()) throw new Stop('halted');
+    // A run that rolls out and was told to stop goes no further: this is asked before admitting and again
+    // before production is touched, so a stop that arrives during staging places nothing.
+    if (this.cancelled && this.rollsOut() && this.fault !== 'rollout-stop-after-placing') throw new InfraError('run-cancelled', `the run was told to stop (${this.cancelled}) before anything of this group was placed in production`, { where: 'checkpoint' });
     const main = this.git.ref(this.refs.branch);
     const production = this.git.ref(this.refs.production);
     const b = this.branch;
@@ -500,6 +538,14 @@ export class Driver {
       this.git.sync();
       await this.told(members, main);
     } else if (main === last.base && production === last.production) {
+      // Only what that group left is put back. Another build in the candidate slot is somebody else's
+      // rollout: it is left where it is, nothing is recorded as this group's rollback, and the door (which
+      // is asked next) answers that production is busy. The intent stands until that rollout has ended.
+      const slots = this.fault === 'rollout-recover-any-candidate' ? null : await this.slotsOf();
+      if (slots?.candidate && slots.candidate !== last.group_head) {
+        this.say(`queue: recovering group ${short(last.group_head)}: the candidate in production's slot is ${short(slots.candidate)}${slots.by ? ` (placed by ${slots.by})` : ''}, not this group's; leaving it, and recording nothing as rolled back`);
+        return;
+      }
       this.say(`queue: recovering group ${short(last.group_head)}: it never landed; putting production back on ${short(production)}`);
       // Always redeploy, even if the public URL still shows the tag: the dead run's deploy may be
       // in flight, and the rollback queues behind it in the production workflow's concurrency group.
@@ -542,12 +588,15 @@ export class Driver {
     // A change set aside on a telemetry verdict (`held`) is counted: something was read that said no.
     // Telemetry that was unknown is not: it ejects nobody, so there is nothing here to count.
     const reasons = this.fault === 'rollout-held-not-counted' ? ['failed', 'production'] : BREAKER_REASONS;
-    // Changes, not records: the same head taken out twice for a verdict (a person had it rolled out again as
-    // it was, and it was set aside again) is one change.
+    // A verdict counts each time it is given, as it always did: a head that fails a gate, is labelled again
+    // as it was and fails again is two. One thing is counted once however often: the same commit set aside
+    // on telemetry (`held`), because the second time is a person asking for the same answer about the same
+    // build, not a second failure. No run that is not a rollout writes `held`, so nothing else's count moves.
     const seen = new Set();
     const once = (r) => {
+      if (r.reason !== 'held' && this.fault !== 'breaker-count-changes') return true;
       if (this.fault === 'rollout-count-records') return true;
-      const key = (r.prs || []).map((pr) => `${pr.number}:${pr.head}`).join('+');
+      const key = (r.prs || []).map((pr) => pr.head).join('+');
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -633,15 +682,24 @@ export class Driver {
         // that carries one is not rolled out at all. It is read from the change's own tree, before staging.
         const noDown = this.fault === 'rollout-admit-contract' ? [] : this.migrationsOf(pr.head, paths).filter((migration) => !migration.reversible).map((migration) => migration.id);
         if (noDown.length) { await this.eject(pr, 'contract-migration', { migrations: noDown }, fail({ migrations: noDown })); continue; }
-        // A head that was set aside on a telemetry verdict and comes back as it was would be judged the same
-        // way, at the cost of another share of visitors. It waits for a new head, or for a person's word.
-        const before = this.fault === 'rollout-readmit-held' ? null : [...this.log.records()].reverse().find((r) => r.kind === 'ejected' && r.reason === 'held' && r.prs[0].number === pr.number && r.prs[0].head === pr.head);
-        if (before) {
-          const who = pr.labels.includes(LABEL.again) ? await this.forge.labelledBy(pr.number, LABEL.again) : null;
-          if (!who) { await this.eject(pr, 'held-unchanged', { record: before.seq }, fail({ record: before.seq })); continue; }
-          this.log.append({ kind: 'override', reason: 'held', prs: brief([pr]), by: who, of: before.seq });
-          this.say(`queue: #${pr.number} was set aside in record ${before.seq} and has not changed; ${who} asked for it to be rolled out again`);
-          await this.forge.label(pr.number, { remove: [LABEL.again] });
+      }
+      // A commit that was set aside on a telemetry verdict and comes back as it was would be judged the same
+      // way, at the cost of another share of visitors; landed whole by a run that was not asked for a rollout,
+      // it would not be judged at all. The verdict was about the commit, so the commit is what is looked for:
+      // in any pull request, and whatever this run was asked for. It waits for a new commit, or a person's word.
+      const held = this.heldBefore(pr);
+      if (held) {
+        const word = this.wordFor(held, pr.head);
+        if (word) this.say(`queue: #${pr.number} was set aside in record ${held.seq}; ${word.by} asked for it to be rolled out again (record ${word.seq}) and that has had no answer yet, so the word stands`);
+        else {
+          const who = pr.labels.includes(LABEL.again) && this.forge.labelledBy ? await this.forge.labelledBy(pr.number, LABEL.again) : null;
+          // A person: somebody the forge can name, who is not the change's author and is not a bot.
+          const person = this.fault === 'rollout-anyone-overrides' ? Boolean(who) : isPerson(who, pr.author);
+          if (!person) { await this.eject(pr, 'held-unchanged', { record: held.seq, by: who || null }, fail({ record: held.seq })); continue; }
+          // The word is written down here and is spent only by the answer it buys (wordFor()): a run that
+          // ends for the platform before the rollout has one leaves it standing.
+          this.log.append({ kind: 'override', reason: 'held', prs: brief([pr]), by: who, of: held.seq });
+          this.say(`queue: #${pr.number} was set aside in record ${held.seq} and has not changed; ${who} asked for it to be rolled out again`);
         }
       }
       // What an earlier turn left on it, and a word to roll out again that was not needed this time.
@@ -651,6 +709,28 @@ export class Driver {
     }
     if (batch.length) this.say(`queue: admitted ${numbers(batch)} (group of ${batch.length}, limit ${max})`);
     return batch;
+  }
+
+  // The record that set this commit aside on a telemetry verdict, if one did: the last such. Keyed on the
+  // commit and not on the pull request's number, because the verdict was read about a build of that commit.
+  // (An amended commit with the same tree is another commit, and is rolled out again: docs/rollout-model.md.)
+  heldBefore(pr) {
+    if (this.fault === 'rollout-readmit-held' || (this.fault === 'rollout-held-rollout-only' && !this.rollsOut())) return null;
+    const same = (each) => each.head === pr.head && (this.fault !== 'rollout-held-by-number' || each.number === pr.number);
+    return [...this.log.records()].reverse().find((r) => r.kind === 'ejected' && r.reason === 'held' && (r.prs || []).some(same)) || null;
+  }
+
+  // A person's word to roll that commit out again, if one is in the log for that verdict and has not been
+  // spent. It is spent by the answer it bought: the commit landing (then nothing asks again), or being taken
+  // out again on a production verdict (`held`, which is then the newer verdict and has no word; `production`).
+  // A run that ended for the platform gave no answer, so the word stands and nobody is asked twice.
+  wordFor(held, head) {
+    if (this.fault === 'rollout-override-spent-early') return null;
+    const records = this.log.records();
+    const word = [...records].reverse().find((r) => r.kind === 'override' && r.of === held.seq && (r.prs || []).some((each) => each.head === head));
+    if (!word) return null;
+    const answered = records.some((r) => r.seq > word.seq && r.kind === 'ejected' && ['held', 'production'].includes(r.reason) && (r.prs || []).some((each) => each.head === head));
+    return answered ? null : word;
   }
 
   // A queued head whose checks have not all reported. It keeps its place and is passed over, for as long
@@ -1295,6 +1375,10 @@ export class Driver {
       // The slots are asked about whether or not THIS run was told to roll out: a production an earlier
       // run left split is split all the same, and is not to be deployed whole over.
       slots = await this.slotsOf();
+      // The same in the middle of a run: a candidate that is not this group's is not this group's to drop.
+      if (slots?.candidate && slots.candidate !== head && this.fault !== 'rollout-recover-any-candidate') {
+        throw new InfraError('production-busy', `production was to go back to ${to} after group ${head} (${reason}), and the candidate in its slot is ${slots.candidate}${slots.by ? ` (placed by ${slots.by})` : ''}, not this group's: a rollout this run did not start is going. Nothing was moved and nothing is recorded as rolled back`, { where: 'rollback' });
+      }
       stuck = this.fault === 'rollout-pretend-rollback' ? [] : this.noWayBackTo(slots, to);
       if (!stuck.length && slots?.candidate && slots.stable === to && this.fault !== 'rollout-always-redeploy') {
         how = 'shift';
@@ -1394,8 +1478,8 @@ export class Driver {
       'needs-owner': `**Out of the queue: needs the owner.** It changes the pipeline's own files (${pathList}). The queue does not land those; the owner does, by hand.`,
       stacked: `**Out of the queue: this branch contains commits of ${details.against}, which has not landed.** Landing this would land them too, without that pull request's own checks, approvals or record. Land ${details.against} first, or take its commits out of this branch; then add \`queue\` again.`,
       'head-moved': `**Out of the queue: the branch moved.** The queue admitted ${code(short(member.head))}; the branch is now at ${code(short(details.now))}. What was validated is not what the branch holds, so nothing from it landed. Add \`queue\` again when the checks are green on the new head.`,
-      held: `**Set aside for a person.** It passed staging, and its rollout was stopped on the business metric alone: ${details.why || 'adoption requests per visit were lower on the candidate than on the stable slot over the same minutes'}${details.run ? ` (run ${details.run})` : ''}. Its error rate was not worse. Traffic went back to the stable slot, nothing of it landed, and the queue has gone on without it: what was behind it may land before it does. A business metric moves for reasons that are not the change, so a person decides. Add \`queue\` again and it is rolled out again from the start, against what production serves then; or leave it out.`,
-      'held-unchanged': `**Still set aside.** This head (${code(short(member.head))}) was set aside in queue record ${details.record} on what its rollout showed, and it has not changed since. Rolling it out again as it is would put the same build in front of visitors again and get the same answer. Push a change and add \`queue\` again; or, if a person has looked and wants it rolled out as it is, they add \`${LABEL.again}\` beside \`queue\`, and the log records who.`,
+      held: `**Set aside for a person.** It passed staging, and its rollout was stopped on the business metric alone: ${details.why || 'adoption requests per visit were lower on the candidate than on the stable slot over the same minutes'}${details.run ? ` (run ${details.run})` : ''}. Its error rate was not worse. Traffic went back to the stable slot, nothing of it landed, and the queue has gone on without it: what was behind it may land before it does. A business metric moves for reasons that are not the change, so a person decides. Adding \`queue\` again on its own is refused while this commit (${code(short(member.head))}) is what the branch holds. Push a new commit and add \`queue\` again; or, if a person has looked and wants this commit rolled out as it is, someone other than its author adds \`${LABEL.again}\` beside \`queue\`, and the log records who. Or leave it out.`,
+      'held-unchanged': `**Still set aside.** This commit (${code(short(member.head))}) was set aside in queue record ${details.record} on what its rollout showed, and it has not changed since. Rolling it out again as it is would put the same build in front of visitors again and get the same answer; landing it without a rollout would skip the answer it already has. Push a new commit and add \`queue\` again; or, if a person has looked and wants this commit rolled out as it is, someone other than its author adds \`${LABEL.again}\` beside \`queue\`, and the log records who.${details.by ? ` (\`${LABEL.again}\` was on it, put there by ${details.by}: the author's own label, or a bot's, is not that word.)` : ''}`,
       'contract-migration': `**Out of the queue: it carries a migration with no down (${(details.migrations || []).map(code).join(', ')}).** In this lane a change is rolled out beside the build it would replace, and the way back from a rollout is to that build. A migration that cannot be taken back out removes that way back the moment it is applied: the build before it can no longer be served. The queue does not roll such a change out. A person lands it by hand; or split it, so that the step with a down and the code go through the queue first, and the step without one goes by hand once nothing reads the old shape.`,
       'label-removed': 'Taken out of the queue: the `queue` label was removed.',
       closed: 'Taken out of the queue: the pull request is no longer open.',
@@ -1453,6 +1537,10 @@ export class Driver {
     const b = this.branch;
     const main = this.git.ref(this.refs.branch);
     const production = this.git.ref(this.refs.production);
+    // The slots are asked, and not only what production answers: a candidate that takes no traffic does not
+    // show in the answer, and a lane cleared over one finds its door shut on every run after.
+    const slots = this.fault === 'rollout-clear-blind' ? null : await this.slotsOf();
+    if (slots?.candidate) throw new Error(`not cleared: ${this.candidateWords(slots)}. Clearing says the estate is whole, and it is not. Deploy ${b} first (${WORKFLOWS.labProduction}, mode sync), which replaces what is in both slots, then clear.`);
     const serving = await this.forge.productionServing(this.lane);
     if (serving !== main) throw new Error(`not cleared: production serves ${serving} and ${b} is ${main}. Deploy ${b} first (${this.lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction}, mode sync), then clear.`);
     const halt = this.haltRecord();
@@ -1493,7 +1581,7 @@ export class Driver {
     // A reset deploys the tree of the branch the lane follows. If production's schema holds a migration with
     // no down that that tree does not carry, the build could not be served: refused, and nothing has moved.
     const noWay = this.fault === 'rollout-reset-over-migration' ? [] : this.noWayBackTo(await this.slotsOf(), source);
-    if (noWay.length) throw new Error(`not reset: production's schema holds a migration with no down (${noWay.join(', ')}) that ${from} (${short(source)}) does not carry, so ${from}'s build could not be served. Land a commit that carries it on ${b}, deploy it, and clear; or land it on ${from} first.`);
+    if (noWay.length) throw new Error(`not reset: production's schema holds a migration with no down (${noWay.join(', ')}) that ${from} (${short(source)}) does not carry, so ${from}'s build could not be served. A reset is refused until \`${from}\` carries it: land the migration there, and then reset. (To go on without a reset: land a commit that carries it on ${b}, deploy it, and clear.)`);
     let head;
     if (!branch || this.git.isAncestor(branch, source)) head = source;
     else if (this.git.tree(branch) === this.git.tree(source) && this.git.isAncestor(source, branch)) head = branch;
@@ -1584,6 +1672,17 @@ export class Driver {
 // node queue/driver.mjs [--lane NAME] run | status | clear REASON | clear-breaker REASON | reset REASON
 // The lane is `main` unless --lane or QUEUE_LANE says otherwise.
 // Inside the drain workflow: the working directory is a full clone of the branch the run is on and GH_TOKEN is the workflow token.
+// Told to stop (a signal: the job was cancelled). Only a run that rolls out reads the flag this sets, at the
+// door and at each look of a rollout, so only such a run gets a handler: it puts traffic back and ends
+// recorded. Anywhere else a handler would only keep the process from ending when it is told to, so there is
+// none, and the signal ends the process as it always did. Returns the signals it listens for.
+export function stops(driver, target = process) {
+  if (!driver.rollsOut()) return [];
+  const signals = ['SIGTERM', 'SIGINT'];
+  for (const signal of signals) target.on(signal, () => driver.cancel(signal));
+  return signals;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const at = args.indexOf('--lane');
@@ -1603,8 +1702,7 @@ async function main() {
   const reason = rest.join(' ') || process.env.REASON || '';
   // 3: halted. 4: the platform failed and the run ended for it; nothing was ejected, and the next run tries again.
   if (action === 'run') {
-    // Told to stop (the job was cancelled): a rollout under way puts traffic back at its next look and the run ends recorded.
-    for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => driver.cancel(signal));
+    stops(driver);
     const result = await driver.run();
     process.exit(result.state === 'halted' ? 3 : result.state === 'infra' ? 4 : 0);
   }

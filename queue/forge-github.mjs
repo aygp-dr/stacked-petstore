@@ -326,15 +326,15 @@ export class GitHubForge {
     return null;
   }
 
-  // What the public URL serves, read a few times because the edge can lag a deploy. null: could not tell.
-  // `expect`: the commit the caller has reason to think is there (a group just deployed); otherwise the
-  // production tag's. The reads stop early when that is what is served, and never go on past six.
   // A rollout judged on telemetry (queue/rollout.mjs) needs a production that holds two builds and splits
   // traffic between them. Neither production here does: the public site is one static site, and the lab
   // lane's mock (61-env-lab.yml) has one slot. The driver refuses ROLLOUT=telemetry on this answer, before
   // it moves anything; it does not verify the old way in its place.
   rollsOut() { return false; }
 
+  // What the public URL serves, read a few times because the edge can lag a deploy. null: could not tell.
+  // `expect`: the commit the caller has reason to think is there (a group just deployed); otherwise the
+  // production tag's. The reads stop early when that is what is served, and never go on past six.
   async productionServing(lane = this.lane, { expect } = {}) {
     if (lane.name !== 'main') return this.mockServing();
     const expected = expect || this.t.git(['rev-parse', '-q', '--verify', 'refs/seen/tags/production^{commit}']);

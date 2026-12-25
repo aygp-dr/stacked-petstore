@@ -104,7 +104,7 @@ export class Production {
 
   // What anyone outside can be told about the slots. `schema` says of each migration whether it has a down.
   slots() {
-    return { stable: this.serving, candidate: this.candidate, weight: this.weight, placed: [...this.placed], schema: this.schema.map((m) => ({ ...m, reversible: m.kind === 'expand' })) };
+    return { stable: this.serving, candidate: this.candidate, weight: this.weight, by: this.candidate ? this.placedBy : null, placed: [...this.placed], schema: this.schema.map((m) => ({ ...m, reversible: m.kind === 'expand' })) };
   }
 
   // Bring the schema to what a build declares. Forward: apply what it declares and the schema lacks.

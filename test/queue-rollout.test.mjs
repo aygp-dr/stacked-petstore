@@ -2,7 +2,7 @@
 // written by hand. The stand-in production generates tidy numbers; these do not come from it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ACTION, analyse, decide, describe, malformed, parseSteps, settings, summary, zScore } from '../queue/rollout.mjs';
+import { ACTION, analyse, decide, describe, malformed, parseSteps, settings, summary, unworkable, zScore } from '../queue/rollout.mjs';
 import { VERDICT, verdictOf, blames } from '../queue/failure.mjs';
 import { NORMAL, Production, TAKES } from '../queue/production-fake.mjs';
 
@@ -272,4 +272,36 @@ test('stand-in: migrations are read from the tree, forward and back; a down is r
   p.place(C); p.promote();
   assert.deepEqual([p.answer(), p.retired, p.slots().schema, p.slots().placed], [C, [A], [{ id: 'm1', kind: 'expand', reversible: true }], []]);
   assert.ok(TAKES.deploy > TAKES.shift);
+});
+
+test('settings: an empty string is not given, and takes the default like any other; what cannot be carried out is named', () => {
+  const blank = settings({ ROLLOUT_FAIL_Z: '', ROLLOUT_MARGIN_Z: '', ROLLOUT_BUSINESS_Z: '', ROLLOUT_STEPS: '', ROLLOUT_HOLD: '', ROLLOUT_WARMUP_MINUTES: '', ROLLOUT_MAX_MINUTES: '' });
+  assert.deepEqual(blank, cfg);
+  assert.equal(unworkable(cfg), '');
+  assert.match(unworkable(settings({ ROLLOUT_STEPS: '10:200' })), /ROLLOUT_MAX_MINUTES \(120\) is shorter than a step/);
+  assert.match(unworkable(settings({ ROLLOUT_STEPS: '10:30,50:10', ROLLOUT_MAX_MINUTES: '20' })), /ROLLOUT_MAX_MINUTES/);
+  assert.match(unworkable(settings({ ROLLOUT_STEPS: '10:5,50:10', ROLLOUT_WARMUP_MINUTES: '5' })), /ROLLOUT_WARMUP_MINUTES \(5\)/);
+  assert.equal(unworkable(settings({ ROLLOUT_STEPS: '10:5,50:10', ROLLOUT_WARMUP_MINUTES: '4' })), '');
+  assert.equal(unworkable(settings({ ROLLOUT_STEPS: '10:120', ROLLOUT_MAX_MINUTES: '120' })), '');
+});
+
+test('a count too large to be exact is not a count: unknown, on either slot, and never a pass', () => {
+  for (const big of [1e308, 2 ** 53, Number.MAX_SAFE_INTEGER + 2]) {
+    const every = analyse({ candidate: { visits: big, errors: big, adoptions: 0, synthetic: { visits: 0, errors: 0 } }, stable }, cfg);
+    assert.deepEqual([verdictOf(every), every.reason, every.slot], [VERDICT.unknown, 'malformed', 'candidate'], String(big));
+    const other = analyse({ candidate: slot(1000, 20, 98), stable: { ...stable, visits: big } }, cfg);
+    assert.deepEqual([verdictOf(other), other.reason, other.slot], [VERDICT.unknown, 'malformed', 'stable'], String(big));
+  }
+  assert.equal(malformed({ visits: Number.MAX_SAFE_INTEGER, errors: 0, adoptions: 0 }), '');
+});
+
+test('whatever is thrown inside it, the analysis answers unknown: an error, a string, null, nothing', () => {
+  for (const thrown of [new Error('boom'), 'a string', null, undefined, 0, { message: 7 }]) {
+    // The settings are read inside the analysis, so a setting that throws when read is a throw from inside it.
+    const hostile = new Proxy(cfg, { get() { throw thrown; } });
+    let answer;
+    assert.doesNotThrow(() => { answer = analyse({ candidate: slot(1000, 20, 98), stable }, hostile); }, String(thrown));
+    assert.deepEqual([verdictOf(answer), answer.reason, blames(answer)], [VERDICT.unknown, 'malformed', false], String(thrown));
+    assert.equal(typeof answer.why, 'string');
+  }
 });
