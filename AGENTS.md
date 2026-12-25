@@ -47,6 +47,8 @@ flowchart LR
 | `queue:conflict`, comment naming paths and `main` | it does not merge onto `main` | merge `main` into your branch, resolve, push, add `queue` again |
 | `queue:conflict`, comment naming paths and another pull request | it does not merge onto a change ahead of it in the group | wait for that pull request's outcome; if it landed, merge `main` and resolve; either way add `queue` again |
 | `queue:needs-owner` | it changes `.github/` or `queue/`; the queue never lands those | tell the owner; they land it by hand |
+| `queue:held`, comment "Set aside for a person" | lab lane, in a rollout judged on telemetry only: its error rate was fine and a business metric was lower than the stable build's. Nothing landed; the queue went on without it | a person decides ([`docs/rollout-model.md`](docs/rollout-model.md), section 5). Push a new commit and add `queue` again. `queue` alone on the same commit is refused ("Still set aside"), in this pull request or another and whatever the run was asked for, unless someone other than its author, and not a bot, adds `queue:rollout-again` beside it |
+| `queue:needs-owner`, comment "a migration with no down" | lab lane, in a rollout only: the change carries a migration that cannot be taken back out, so there would be no build to roll back to | a person lands it by hand, or split it: the step with a down and the code through the queue, the step without one by hand afterwards |
 | `queue:ejected`, comment "contains commits of #N" | your branch carries commits of another open pull request, whether or not that one has moved since; landing yours would land them unseen | land that one first, or take its commits out; then add `queue` again |
 | open, no queue label, comment "the branch moved" | you (or someone) pushed while it was queued | wait for green, get approvals on the new head, add `queue` again |
 
@@ -83,6 +85,7 @@ There is a second queue on the branch `lab`, for scenarios and for changes to th
 |---|---|
 | [`README.md`](README.md) | the site, the gate, the queue, how the owner sets it up |
 | [`docs/queue-model.md`](docs/queue-model.md) | states, messages, invariants, the update log, what is not included and how to add an option |
+| [`docs/rollout-model.md`](docs/rollout-model.md) | a rollout judged on telemetry, in the lab lane's mock production only: the rules, and what ends where |
 | [`REVIEW.md`](REVIEW.md) | risk tiers and who must approve |
 | `queue/driver.mjs` | the queue; `queue/test.mjs` its tests; `queue/selftest.mjs` proves the tests can fail |
 | `.github/workflows/` | numbered in flow order: `10-code` and `20-exec` (your checks), `30-policy-risk` (advice on approvals), `40-queue-admit` (asks for the queue), `41-queue-drain` (the driver), `50-env-staging` (group validation), `60-env-production` (production). The table is in the README |

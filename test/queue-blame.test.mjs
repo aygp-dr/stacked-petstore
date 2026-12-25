@@ -62,7 +62,7 @@ test('eject refuses a blaming reason that does not stand on a fail, and a reason
 
 test('every reason is one kind or the other, and every blaming reason has its label', () => {
   assert.deepEqual(Object.keys(BLAME).filter((reason) => WITHDRAWN.includes(reason)), []);
-  const outcome = [LABEL.ejected, LABEL.conflict, LABEL.needsOwner];
+  const outcome = [LABEL.ejected, LABEL.conflict, LABEL.needsOwner, LABEL.held];
   for (const [reason, labels] of Object.entries(BLAME)) assert.ok(labels.length === 1 && outcome.includes(labels[0]), reason);
 });
 
@@ -75,10 +75,13 @@ const SITES = [
   ["'stacked'", 'fail({ carried: carried.map((other) => other.number) })'],   // admit: commits of another open pull request, read from git
   ["'needs-owner'", 'fail({ paths: guarded })'],              // admit: the pipeline's own files, read from git
   ["'needs-owner'", 'fail({ paths: guarded })'],              // build: the same, of what the merge adds
+  ["'contract-migration'", 'fail({ migrations: noDown })'],   // admit, in a run that rolls out: a migration with no down, read from the change's own tree
+  ["'held-unchanged'", 'fail({ record: held.seq })'],       // admit, in any run: the commit a telemetry verdict set aside, come back as it was; the verdict is the record named
   ["'conflict'", 'fail({ paths: merged.conflicts })'],        // build: git could not merge it
   ["'ends-runner'", "fail({ by: 'evidence', runs, controls })"],   // lost: no report twice, alone, each time between two controls of its own line that passed
   ["'failed'", 'answer'],                                     // failed: the planted fault `eject-group`; the staging verdict
   ["where === 'production' ? 'production' : 'failed'", 'answer'],   // failed: a staging or production verdict, alone
+  ["'held'", 'answer'],                                       // failed: a rollout's verdict on the business metric alone (queue/rollout.mjs), which is a fail read from telemetry
   ['why', 'answer'],                                          // withdrawn
 ];
 

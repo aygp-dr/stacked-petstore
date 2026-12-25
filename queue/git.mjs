@@ -122,6 +122,11 @@ export class Git {
 
   commitTree(tree, parents, message) { return this.out(['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-F', '-'], { input: message }); }
 
+  // The files of a commit under a prefix, and what one of them holds. null: it could not be read.
+  files(commit, prefix = '') { return this.out(['ls-tree', '-r', '--name-only', commit]).split('\n').filter((name) => name && name.startsWith(prefix)); }
+
+  show(commit, file) { const shown = this.run(['show', `${commit}:${file}`], { ok: [0, 128] }); return shown.status === 0 ? shown.out : null; }
+
   emptyTree() { this.empty ||= this.out(['mktree'], { input: '' }); return this.empty; }
 
   // Paths that differ. Default: what `head` changed since it left `base` (three dots). direct: the two trees themselves.

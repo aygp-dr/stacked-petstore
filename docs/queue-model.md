@@ -279,6 +279,8 @@ So the lab lane comes before the hand landing of a change under `queue/`, and do
 
 `61-env-lab.yml` keeps what the queue depends on in `60-env-production.yml` and drops the deploy: the three modes, each refusing any commit but its own; the validated build taken by run id and checked by digest; the attestation, for the lab lane; the stamp; and a verify step that reads commit, run and attempt back from what is served, then runs the commit's smoke test and the e2e tests. "Served" is the stamped build on loopback inside the runner. Afterwards, what the lab lane's production serves is by definition the commit of the last run of that workflow whose deploy job succeeded, and the driver reads it from GitHub's record of those runs: a run that verified, its commit; a run that deployed and did not verify, a build nobody vouches for (the queue rolls back, or halts); a run refused before deploying, no change; a run still going, in doubt, so nothing is admitted.
 
+On the local stand-in the mock production can also hold two builds and split traffic between them, which is what a rollout judged on telemetry needs: [`rollout-model.md`](rollout-model.md). The workflow has one slot.
+
 ### The life of `lab`
 
 - **Created** by the lane's first reset, at `main`'s head. Until then a drain of the lab lane finds no branch and does nothing (`absent`): not an error, not a halt.
@@ -379,7 +381,7 @@ The driver asks production one question, "which commit do you serve", in two pla
 - **At the door** (the read every run begins with, and repeats before it touches production): no answer, **nothing is admitted**. The door also asks whether a production run is queued or going that this run did not start; one that is, shuts it the same way (`production-busy`). The run ends. This is the stricter of the two, and deliberately: everything the driver does next takes the commit production serves as its starting point (what it compares `main` and the tag with, what a rollback goes back to). A queue that cannot see production does not start changing it.
 - **After a deploy** (the read that confirms the group is there): no answer, **nothing is promoted**. The group is rolled back and nobody is ejected. The queue is not stopped for the next run by this alone.
 
-A rollout that judges a candidate on telemetry is the second kind of question: missing data never promotes, and it does not close the door. Only the question "is the estate what the queue left" closes the door.
+A rollout that judges a candidate on telemetry is the second kind of question: missing data never promotes, and it does not close the door. That model, for the lab lane's mock production on the local stand-in, is [`rollout-model.md`](rollout-model.md). Only the question "is the estate what the queue left" closes the door.
 
 ### The named failures, and where each ends
 
@@ -510,7 +512,7 @@ An ejection that fails part way is written down with the words it is owed, and t
 | | |
 |---|---|
 | it is not | a halt. Nothing a change does stops the queue: a verdict costs the change, and the queue goes on. What halts the queue is the estate not being what the queue left (section 2) and the platform (above) |
-| it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: **one for each change ejected** for a failed gate (`failed`) or a production verdict (`production`). Nothing else: not `ends-runner`, which is evidence and not a verdict. A production verdict is one, not two: until 2026-12-24 its rollback was counted as well as its ejection |
+| it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: **one for each change ejected** for a failed gate (`failed`) or a production verdict (`production`), and, in a rollout judged on telemetry, one for each change set aside on a verdict read from telemetry (`held`; [`rollout-model.md`](rollout-model.md)). Nothing else: not `ends-runner`, which is evidence and not a verdict. A production verdict is one, not two: until 2026-12-24 its rollback was counted as well as its ejection |
 | it trips | when that count is more than `BREAKER_THRESHOLD` (3: so the fourth such change); checked at each admission; written to the log once (`breaker-trip`) |
 | while tripped | the queue runs on, in groups of one, and the risk rule is asked with every change's tier raised by one |
 | it clears | only by `clear-breaker`, with a reason, by someone with the lane's clear permission; written to the log (`breaker-clear`). Not by time, not by landings, not by clearing a halt, not by a reset |
