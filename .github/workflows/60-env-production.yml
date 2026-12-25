@@ -167,6 +167,15 @@ jobs:
     outputs:
       url: ${{ steps.pages.outputs.page_url }}
     steps:
+      - name: a rollback is still of the production tag, asked again right before the deploy
+        # The build job asked this once. This job can wait behind another deploy for a long time after that, and a
+        # rollback that was started, lost, and appears late would put production back on a tag that has since moved.
+        if: inputs.mode == 'rollback'
+        run: |
+          # Read without a token (this job has none for the repository): a read that fails is said as that.
+          at=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/tags/production | cut -f1)
+          [ -n "$at" ] || { echo "::error::the production tag could not be read, so this rollback does not deploy"; exit 1; }
+          [ "$at" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($at), not $SHA: the tag moved while this run waited"; exit 1; }
       - id: pages
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
   verify:
@@ -190,14 +199,28 @@ jobs:
         env:
           URL: ${{ needs.deploy.outputs.url }}
         run: |
+          # What was asked for and what was answered is written down, whatever the answer: this step can
+          # fail because the build is wrong, because the deploy never took, or because nobody answered, and
+          # only the first is a verdict on the change (queue/failure.mjs reads served.json to tell them apart).
           want="$SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+          served=unreadable
           for try in $(seq 1 18); do
             served=$(curl -fsS "${URL%/}/version.json?$(date +%s)$try" | jq -r '"\(.sha) \(.deploy.run_id) \(.deploy.run_attempt)"' 2>/dev/null || echo unreadable)
-            [ "$served" = "$want" ] && { echo "served: $served"; exit 0; }
+            [ -n "$served" ] || served=unreadable
+            [ "$served" = "$want" ] && break
             sleep 10
           done
+          jq -n --arg want "$want" --arg served "$served" '{want: $want, served: $served}' > served.json
+          [ "$served" = "$want" ] && { echo "served: $served"; exit 0; }
           echo "::error::the public URL serves ($served), expected ($want): commit, run id, run attempt"
           exit 1
+      - name: what production answered, for whoever started this run
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: served
+          path: served.json
+          if-no-files-found: ignore
       - name: the commit's own smoke test
         env:
           URL: ${{ needs.deploy.outputs.url }}

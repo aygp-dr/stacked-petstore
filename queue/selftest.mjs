@@ -96,6 +96,7 @@ if (!names.length) {
     ['a file with no stage in its name', /^ci\.yml: the file name does not start with a two-digit stage/],
     ['a name that does not carry its file\'s stage', /^30-policy-risk\.yml: its name is "risk"/],
     ['a workflow the queue knows by name that is missing', /^41-queue-drain\.yml: named in queue\/names\.mjs/],
+    ['a step whose failure is a verdict, under another name', /^60-env-production\.yml: no step named "the public URL serves this commit, from this run and attempt"/],
   ]) {
     const refused = misnamed.some((finding) => pattern.test(finding));
     if (!refused) bad++;

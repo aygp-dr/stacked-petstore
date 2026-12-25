@@ -1,0 +1,19 @@
+# Bad on purpose: the queue reads a failure of the step that asks what the public URL serves
+# as a verdict on the change. Here that step has another name, so a build that did not verify
+# would be read as the platform failing, and nothing would ever be ejected for it.
+name: 60 production
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: production / verify
+    runs-on: ubuntu-24.04
+    steps:
+      - name: check the site
+        run: node smoke.mjs
+      - name: the commit's own smoke test
+        run: node smoke.mjs
+      - name: e2e against the public URL
+        run: npx playwright test
