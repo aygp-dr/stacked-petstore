@@ -4,7 +4,7 @@ In the queue ([`queue-model.md`](queue-model.md)) a group that passed staging is
 
 This page is the model of the other way, and of where it ends when things go wrong: the build goes in *beside* what production serves, traffic moves to it in steps, and at each step it is compared with the build it would replace. It is built for one place only.
 
-- **The lab lane's mock production**, and only on the local stand-in (`queue/production-fake.mjs`). It is asked for with `ROLLOUT=telemetry`. The cases are T56 to T75 and T90 to T96.
+- **The lab lane's mock production**, and only on the local stand-in (`queue/production-fake.mjs`). It is asked for with `ROLLOUT=telemetry`. The cases are T56 to T75 and T90 to T97.
 - **Not the public site.** The real production is one static site: every visitor gets the same files from one deployment, so there are no two builds to split traffic between. It keeps its verify step, and the main lane refuses `ROLLOUT=telemetry` outright.
 - **Not the lab lane on GitHub.** `61-env-lab.yml` has one slot and is not changed here. The drain workflow does not pass `ROLLOUT` to the driver, so on GitHub the lab lane verifies as before. A driver that is asked for a rollout on a forge that cannot carry one out stops with an error before it moves anything: it does not verify the old way in its place (T56).
 
@@ -98,6 +98,7 @@ Each rule names the case that tests it and the mutation of the code that the cas
 | R23 | **The door asks about a rollout it did not start.** A candidate in a slot that this run did not place is a production run that is going, at any weight, zero included. Nothing is admitted and nothing is placed over it (`production-busy`, the platform's). Recovery of an unfinished group does not touch it either: a candidate that is not that group's is left where it is, and nothing is recorded as rolled back. When that rollout has ended, what it left is judged as any drift is. | T75, T93; `rollout-door-open`, `rollout-recover-any-candidate` |
 | R24 | **There is no way round on `production-busy`.** A clear asks the slots, and is refused while a candidate is in one, with the candidate named and the step that removes it. The halt that `INFRA_LIMIT` runs in a row end in prints the same step, and following it as printed gets the lane out. | T91; `rollout-clear-blind` |
 | R25 | Settings that are each allowed and together cannot be carried out are refused when a run starts, before anything is validated or placed: a step longer than the whole rollout may take, a warm-up as long as the first step. A setting given as an empty string is not given. | T96; `rollout-any-settings` |
+| R26 | **A remote that cannot be reached does not leave traffic split.** With the git remote out of reach nothing can be read, decided about main, or recorded, and a group that was deployed whole is left where it is. A rollout before promotion is different: its candidate sits beside the build that was there, and moving the traffic back needs nothing from the remote. So that is done, the run ends unrecorded, the intent stands, and the next run's recovery writes down what it finds. | T97; `rollout-doubt-leaves-split` |
 
 ### The pipeline's own probes (T62)
 
@@ -138,6 +139,8 @@ The classes are the queue's own: a verdict on the **change** (a fail), or the pl
 | the label on verification traffic is lost | fail, on traffic that was the pipeline's own | **set aside**, for a change as clean as the one that landed before it | T62 |
 | something throws mid-rollout; the run is told to stop; the rollout takes too long | infra, `unclassified`, `run-cancelled`, `rollout-timeout` | traffic back, nobody blamed, run ended recorded | T68 |
 | the run is told to stop while staging is running | infra, `run-cancelled` | nothing placed, no migration applied, no intent written; still queued | T95 |
+| the git remote cannot be reached when the rollout has to go back | infra, `remote-unreachable`, unrecorded | traffic back on the stable build, the candidate's migration out; the intent stands; the next run recovers, and the change is rolled out again | T97 |
+| a streak of ejections on evidence halts the queue (`evidence-streak`) | | that is all staging: no candidate was placed, and the traffic is where it was | T97 |
 | each call fails, before or after doing its work: placing, markers, probe, weight, promotion, the read after promotion | infra | production back on the stable slot, alone; the next run lands the change | T70 |
 | the slots cannot be read on the way back, or the way back cannot be carried out | infra, at `rollback` | **production in doubt, and the log says so**; the next run puts it back and lands the change | T63, T70 |
 | the same, and the next run is not asked for a rollout | | put back the quick way, its migration taken out; not deployed whole over | T71 |
