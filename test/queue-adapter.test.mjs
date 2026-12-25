@@ -172,3 +172,11 @@ test('a report that is there and is not JSON says nothing, and does not end the 
   const said = await forge.validate({ ref: 'refs/heads/queue/group-abababababab' });
   assert.deepEqual([said.ok, said.class, said.what], [false, 'infra', 'runner-lost']);
 });
+
+test('a refusal to read the group ref (403) is an answer, and not the answer "it is gone"', async () => {
+  const { lab, forge, stub } = await estate();
+  lab.change('queue/group-cdcdcdcdcdcd', file('s'));
+  stub.inject(/git\/ref\/heads\/queue\/group-cdcdcdcdcdcd/, { status: 403 });
+  const error = await failure(() => forge.validate({ ref: 'refs/heads/queue/group-cdcdcdcdcdcd' }));
+  assert.ok(error && !isInfra(error) && /HTTP 403/.test(error.message), `a permission that was taken away must show as GitHub's words, not as a group ref that moved: ${error}`);
+});
