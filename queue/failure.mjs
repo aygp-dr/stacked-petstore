@@ -36,7 +36,8 @@ export const VERDICT = Object.freeze({ pass: 'pass', fail: 'fail', unknown: 'unk
 
 export function verdictOf(answer) {
   if (!answer || typeof answer !== 'object') return VERDICT.unknown;
-  if (answer.verdict !== undefined) return VERDICT[answer.verdict] || VERDICT.unknown;
+  // Object.hasOwn: `constructor`, `toString` and the like are on every object, and are none of the three.
+  if (answer.verdict !== undefined) return Object.hasOwn(VERDICT, answer.verdict) ? VERDICT[answer.verdict] : VERDICT.unknown;
   if (answer.unknown) return VERDICT.unknown;
   if (answer.ok === true) return VERDICT.pass;
   if (answer.ok === false && answer.class === CLASS.change) return VERDICT.fail;
@@ -57,6 +58,7 @@ export const INFRA = Object.freeze({
   // suspect: a run existed on the group's own commit and gave no verdict, so what the group holds could
   // be what ended it. Only such a failure starts the attribution of section 13 (a control, then halves).
   'runner-lost': { again: true, suspect: true, what: 'a run ended before a gate gave a verdict' },
+  'remote-unreachable': { again: false, what: 'the git remote could not be reached, so nothing could be read from it or recorded on it' },
   'production-busy': { again: false, what: 'a production run this run did not start is queued or going' },
   'rule-unavailable': { again: false, what: 'the risk rule could not be run, so nobody can say who has approved' },
   'deploy-incomplete': { again: false, what: 'a deploy ended before its verification gave a verdict' },

@@ -158,7 +158,6 @@ export class GitHubForge {
   }
 
   // The risk rule, run from this checkout, which is main: how many people must approve
-  // this head, and have they. Exit 0 yes, 1 no, anything else "cannot tell", which refuses.
   async risk(number, { raise = 0 } = {}) { return readRisk(this.t.risk(number, raise, this.repo)); }
 
   // Taking a label off answers 404 when the label was not on: that is the state asked for. Any other
@@ -195,7 +194,7 @@ export class GitHubForge {
     const runOf = (id) => {
       // A run that is not there (404) vouches for nothing. A read that failed is not that: it is the platform,
       // and the queue's own status must not be called foreign because GitHub did not answer.
-      if (id && !runs.has(id)) { try { runs.set(id, this.get(`actions/runs/${id}`)); } catch (error) { if (isInfra(error)) throw error; runs.set(id, null); } }
+      if (id && !runs.has(id)) { try { runs.set(id, this.get(`actions/runs/${id}`)); } catch (error) { if (isInfra(error) || !/HTTP 404/.test(error.message)) throw error; runs.set(id, null); } }
       return id ? runs.get(id) : null;
     };
     return this.pages(`commits/${sha}/statuses?per_page=100`).filter((status) => status.context === context)
@@ -257,7 +256,12 @@ export class GitHubForge {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${name}-`));
       try {
         const got = this.gh(['run', 'download', String(run), '--repo', this.repo, '-n', name, '-D', dir], { ok: [0, 1, 124], seconds: 300 });
-        if (got.status === 0) return fs.existsSync(path.join(dir, file)) ? JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')) : null;
+        if (got.status === 0) {
+          if (!fs.existsSync(path.join(dir, file))) return null;
+          // A report that is there and is not JSON (an empty file, when the step that writes it failed) says
+          // nothing. It is handed on as that, and read as a run with no verdict: it must not end the driver.
+          try { return JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8')); } catch { return { unreadable: true }; }
+        }
         if (/no artifact matches|no valid artifacts found|HTTP 404/i.test(got.err)) return null;
         if (tries === 3) throw new InfraError('forge-unavailable', `the ${name} report of run ${run} could not be downloaded in ${tries} tries: ${got.err.split('\n')[0] || 'no words'}`);
       } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -290,7 +294,7 @@ export class GitHubForge {
     // Where the group ref is now. Gone (404) is an answer, and the attestation says what it means. A read
     // that failed is the platform: it must not come out as "the group ref has moved or is gone".
     let groupHead = null;
-    try { groupHead = this.get(`git/ref/heads/${branch}`).object.sha; } catch (error) { if (isInfra(error)) throw error; groupHead = null; }
+    try { groupHead = this.get(`git/ref/heads/${branch}`).object.sha; } catch (error) { if (isInfra(error) || !/HTTP 404/.test(error.message)) throw error; groupHead = null; }
     const unattested = attest({ run: run.record, checkRuns, sha: run.head, attempt: run.attempt, groupRefs: { [branch]: groupHead }, lane });
     return { ok: true, run: run.id, attempt: run.attempt, digest: verdict.digest, sha: agrees ? run.head : `${run.head} (the run) and ${verdict.sha} (its report)`, tree, unattested };
   }

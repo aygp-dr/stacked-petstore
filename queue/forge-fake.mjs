@@ -191,6 +191,8 @@ export class FakeForge {
   //   comment  `applied: true`    the comment is posted and the answer is HTTP 502
   //   validate dispatch-refused   the workflow cannot be started      run-not-started  it starts; no run appears
   //            runner-lost        the run ends with no verdict         run-timeout      the run never finishes
+  //            report-unreadable  the gate ran and the report it uploaded is an empty file
+  //            `when` is also told what the run is of: (forge, { control, prs })
   //   deploy   dispatch-refused, run-not-started, run-timeout: as above, and production is not touched
   //            deploy-incomplete  the run ends before verifying; `served: true` if the commit was on
   //                               production by then, else it stopped in the build job
@@ -210,8 +212,8 @@ export class FakeForge {
   }
 
   // The planted failure for this call of `op`, if one is due.
-  due(op, match = () => true) {
-    const fault = this.infra.find((each) => each.op === op && each.times > 0 && match(each) && (!each.when || each.when(this)));
+  due(op, match = () => true, about = {}) {
+    const fault = this.infra.find((each) => each.op === op && each.times > 0 && match(each) && (!each.when || each.when(this, about)));
     if (!fault) return null;
     if (fault.after > 0) { fault.after--; return null; }
     fault.times--;
@@ -372,7 +374,7 @@ export class FakeForge {
     const members = prs || (sha ? this.membersOf(sha, lane) : []);
     // The base alone, with no change on it: a control (docs/queue-model.md, section 13).
     const control = Boolean(sha) && sha === readRef(this.origin, lane.refs.branch) && !members.length;
-    const lost = this.due('validate');
+    const lost = this.due('validate', undefined, { control, prs: members });
     const call = { sha, prs: [...members], ref, lane: lane.name, ...(control ? { control: true } : {}) };
     // For a test that changes the estate while staging runs, whichever way in the driver came by.
     this.hooks.onRawStaging?.(call);
@@ -393,6 +395,14 @@ export class FakeForge {
     if (lost && lost.what === 'run-timeout') { record.status = 'in_progress'; record.conclusion = null; this.calls.validate.push({ ...call, run: id, ok: false, infra: lost.what }); return run; }
     const files = this.files(sha);
     const dies = files.some((name) => name.startsWith('plant/dies-') && !name.startsWith('plant/dies-with-')) || files.filter((name) => name.startsWith('plant/dies-with-')).length > 1;
+    if (lost && lost.what === 'report-unreadable') {
+      // queue/verdict.mjs failed after the gate, under `set +e`, and what was uploaded is an empty file.
+      record.conclusion = 'failure';
+      run.jobs = [{ name: 'exec / gate', status: 'completed', conclusion: 'failure', steps: [{ name: 'Run ./.github/actions/validate-group', conclusion: 'failure' }] }, { name: S.selftestJob, status: 'completed', conclusion: 'success', steps: [] }];
+      run.artifacts.verdict = '';
+      this.calls.validate.push({ ...call, run: id, ok: false, infra: lost.what });
+      return run;
+    }
     if (lost || dies) {
       // The runner was lost, or the change ended it: no step concluded, no report was uploaded. (A shape
       // written from the documented fields; a lost runner has not been seen here.)
@@ -443,7 +453,9 @@ export class FakeForge {
     if (run.hidden) throw new InfraError('run-not-started', `the staging workflow was started on ${ref} and no run appeared; it may still appear`, { where: 'staging' });
     const record = run.record.status === 'completed' ? run.record : { ...run.record, conclusion: 'timed-out' };
     if (run.record.status !== 'completed') Object.assign(run.record, { status: 'completed', conclusion: 'cancelled' });   // the real adapter cancels a run it gave up on
-    const said = classifyStaging({ run: record, jobs: run.jobs, verdict: run.artifacts.verdict || null, names: VERDICTS.staging });
+    // A report that is not JSON is read as the real adapter reads it: as a report that says nothing.
+    const report = typeof run.artifacts.verdict === 'string' ? { unreadable: true } : run.artifacts.verdict || null;
+    const said = classifyStaging({ run: record, jobs: run.jobs, verdict: report, names: VERDICTS.staging });
     if (!said.ok) return said;
     const { digest, tree } = run.artifacts.verdict;
     // GitHub's record names the branch a run was on, and a group ref of another lane is not this lane's.
@@ -556,13 +568,32 @@ export class FakeForge {
 
   // A run that was started and never seen is let happen now: it appears, and does what it was asked to do to
   // the estate as it is by now. `going: true` leaves it in progress instead, for a door to find.
-  appear({ going = false } = {}) {
+  // `queued: true`: it appears and has done nothing yet: production is untouched until proceed() lets it go on.
+  appear({ going = false, queued = false } = {}) {
     const late = this.late.splice(0);
     for (const asked of late) {
+      if (queued) {
+        const id = `deploy-${++this.runs}`;
+        const file = asked.lane.name === 'main' ? WORKFLOWS.production : WORKFLOWS.labProduction;
+        this.records.set(id, { production: true, waiting: asked, jobs: [], artifacts: {}, hidden: false, record: { id, path: `.github/workflows/${file}`, event: 'workflow_dispatch', head_sha: asked.sha, run_attempt: 1, status: 'queued', conclusion: null, display_title: `deploy ${asked.mode} ${asked.sha} ${asked.nonce}` } });
+        continue;
+      }
       const made = this.rawProduction(asked);
       if (going) Object.assign(made.record, { status: 'in_progress', conclusion: null });
     }
     return late.length;
+  }
+
+  // The runs that appeared queued go on now: each does what it was asked to do, to the estate as it is by now.
+  proceed() {
+    let went = 0;
+    for (const [id, run] of [...this.records]) {
+      if (!run.waiting) continue;
+      this.records.delete(id);
+      this.rawProduction(run.waiting);
+      went++;
+    }
+    return went;
   }
 
   // The production runs of a lane that are queued or going, as the list of runs has them.

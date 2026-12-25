@@ -172,7 +172,9 @@ jobs:
         # rollback that was started, lost, and appears late would put production back on a tag that has since moved.
         if: inputs.mode == 'rollback'
         run: |
+          # Read without a token (this job has none for the repository): a read that fails is said as that.
           at=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/tags/production | cut -f1)
+          [ -n "$at" ] || { echo "::error::the production tag could not be read, so this rollback does not deploy"; exit 1; }
           [ "$at" = "$SHA" ] || { echo "::error::rollback deploys the production tag ($at), not $SHA: the tag moved while this run waited"; exit 1; }
       - id: pages
         uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

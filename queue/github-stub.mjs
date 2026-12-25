@@ -91,8 +91,9 @@ export class GitHubStub {
       const run = world.records.get(args[2]);
       const name = args[args.indexOf('-n') + 1];
       const dir = args[args.indexOf('-D') + 1];
-      if (!run?.artifacts[name]) throw new Http(404, 'no artifact matches any of the names or patterns provided');
-      fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(run.artifacts[name]));
+      if (!run || run.artifacts[name] === undefined) throw new Http(404, 'no artifact matches any of the names or patterns provided');
+      // A report is a file: an empty one, or one that is not JSON, is written as it is.
+      fs.writeFileSync(path.join(dir, `${name}.json`), typeof run.artifacts[name] === 'string' ? run.artifacts[name] : JSON.stringify(run.artifacts[name]));
       return '';
     }
     if (args[0] !== 'api') throw new Error(`github stub: no answer for gh ${args.join(' ')}`);

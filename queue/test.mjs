@@ -1340,7 +1340,8 @@ test('T47', 'the forge fails while a pull request is being told it is out, or in
   t.equal('1: the run ends for the platform', [result.state, result.reason], ['infra', 'forge-unavailable']);
   const owed = lab.records().at(-2);
   t.equal('1: it is out of the queue, untold, and the log says so with the words it is owed', [lab.labels(1), told(lab, 1), lab.kinds().slice(-2), Boolean(owed.untold), owed.comment.includes('`gate` is not green')], [[LABEL.ejected], 0, ['ejected:checks', 'infra'], true, true]);
-  t.check('1: the run says a pull request left the queue and could not be told', lab.lines.some((line) => /INFRA/.test(line) && /could not be told/.test(line)) && !lab.lines.some((line) => /Nothing was ejected/.test(line)), lab.lines.filter((line) => /INFRA/.test(line)).join(' | '));
+  const last = lab.lines.filter((line) => /INFRA/.test(line)).at(-1) || '';
+  t.check('1: the run\'s last line says a pull request left the queue and could not be told, and does not also say that none was ejected', /1 pull request\(s\) left the queue or landed and could not be told/.test(last) && !/No change was ejected|Nothing was ejected/.test(last), last);
   lab.forge.infra = [];
   await lab.drive();
   t.equal('1: the next run tells it, and the log says it has, and that the row of platform failures is over', [lab.labels(1), told(lab, 1), lab.kinds().slice(-2), lab.records().at(-2).of], [[LABEL.ejected], 1, ['told', 'infra-end'], owed.seq]);
@@ -1526,12 +1527,14 @@ test('T55', 'a production run that was started and never seen appears late: whil
   lab.forge.plant('deploy', { what: 'run-not-started', mode: 'group', later: true });
   let result = await lab.drive({ env });
   t.equal('1: the run ends for the platform; production was put back on the tag', [result.state, result.reason, lab.forge.production.serving], ['infra', 'run-not-started', before]);
-  t.equal('1: the late run appears, and is going', lab.forge.appear({ going: true }), 1);
+  // It appears queued: it exists, and has not touched production. Nothing is wrong with what production serves,
+  // so only the question "is a production run queued or going" can keep the door shut.
+  t.equal('1: the late run appears, queued, and production is as the queue left it', [lab.forge.appear({ queued: true }), lab.forge.production.serving, lab.tag()], [1, before, before]);
   const validated = lab.validations().length;
   result = await lab.drive({ env });
-  t.equal('1: while it is going, nothing is admitted', [result.state, result.reason, lab.validations().length, untouched(lab, 1)], ['infra', 'production-busy', validated, QUEUED]);
-  // It finishes: it has put the group on production, which the tag does not name. That is drift, and a halt.
-  for (const run of lab.forge.records.values()) if (run.record.status !== 'completed') Object.assign(run.record, { status: 'completed', conclusion: 'success' });
+  t.equal('1: while it is queued, nothing is admitted', [result.state, result.reason, lab.validations().length, untouched(lab, 1), lab.main()], ['infra', 'production-busy', validated, QUEUED, before]);
+  // It goes on and finishes: it has put the group on production, which the tag does not name. That is drift, and a halt.
+  t.equal('1: the queued run goes on', lab.forge.proceed(), 1);
   result = await lab.drive({ env });
   t.equal('1: when it has finished, production is not what the queue left: halted', [result.state, result.reason, untouched(lab, 1)], ['halted', 'production-drift', QUEUED]);
   invariants(t, lab, { halted: 'production-drift', servingUnknown: true });
@@ -1547,6 +1550,110 @@ test('T55', 'a production run that was started and never seen appears late: whil
   t.equal('2: the old rollback appears now, for a tag that has moved', lab.forge.appear(), 1);
   const late = lab.forge.calls.deploy.at(-1);
   t.equal('2: it is refused by the tag, and production still serves main', [late.mode, late.ok, late.why, lab.forge.production.serving], ['rollback', false, 'not the production tag', lab.main()]);
+  invariants(t, lab);
+});
+
+test('T76', 'a platform fault that loses every run with a change on it and spares the base alone: every change meets the evidence, so after EVIDENCE_LIMIT ejections in a row with no landing between them the queue stops ejecting, halts for the platform, and tells those it ejected that they may be clean', async (t, lab) => {
+  for (const n of [1, 2, 3, 4, 5]) lab.pr(`feat: clean ${n}`, file(`c${n}`));
+  lab.forge.plant('validate', { what: 'runner-lost', when: (forge, about) => !about.control });
+  const before = lab.main();
+  let result = await lab.drive();
+  t.equal('the queue halts, for a reason of its own', [result.state, result.reason], ['halted', 'evidence-streak']);
+  t.equal('two changes were ejected on evidence, and at the bound no more', [lab.kinds().filter((kind) => kind === 'ejected:ends-runner').length, [1, 2, 3, 4, 5].map((n) => lab.labels(n))], [2, [[LABEL.ejected], [LABEL.ejected], ['queue'], ['queue'], ['queue']]]);
+  t.check('each of the two is told it may be clean, and how to queue it again', [1, 2].every((n) => /may be clean/.test(lab.comments(n)) && /add `queue` again/.test(lab.comments(n))), lab.comments(1).slice(-400));
+  t.equal('told twice each: that it is out, then that it may have been the platform', [1, 2].map((n) => told(lab, n)), [2, 2]);
+  t.equal('the other three are where they were', [3, 4, 5].map((n) => untouched(lab, n)), [QUEUED, QUEUED, QUEUED]);
+  const halt = lab.records().at(-1);
+  t.check('the halt counts the streak, takes it for the platform, and names who was ejected by it', /2 changes in a row/.test(halt.detail) && /#1, #2/.test(halt.detail) && /the platform/.test(halt.detail), halt.detail);
+  t.equal('nothing landed and production was never touched', [lab.main(), lab.deploys()], [before, []]);
+  invariants(t, lab, { halted: 'evidence-streak' });
+  // The platform is mended; a person clears; the two are queued again as they were told; all five land.
+  lab.forge.infra = [];
+  await lab.driver().clear('runs with a change on them get through again', 'owner');
+  for (const n of [1, 2]) lab.forge.relabel(n);
+  result = await lab.drive();
+  result = await lab.drive();
+  t.equal('all five land', [result.state, [1, 2, 3, 4, 5].map((n) => lab.forge.state(n))], ['idle', [1, 2, 3, 4, 5].map(() => 'merged')]);
+  invariants(t, lab);
+});
+
+test('T77', 'a staging report that is not JSON (an empty file) is a report that says nothing: the run is treated as any run with no report, and the driver does not die', async (t, lab) => {
+  lab.pr('feat: one', file('one'));
+  lab.forge.plant('validate', { what: 'report-unreadable' });
+  let died = '';
+  const result = await lab.drive().catch((error) => { died = error.message.split('\n')[0]; return { state: 'dead' }; });
+  t.equal('the driver did not die on the report', died, '');
+  t.equal('a control, then the same change again, which lands', [result.state, lab.validations(), lab.forge.state(1)], ['idle', ['1', 'control', '1'], 'merged']);
+  t.equal('the log has the platform\'s note, and no ejection', lab.kinds(), ['clear', 'infra', 'control', 'intent', 'landed']);
+  invariants(t, lab);
+});
+
+test('T78', 'the rollback cannot be started, run after run, until the queue halts: the halt does not settle the intent, says production is in doubt and that no run will put it back, and what it tells the operator to do gets the lane out', async (t, lab) => {
+  const env = { INFRA_LIMIT: '2' };
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  lab.forge.plant('deploy', { what: 'deploy-incomplete', mode: 'group', served: true });
+  lab.forge.plant('deploy', { what: 'dispatch-refused', mode: 'rollback', times: 99 });
+  let result = await lab.drive({ env });
+  t.equal('run 1 ends for the platform, at the rollback', [result.state, lab.records().at(-1).where], ['infra', 'rollback']);
+  result = await lab.drive({ env });
+  t.equal('run 2 cannot put production back either, and the queue halts', [result.state, result.reason], ['halted', 'infra']);
+  const halt = lab.records().at(-1);
+  t.check('a halt resolves nothing: the intent is still the one with no outcome', unsettled(lab.records())?.kind === 'intent');
+  t.check('the halt says production is in doubt and that no run will put it back', /in doubt/i.test(halt.detail) && /no run will put it back/.test(halt.detail) && !/until the next run puts it back/.test(halt.detail), halt.detail);
+  t.check('and names the two steps that get out: deploy the branch by hand, then clear', /mode=sync/.test(halt.detail) && /action=clear/.test(halt.detail), halt.detail);
+  lab.lines.length = 0;
+  await lab.driver({ env }).status();
+  t.check('status says the same: in doubt, halted, and how to get out', lab.lines.some((line) => /^in doubt\s+YES/.test(line) && /halted/.test(line) && /mode=sync/.test(line)) && !lab.lines.some((line) => /^in doubt\s+no/.test(line)), lab.lines.filter((line) => /^in doubt/.test(line)).join(' | '));
+  t.equal('production serves the group; main and the tag did not move', [lab.forge.production.serving !== before, lab.main(), lab.tag()], [true, before, before]);
+  invariants(t, lab, { halted: 'infra', servingUnknown: true });
+  // What the halt says to do, done as it says.
+  lab.forge.infra = [];
+  const synced = await lab.forge.deploy({ sha: lab.main(), mode: 'sync', lane: LANE });
+  t.equal('the branch is deployed by hand', [synced.ok, lab.forge.production.serving], [true, before]);
+  await lab.driver({ env }).clear('main deployed by hand after the halt', 'owner');
+  t.check('the clear settles the intent', unsettled(lab.records()) === null);
+  result = await lab.drive({ env });
+  t.equal('the lane is out: the change lands', [result.state, lab.forge.state(1)], ['idle', 'merged']);
+  invariants(t, lab);
+});
+
+test('T79', 'the git remote cannot be reached at all when the landing is pushed, for a fetch or for a push: the driver does not die, and does not roll back what it cannot read; production is in doubt, the intent stands, and the next run finishes it', async (t, lab) => {
+  lab.dates = { QUEUE_NETWORK_PAUSE_MS: '1' };
+  lab.pr('feat: one', file('one'));
+  const before = lab.main();
+  const url = lab.sh(lab.driverDir, ['remote', 'get-url', 'origin']);
+  let died = '';
+  // Nothing listens on port 1: every fetch and every push from here on is refused a connection, by the real git.
+  const down = { beforeLand: () => { lab.sh(lab.driverDir, ['remote', 'set-url', 'origin', 'http://127.0.0.1:1/o/r.git']); } };
+  let result = await lab.drive({ hooks: down }).catch((error) => { died = error.message.split('\n')[0]; return { state: 'dead' }; });
+  lab.sh(lab.driverDir, ['remote', 'set-url', 'origin', url]);
+  t.equal('the driver did not die: the run ends for the platform', [died, result.state, result.reason], ['', 'infra', 'remote-unreachable']);
+  t.equal('nothing was rolled back on a guess: production serves the group, and main and the tag are where they were', [lab.deploys(), lab.forge.production.serving !== before, lab.main(), lab.tag()], [['group:ok'], true, before, before]);
+  t.check('nothing could be written, and the intent, written before the deploy, stands', lab.kinds().at(-1) === 'intent' && unsettled(lab.records())?.kind === 'intent', lab.kinds().join(' '));
+  t.check('the run says it could record nothing', lab.lines.some((line) => /could not be recorded/.test(line)), lab.lines.slice(-2).join(' | '));
+  result = await lab.drive();
+  t.equal('the next run recovers, and the change lands', [result.state, lab.forge.state(1), lab.forge.production.serving === lab.main()], ['idle', 'merged', true]);
+  invariants(t, lab);
+});
+
+test('T80', 'the control itself cannot be started, once: it is asked again, like any other run. A control that cannot be started at all ends the run for the platform; only a control that ran and gave no report halts', async (t, lab) => {
+  for (const n of [1, 2]) lab.pr(`feat: clean ${n}`, file(`c${n}`));
+  lab.forge.plant('validate', { what: 'runner-lost' });
+  lab.forge.plant('validate', { what: 'dispatch-refused' });
+  const seen = (from) => lab.forge.calls.validate.slice(from).map((call) => call.infra || (call.control ? 'control' : call.prs.join('+')));
+  let result = await lab.drive();
+  t.equal('the group loses a run; the control\'s start is refused, asked again, and passes; the group lands', [result.state, seen(0), [1, 2].map((n) => lab.forge.state(n))], ['idle', ['runner-lost', 'dispatch-refused', 'control', '1+2'], ['merged', 'merged']]);
+  t.equal('one refused start halted nothing', lab.ref(REFS.halt), null);
+  invariants(t, lab);
+  lab.pr('feat: clean 3', file('c3'));
+  lab.forge.plant('validate', { what: 'runner-lost' });
+  lab.forge.plant('validate', { what: 'dispatch-refused', times: 99 });
+  const from = lab.forge.calls.validate.length;
+  result = await lab.drive();
+  t.equal('a control that cannot be started ends the run for the platform, and halts nothing', [result.state, result.reason, lab.ref(REFS.halt), untouched(lab, 3)], ['infra', 'dispatch-refused', null, QUEUED]);
+  t.equal('it was asked once and INFRA_RETRIES times more', seen(from), ['runner-lost', 'dispatch-refused', 'dispatch-refused']);
+  t.check('no control is on record as having run', !lab.records().slice(-3).some((r) => r.kind === 'control'));
   invariants(t, lab);
 });
 
@@ -1677,6 +1784,16 @@ const SCRIPTS = {
   'forge-unavailable: a rate limit, which is a 403 and not an answer': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('checks', { status: 403, times: 2 }); lab.forge.plant('queued', { status: 403, times: 1 }); return lab.drive(); },
   'run-not-started: the start is not answered, with words that carry no status': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'dispatch-refused', status: 0 }); return lab.drive(); },
   'production-busy: a production run nobody saw start appears, and is going when the door is asked': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('deploy', { what: 'run-not-started', mode: 'group', later: true }); await lab.drive(); lab.forge.appear({ going: true }); return lab.drive(); },
+  'remote-unreachable: the git remote cannot be reached when the landing is pushed': async (lab) => {
+    lab.dates = { QUEUE_NETWORK_PAUSE_MS: '1' };
+    lab.pr('feat: one', file('one'));
+    const url = lab.sh(lab.driverDir, ['remote', 'get-url', 'origin']);
+    const result = await lab.drive({ hooks: { beforeLand: () => { lab.sh(lab.driverDir, ['remote', 'set-url', 'origin', 'http://127.0.0.1:1/o/r.git']); } } });
+    lab.sh(lab.driverDir, ['remote', 'set-url', 'origin', url]);
+    return result;
+  },
+  'runner-lost: a report that is an empty file': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('validate', { what: 'report-unreadable' }); return lab.drive(); },
+  'runner-lost: every run with a change on it, never the base alone': async (lab) => { for (const n of [1, 2, 3]) lab.pr(`feat: clean ${n}`, file(`c${n}`)); lab.forge.plant('validate', { what: 'runner-lost', when: (forge, about) => !about.control }); return lab.drive(); },
   'rule-unavailable: the risk rule cannot be run once a change is in a group': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('risk', { when: (forge) => forge.calls.validate.length > 0 }); return lab.drive(); },
   'rule-unavailable: the risk rule cannot be run at the door': async (lab) => { lab.pr('feat: one', file('one')); lab.forge.plant('risk', { times: 99 }); return lab.drive(); },
   'status-missing: a required check never reports': async (lab) => { const n = lab.pr('feat: one', file('one'), { checks: { gate: 'success' } }); lab.forge.prs.get(n).queuedAt = 1700000000000; return lab.drive({ clock: () => 1700000000000 + 121 * 60000 }); },
@@ -2480,7 +2597,7 @@ rolled('T91', 'no way round on `production-busy`: a candidate left in a slot hal
   t.equal('1: the candidate is still in its slot, taking no traffic: production answers as if nothing were there', [typeof production.candidate, production.weight, production.answer()], ['string', 0, before]);
   const placed = production.candidate;
   const halt = lastRecord(lab, 'halt').detail;
-  t.check('1: the halt names the candidate and prints the step that removes it, then the clear', [placed.slice(0, 7), `-f mode=sync -f sha=${before}`, '-f action=clear'].every((words) => halt.includes(words)), halt);
+  t.check('1: the halt names the candidate and prints the step that removes it, then the clear', [placed.slice(0, 7), 'a clear is refused while one is', `-f mode=sync -f sha=$(git rev-parse origin/${BRANCH})`, '-f action=clear'].every((words) => halt.includes(words)), halt);
   lab.forge.infra.length = 0;
   // 2. A clear on its own, as the halt once said.
   let refused = '';
@@ -2500,7 +2617,7 @@ rolled('T91', 'no way round on `production-busy`: a candidate left in a slot hal
   production.place(elsewhere, 'candidate-elsewhere');
   for (let run = 1; run <= 3; run++) result = await lab.drive({ env: ROLL });
   t.equal('4: halted at the default limit, with the change untouched', [result.state, result.reason, untouched(lab, 2), production.candidate], ['halted', 'infra', QUEUED, elsewhere]);
-  t.check('4: and the halt prints the same way out', [elsewhere.slice(0, 7), `-f mode=sync -f sha=${lab.main()}`, '-f action=clear'].every((words) => lastRecord(lab, 'halt').detail.includes(words)), lastRecord(lab, 'halt').detail);
+  t.check('4: and the halt prints the same way out', [elsewhere.slice(0, 7), 'a clear is refused while one is', `-f mode=sync -f sha=$(git rev-parse origin/${BRANCH})`, '-f action=clear'].every((words) => lastRecord(lab, 'halt').detail.includes(words)), lastRecord(lab, 'halt').detail);
   await lab.forge.deploy({ sha: lab.main(), mode: 'sync', lane: LANE });
   await lab.driver({ env: ROLL }).clear('that rollout is ended', 'owner');
   result = await lab.drive({ env: ROLL });
