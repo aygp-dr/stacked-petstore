@@ -20,6 +20,8 @@ const NOT_FAIL = [undefined, null, 'no', 0, {}, { ok: true }, { ok: false }, { o
 
 test('nothing but an explicit fail reads as fail', () => {
   for (const answer of NOT_FAIL) assert.equal(blames(answer), false, JSON.stringify(answer));
+  // A word that every object answers to is none of the three: it is unknown, not "something else".
+  for (const word of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'valueOf']) assert.equal(verdictOf({ verdict: word }), VERDICT.unknown, word);
   assert.equal(verdictOf({ ok: true }), VERDICT.pass);
   assert.equal(verdictOf(pass()), VERDICT.pass);
   for (const answer of [{ ok: false, class: 'change' }, fail(), fail({ failed: ['gate'] })]) assert.equal(verdictOf(answer), VERDICT.fail, JSON.stringify(answer));

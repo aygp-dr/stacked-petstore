@@ -164,3 +164,11 @@ test('words with no status in them are the platform, for a comment and for a rea
   stub.inject(/pulls\/\d+$/, { status: 403, words: 'API rate limit exceeded for installation ID 1.', times: 2 });
   assert.equal((await forge.pr(n)).state, 'open', 'a rate limit is asked through, not thrown as an answer');
 });
+
+test('a report that is there and is not JSON says nothing, and does not end the driver', async () => {
+  const { lab, forge } = await estate();
+  lab.change('queue/group-abababababab', file('t'));
+  lab.forge.plant('validate', { what: 'report-unreadable' });
+  const said = await forge.validate({ ref: 'refs/heads/queue/group-abababababab' });
+  assert.deepEqual([said.ok, said.class, said.what], [false, 'infra', 'runner-lost']);
+});

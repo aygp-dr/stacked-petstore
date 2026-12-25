@@ -80,6 +80,7 @@ jobs:
           BREAKER_THRESHOLD: ${{ vars.BREAKER_THRESHOLD }}
           INFRA_RETRIES: ${{ vars.INFRA_RETRIES }}
           INFRA_LIMIT: ${{ vars.INFRA_LIMIT }}
+          EVIDENCE_LIMIT: ${{ vars.EVIDENCE_LIMIT }}
           ASK_RETRIES: ${{ vars.ASK_RETRIES }}
           PENDING_MINUTES: ${{ vars.PENDING_MINUTES }}
           REQUIRED_CHECKS: ${{ vars.REQUIRED_CHECKS }}
