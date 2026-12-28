@@ -305,3 +305,33 @@ test('whatever is thrown inside it, the analysis answers unknown: an error, a st
     assert.equal(typeof answer.why, 'string');
   }
 });
+
+test('a step is judged on what is new since the last look: counts that have not grown, on either slot, are unknown and never a pass', () => {
+  const data = { candidate: slot(1000, 20, 98, 10), stable };
+  assert.equal(verdictOf(analyse(data, cfg, '', {})), VERDICT.pass);
+  assert.equal(verdictOf(analyse(data, cfg, '', { before: { candidate: 900, stable: 8100 } })), VERDICT.pass);
+  for (const before of [{ candidate: 1000, stable: 8100 }, { candidate: 900, stable: 9000 }, { candidate: 1000, stable: 9000 }, { candidate: 2000, stable: 9000 }]) {
+    const answer = analyse(data, cfg, '', { before });
+    assert.deepEqual([verdictOf(answer), answer.reason, blames(answer)], [VERDICT.unknown, 'no-new-data', false], JSON.stringify(before));
+    assert.match(describe(answer), /have not grown since the last look/);
+    assert.equal(decide(answer, { extended: 0, limit: 2 }), ACTION.wait);
+    assert.equal(decide(answer, { extended: 2, limit: 2 }), ACTION.stop);
+  }
+  // A candidate that would fail is not failed on old counts either: nothing new was said about it.
+  const worse = analyse({ candidate: slot(1000, 200, 98, 10), stable }, cfg, '', { before: { candidate: 1000, stable: 9000 } });
+  assert.deepEqual([verdictOf(worse), worse.reason], [VERDICT.unknown, 'no-new-data']);
+  assert.equal(verdictOf(analyse(data, cfg, 'rollout-judge-stale', { before: { candidate: 1000, stable: 9000 } })), VERDICT.pass);
+});
+
+test('verification was sent and none of it is counted apart: unknown, whatever the rates say, and never a verdict', () => {
+  const dull = { candidate: slot(1300, 26, 90, 0), stable };
+  assert.deepEqual([verdictOf(analyse(dull, cfg)), analyse(dull, cfg).metric], [VERDICT.fail, 'business']);
+  const answer = analyse(dull, cfg, '', { probed: true });
+  assert.deepEqual([verdictOf(answer), answer.reason, blames(answer)], [VERDICT.unknown, 'probes-uncounted', false]);
+  assert.match(describe(answer), /the label was lost/);
+  // No count of labelled traffic at all is the same: the provider does not report it apart.
+  const bare = { candidate: { visits: 1000, errors: 20, adoptions: 98 }, stable };
+  assert.equal(analyse(bare, cfg, '', { probed: true }).reason, 'probes-uncounted');
+  assert.equal(verdictOf(analyse({ candidate: slot(1000, 20, 98, 10), stable }, cfg, '', { probed: true })), VERDICT.pass);
+  assert.equal(verdictOf(analyse(dull, cfg, 'rollout-trust-unlabelled', { probed: true })), VERDICT.fail);
+});

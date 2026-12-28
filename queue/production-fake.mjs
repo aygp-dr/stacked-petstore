@@ -104,7 +104,10 @@ export class Production {
 
   // What anyone outside can be told about the slots. `schema` says of each migration whether it has a down.
   slots() {
-    return { stable: this.serving, candidate: this.candidate, weight: this.weight, by: this.candidate ? this.placedBy : null, placed: [...this.placed], schema: this.schema.map((m) => ({ ...m, reversible: m.kind === 'expand' })) };
+    const slots = { stable: this.serving, candidate: this.candidate, weight: this.weight, by: this.candidate ? this.placedBy : null, placed: [...this.placed], schema: this.schema.map((m) => ({ ...m, reversible: m.kind === 'expand' })) };
+    // Rigged: an answer of a shape nobody foresaw, with no word about the schema at all.
+    if (this.rig.noSchema) delete slots.schema;
+    return slots;
   }
 
   // Bring the schema to what a build declares. Forward: apply what it declares and the schema lacks.
@@ -197,6 +200,9 @@ export class Production {
     }
     const bad = this.rig.corrupt;
     if (bad && out[bad.slot]) { if (bad.value === undefined) delete out[bad.slot][bad.field]; else out[bad.slot][bad.field] = bad.value; }
+    // Rigged: the provider goes on giving its first answer, whatever has happened since.
+    if (this.rig.frozen) { this.frozen ||= JSON.stringify(out); return JSON.parse(this.frozen); }
+    this.frozen = null;
     return out;
   }
 

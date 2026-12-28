@@ -168,14 +168,21 @@ const NOTHING = { visits: 0, errors: 0, adoptions: 0 };
 // absent; or null when the provider could not be read at all. Whatever it is handed, it answers.
 //
 // `planted` is for queue/selftest.mjs only: the mutations of this function that the cases must catch.
-export function analyse(data, cfg, planted = '') {
-  try { return judge(data, cfg, planted); } catch (error) {
+//
+// `look` is what the driver knows that the provider's answer does not say:
+//   before   each slot's visits at the last look of this rollout, or null at the first. An answer whose counts
+//            have not grown since then says nothing new, and is not judged again as if it did.
+//   probed   verification traffic was sent to the candidate inside the window. If the provider counts none of
+//            it apart, the label was lost: the probes are among the visitors or nowhere, and the rates are not
+//            to be believed.
+export function analyse(data, cfg, planted = '', look = {}) {
+  try { return judge(data, cfg, planted, look || {}); } catch (error) {
     // Nothing above should throw. If something does, that is one more way of not knowing.
     return unknown({ reason: 'malformed', why: `the analysis could not read the answer (${error instanceof Error ? error.message : String(error)})`, candidate: { ...NOTHING, error_rate: null, adoption_rate: null, synthetic_visits: 0 }, stable: { ...NOTHING, error_rate: null, adoption_rate: null } });
   }
 }
 
-function judge(data, cfg, planted) {
+function judge(data, cfg, planted, look) {
   const blank = { candidate: { ...NOTHING, error_rate: null, adoption_rate: null, synthetic_visits: 0 }, stable: { ...NOTHING, error_rate: null, adoption_rate: null } };
   // Planted: no answer is read as the worst answer about the change.
   const none = (fields, seen = blank) => (planted === 'rollout-fail-on-unknown' ? fail({ ...fields, metric: 'technical', ...seen }) : unknown({ ...fields, ...seen }));
@@ -206,6 +213,13 @@ function judge(data, cfg, planted) {
     if (planted === 'rollout-promote-on-no-data') return pass({ reason: 'no-data', ...seen });
     return none({ reason: 'no-data', slots: empty }, seen);
   }
+  // New since the last look, on both slots: both take visits at every weight a step may have. Planted: an
+  // answer that repeats the last one is judged as if it were about this step.
+  if (look.before && planted !== 'rollout-judge-stale' && (!(candidate.visits > look.before.candidate) || !(stable.visits > look.before.stable))) {
+    return none({ reason: 'no-new-data', before: { candidate: look.before.candidate, stable: look.before.stable } }, seen);
+  }
+  // Verification was sent and none of it is counted apart. Planted: the counts are believed all the same.
+  if (look.probed && planted !== 'rollout-trust-unlabelled' && !(seen.candidate.synthetic_visits > 0)) return none({ reason: 'probes-uncounted' }, seen);
   if (Math.min(candidate.visits, stable.visits) < cfg.minSample) return none({ reason: 'below-minimum', minimum: cfg.minSample }, seen);
   // The floor. A stable slot that is itself failing is no measure: against it a broken candidate looks
   // fine, and a fine one looks no better. Planted: the comparison is trusted whatever the stable slot does.
@@ -251,6 +265,8 @@ export function describe(analysis) {
     case 'stable-unhealthy': return `the stable slot is itself answering ${pct(stable.error_rate)} of its visits with an error (the ceiling is ${pct(analysis.ceiling)}), so there is nothing sound to compare the candidate's ${pct(candidate.error_rate)} with`;
     case 'no-data': return `no visits were recorded for ${(analysis.slots || []).join(' and ') || 'a slot'} in the window (${counts}); missing data is not a pass`;
     case 'below-minimum': return `too few visits to say (${counts}; each slot needs ${analysis.minimum})`;
+    case 'no-new-data': return `the provider's counts have not grown since the last look (${counts}; then candidate ${analysis.before?.candidate}, stable ${analysis.before?.stable}): no new telemetry is not a pass`;
+    case 'probes-uncounted': return `verification traffic was sent to the candidate and the provider counts none of it apart (${counts}): the label was lost on the way, so the probes are among the visitors or nowhere, and the rates are not to be believed`;
     case 'marginal': return `the candidate's error rate is ${pct(candidate.error_rate)} against ${pct(stable.error_rate)} for the stable slot over the same minutes (z ${z.errors}): more than chance would explain easily, less than a verdict`;
     case 'errors': return `the candidate's error rate is ${pct(candidate.error_rate)} against ${pct(stable.error_rate)} for the stable slot over the same minutes (z ${z.errors}; ${counts})`;
     case 'adoptions': return `adoption requests per visit are ${pct(candidate.adoption_rate)} on the candidate against ${pct(stable.adoption_rate)} on the stable slot over the same minutes (z ${z.adoptions}; ${counts}); its error rate is not worse`;
