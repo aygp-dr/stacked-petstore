@@ -7,6 +7,12 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { decide, TIERS } from '../lib/risk.mjs';
 
+// Exit: 0 enough people have approved; 1 not enough (with the line `risk: FAIL`); 2 the forge could not be asked,
+// or the arguments are wrong; 3 the rule itself died. Node's own exit for an uncaught exception is 1, which would
+// read as "not enough people": so nothing here is left to exit that way.
+for (const event of ['uncaughtException', 'unhandledRejection']) {
+  process.on(event, (error) => { console.error(`risk: could not be computed: ${error?.stack || error}`); process.exit(3); });
+}
 const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const config = JSON.parse(fs.readFileSync('risk.json', 'utf8'));

@@ -22,3 +22,17 @@ export const CHECKS = {
   ignored: ['queue / kick', 'policy / risk', 'policy / recheck'],
   gate: 'exec / gate',
 };
+
+// Whose failure is a verdict on the change (queue/failure.mjs). A staging run blames a group
+// through the gate's own report, or through the selftest step failing. A production run blames
+// it through one of its verification steps failing. A run that fails anywhere else has said
+// nothing about the change, and the queue ejects nothing for it. These are names in workflow
+// files, so queue/lint-workflows.mjs fails the build when a workflow no longer has them: a
+// renamed step would otherwise turn every real verdict into "the platform failed".
+export const VERDICTS = {
+  staging: { selftestJob: 'exec / selftest', selftestStep: 'every planted fault is caught by the stage that should catch it' },
+  // servedStep: the step that asks what production serves. It leaves a report (the artifact `served`), and
+  // the report, not the step's conclusion, says whether its failing is a verdict.
+  production: { verifyJob: 'production / verify', servedStep: 'the public URL serves this commit, from this run and attempt', verdictSteps: ['the public URL serves this commit, from this run and attempt', 'the commit\'s own smoke test', 'e2e against the public URL'], buildJob: 'production / build', deployJob: 'production / deploy' },
+  labProduction: { verifyJob: 'lab production / verify', servedStep: 'it serves this commit, from this run and attempt', verdictSteps: ['it serves this commit, from this run and attempt', 'the commit\'s own smoke test', 'e2e against the mock production'], buildJob: 'lab production / build', deployJob: 'lab production / deploy' },
+};
