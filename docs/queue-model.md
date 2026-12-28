@@ -450,7 +450,7 @@ After **every** staging run that gives no report, a control is run.
 
 The ejection's reason is `ends-runner`. Its record carries `by: evidence`, the two runs and the three controls around them, and the comment says in its first sentences that no gate gave a verdict. It is evidence, so it does **not** count toward the circuit breaker: if the evidence is ever wrong, it was the platform.
 
-**The bound on evidence.** The evidence shows that the base alone gets through staging and this change does not. A fault in the platform that loses every run with a change on it, and spares the bare base, shows exactly that for every change in the queue. So the evidence is believed `EVIDENCE_LIMIT` (2) times running. When that many changes have been ejected on it one after another, with nothing landing in between, and another change meets it, that change is **not** ejected: the queue halts (`evidence-streak`), says it takes this for the platform, and tells each change ejected in the streak, in a comment, that it may be clean and that it is to be given `queue` again when the halt is cleared, with nothing changed on its branch. A landing ends the streak (the platform took a change through), and so does a clear or a reset; nothing else does. What it costs: up to `EVIDENCE_LIMIT` clean changes taken out and told so afterwards, and the runs spent on them (below), before a person is asked. Two changes that really do end their runners, one after the other with nothing landing between them, are ejected as they should be, and a third halts the queue for a person who will find nothing wrong with the platform: that is the price of the bound, and it is the cheaper mistake (T76).
+**The bound on evidence.** The evidence shows that the base alone gets through staging and this change does not. A fault in the platform that loses every run with a change on it, and spares the bare base, shows exactly that for every change in the queue. So the evidence is believed `EVIDENCE_LIMIT` (2) times running. When that many changes have been ejected on it one after another, with nothing landing in between, and another change meets it, that change is **not** ejected: the queue halts (`evidence-streak`), says it takes this for the platform, and tells each change ejected in the streak, in a comment, that it may be clean and that it is to be given `queue` again when the halt is cleared, with nothing changed on its branch. A landing ends the streak (the platform took a change through), and so does a clear or a reset; nothing else does. What it costs, for a fault that hits every change: up to `EVIDENCE_LIMIT` clean changes taken out and told so afterwards, and the runs spent on them (below), before a person is asked. A fault that spares some changes costs more, and tells fewer (the defects that stand, below). Two changes that really do end their runners, one after the other with nothing landing between them, are ejected as they should be, and a third halts the queue for a person who will find nothing wrong with the platform: that is the price of the bound, and it is the cheaper mistake (T76).
 
 What it costs, in staging runs (each a run that ends early, or a control of the base, which is a full gate):
 
@@ -509,7 +509,7 @@ An ejection that fails part way is written down with the words it is owed, and t
 
 | | |
 |---|---|
-| it is not | a halt. Nothing a change does stops the queue: a verdict costs the change, and the queue goes on. What halts the queue is the estate not being what the queue left (section 2) and the platform (above) |
+| it is not | a halt. No verdict on a change stops the queue: a verdict costs the change, and the queue goes on. (One thing a change's author can do does halt it, through the bound on evidence: see the defects that stand, below.) What halts the queue is the estate not being what the queue left (section 2) and the platform (above) |
 | it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: **one for each change ejected** for a failed gate (`failed`) or a production verdict (`production`). Nothing else: not `ends-runner`, which is evidence and not a verdict. A production verdict is one, not two: until 2026-12-24 its rollback was counted as well as its ejection |
 | it trips | when that count is more than `BREAKER_THRESHOLD` (3: so the fourth such change); checked at each admission; written to the log once (`breaker-trip`) |
 | while tripped | the queue runs on, in groups of one, and the risk rule is asked with every change's tier raised by one |
@@ -552,7 +552,7 @@ Six recorded, ten synthetic, two inferred, and one shape, used by two rows, that
 
 ### Known limits
 
-Things the code does, or does not do, that a reader of the rest of this section might not expect. Each is deliberate or accepted, not an oversight; none lets `main` move to a commit production does not serve.
+Things the code does, or does not do, that a reader of the rest of this section might not expect. Each is deliberate or accepted; what is neither is under "Defects that stand", after this list. None lets `main` move to a commit production does not serve.
 
 - **After a rollback, no answer is read as done.** If production cannot be read once a rollback run has reported success, the rollback run's own verification is taken, and the record says `rolled-back`, which settles the intent. It is the one place where unknown is not kept as unknown (T41 asserts it). An answer that disagrees is a halt.
 - **The busy door is the door only.** The question "is a production run queued or going" is asked before a run admits anything and before it deploys a group. Recovery's rollback is started before any such question, `reset` never asks it, and in the lab lane the question is answered by the mock's own record of its runs.
@@ -563,6 +563,27 @@ Things the code does, or does not do, that a reader of the rest of this section 
 - **A head left out of a group for a check that is running again waits for the next run**, not the next group of the same run.
 - **An answered 401 or 403 on a read ends the driver** with GitHub's words, as any refusal does: it is an answer, and not one the driver knows what to do with.
 - **A halt for `evidence-streak` can be wrong the other way**: three changes in a row that really do end their runners halt the queue for a platform that is fine.
+
+### Defects that stand
+
+An independent read of `31bd44c` (2026-12-24) found these, each run unless marked read. They are not fixed here. None lets `main` move to a commit production does not serve, and none blames a change on an unknown.
+
+- **The streak counts ejections, not changes.** One pull request that really ends its runner, given `queue` again on the same head twice with nothing landing between, halts the lane as `evidence-streak` on its third run, and is told twice that it may be clean. So one author can halt the lane.
+- **A landing between ejections ends the streak, so a fault that spares some changes is not bounded by `EVIDENCE_LIMIT`.** Nine clean changes, with a fault that loses the runs carrying seven of them: six are ejected before the halt, and only the last two are told they may be clean.
+- **With the remote unreachable when a run starts, the driver dies** (exit 1, not 4), after printing that the failure could not be recorded. Nothing is touched. T79 removes the remote only after a sync has succeeded.
+- **At the landing push, a remote that fails in words on neither of git's lists ends the driver** with the group on production and the intent standing: a server that closes the connection ("Empty reply from server"), or answers 429. The next run recovers. For `gh`, anything unrecognised is the platform; for git it is still the other way round.
+- **The last resend of the landing push arrives, its answer is lost, and the remote cannot be read and then can:** the log ends `landed`, `rolled-back:landing-unanswered`, `halt:race`, with the change merged and never told. The fourth send of four only.
+- **A refused start of a workflow is retried only in the stand-in.** `gh` prints "not found on the default branch" with no status; the stand-in adds `HTTP 404`. The real words are read as a start that was not seen: waited for, not retried. That is safe, and it is not what T39, T40, T42, T78 and T80 exercise.
+- **A `queue: success` status stays on a group head that did not land**, except on the refused path.
+- Read: the streak's comments are posted before the halt is recorded, and without asking whether they were made already. "To get out: deploy main by hand" is printed for every `infra` halt, including one where production was never touched. An untold ejection whose head has moved gets a `told` record without being told.
+
+Cases that pass with the line they guard broken:
+
+- T78 asserts the absence of text nothing prints once the fix is in.
+- T76 holds half the bound: a landing that no longer ends the streak, or a clear that no longer ends it, passes. No case has an ejection, a landing, then more ejections.
+- T55 holds the door before admission only; the question before a deploy is held by no case.
+- A control that timed out, taken out: T80 and T37 pass.
+- Read: T47's negative half names text nothing prints; T49 records a dead driver and asserts nothing on it; T77 through the stand-in tests the stand-in's own conversion.
 
 ### What this does not do
 
