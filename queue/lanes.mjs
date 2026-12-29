@@ -32,6 +32,10 @@ export const LANES = Object.freeze({
     resetsTo: null,
     // The repository variable that names the role allowed to clear or reset, and its default.
     clearPermission: { variable: 'QUEUE_CLEAR_PERMISSION', fallback: 'admin' },
+    // Can its production hold two builds and split traffic between them? The public site is one
+    // static site: every visitor gets the same files, so there is nothing to weigh. It is deployed
+    // whole and verified, as it always was.
+    rollout: false,
   }),
   lab: lane({
     name: 'lab',
@@ -46,6 +50,9 @@ export const LANES = Object.freeze({
     runsFrom: ['main', 'lab'],
     resetsTo: 'main',
     clearPermission: { variable: 'QUEUE_LAB_CLEAR_PERMISSION', fallback: 'write' },
+    // Its production is a mock, so it can be given two slots and a weight: a rollout judged on
+    // telemetry (queue/rollout.mjs) may be asked for here, with ROLLOUT=telemetry.
+    rollout: true,
   }),
 });
 

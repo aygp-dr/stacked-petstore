@@ -42,7 +42,7 @@ export class Git {
     for (let attempt = 1; ; attempt++) {
       // A command that talks to the remote is given ten minutes; one that does not answer by then is killed.
       const result = spawnSync('git', args, { cwd: this.dir, env: this.env, input, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...(NETWORK.has(args[0]) ? { timeout: TALK_MS } : {}) });
-      if (result.error?.code === 'ETIMEDOUT') throw new Error(`git ${args[0]}: no answer from the remote in ${TALK_MS / 60000} minutes`);
+      if (result.error?.code === 'ETIMEDOUT') throw Object.assign(new Error(`git ${args[0]}: no answer from the remote in ${TALK_MS / 60000} minutes`), { remote: true });
       if (result.error) throw result.error;
       const again = result.status !== 0 && NETWORK.has(args[0]) && attempt < 4
         && (unreachable(result.stderr) || (args[0] !== 'push' && interrupted(result.stderr)));
@@ -51,7 +51,9 @@ export class Git {
         pause((Number(this.env.QUEUE_NETWORK_PAUSE_MS) || 5000) * attempt);
         continue;
       }
-      if (!ok.includes(result.status)) throw new Error(`git ${args.join(' ')}: exit ${result.status}\n${result.stderr}`);
+      // `remote`: the command that failed was talking to the remote. The driver reads that (fresh()): for such
+      // a command, a failure it does not know for an answer is the platform's, whatever its words.
+      if (!ok.includes(result.status)) throw Object.assign(new Error(`git ${args.join(' ')}: exit ${result.status}\n${result.stderr}`), NETWORK.has(args[0]) ? { remote: true } : {});
       return { status: result.status, out: result.stdout.trim(), err: result.stderr.trim() };
     }
   }
@@ -121,6 +123,11 @@ export class Git {
   }
 
   commitTree(tree, parents, message) { return this.out(['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-F', '-'], { input: message }); }
+
+  // The files of a commit under a prefix, and what one of them holds. null: it could not be read.
+  files(commit, prefix = '') { return this.out(['ls-tree', '-r', '--name-only', commit]).split('\n').filter((name) => name && name.startsWith(prefix)); }
+
+  show(commit, file) { const shown = this.run(['show', `${commit}:${file}`], { ok: [0, 128] }); return shown.status === 0 ? shown.out : null; }
 
   emptyTree() { this.empty ||= this.out(['mktree'], { input: '' }); return this.empty; }
 

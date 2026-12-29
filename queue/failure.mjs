@@ -65,6 +65,14 @@ export const INFRA = Object.freeze({
   'deploy-unconfirmed': { again: false, what: 'a deploy reported success and production does not serve the commit' },
   'observation-unavailable': { again: false, what: 'what production serves could not be read' },
   'status-missing': { again: false, what: 'a required check has not reported on a queued head for longer than the limit' },
+  // A rollout judged on telemetry (queue/rollout.mjs). Each is an answer that is `unknown`: nothing is
+  // promoted on it and nobody is blamed for it. `rollout`: only a production that can hold two builds has
+  // these, which today is the stand-in's; the real adapter cannot meet them.
+  'telemetry-unavailable': { rollout: true, again: true, what: 'the telemetry provider could not be read, so the candidate could not be judged' },
+  'telemetry-inconclusive': { rollout: true, again: false, what: 'the telemetry provider answered, and there was not enough to say whether the candidate is worse' },
+  'marker-missing': { rollout: true, again: false, what: 'no deployment marker names the candidate, so there is no window to judge' },
+  'rollout-timeout': { rollout: true, again: false, what: 'a rollout took longer than it may; traffic was put back' },
+  'run-cancelled': { rollout: true, again: false, what: 'the run was told to stop in the middle of a rollout; traffic was put back' },
   unclassified: { again: false, what: 'a failure nobody classified' },
 });
 

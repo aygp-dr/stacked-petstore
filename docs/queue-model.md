@@ -279,6 +279,8 @@ So the lab lane comes before the hand landing of a change under `queue/`, and do
 
 `61-env-lab.yml` keeps what the queue depends on in `60-env-production.yml` and drops the deploy: the three modes, each refusing any commit but its own; the validated build taken by run id and checked by digest; the attestation, for the lab lane; the stamp; and a verify step that reads commit, run and attempt back from what is served, then runs the commit's smoke test and the e2e tests. "Served" is the stamped build on loopback inside the runner. Afterwards, what the lab lane's production serves is by definition the commit of the last run of that workflow whose deploy job succeeded, and the driver reads it from GitHub's record of those runs: a run that verified, its commit; a run that deployed and did not verify, a build nobody vouches for (the queue rolls back, or halts); a run refused before deploying, no change; a run still going, in doubt, so nothing is admitted.
 
+On the local stand-in the mock production can also hold two builds and split traffic between them, which is what a rollout judged on telemetry needs: [`rollout-model.md`](rollout-model.md). The workflow has one slot.
+
 ### The life of `lab`
 
 - **Created** by the lane's first reset, at `main`'s head. Until then a drain of the lab lane finds no branch and does nothing (`absent`): not an error, not a halt.
@@ -379,7 +381,7 @@ The driver asks production one question, "which commit do you serve", in two pla
 - **At the door** (the read every run begins with, and repeats before it touches production): no answer, **nothing is admitted**. The door also asks whether a production run is queued or going that this run did not start; one that is, shuts it the same way (`production-busy`). The run ends. This is the stricter of the two, and deliberately: everything the driver does next takes the commit production serves as its starting point (what it compares `main` and the tag with, what a rollback goes back to). A queue that cannot see production does not start changing it.
 - **After a deploy** (the read that confirms the group is there): no answer, **nothing is promoted**. The group is rolled back and nobody is ejected. The queue is not stopped for the next run by this alone.
 
-A rollout that judges a candidate on telemetry is the second kind of question: missing data never promotes, and it does not close the door. Only the question "is the estate what the queue left" closes the door.
+A rollout that judges a candidate on telemetry is the second kind of question: missing data never promotes, and it does not close the door. That model, for the lab lane's mock production on the local stand-in, is [`rollout-model.md`](rollout-model.md). Only the question "is the estate what the queue left" closes the door.
 
 ### The named failures, and where each ends
 
@@ -510,7 +512,7 @@ An ejection that fails part way is written down with the words it is owed, and t
 | | |
 |---|---|
 | it is not | a halt. No verdict on a change stops the queue: a verdict costs the change, and the queue goes on. (One thing a change's author can do does halt it, through the bound on evidence: see the defects that stand, below.) What halts the queue is the estate not being what the queue left (section 2) and the platform (above) |
-| it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: **one for each change ejected** for a failed gate (`failed`) or a production verdict (`production`). Nothing else: not `ends-runner`, which is evidence and not a verdict. A production verdict is one, not two: until 2026-12-24 its rollback was counted as well as its ejection |
+| it counts | within the last `BREAKER_WINDOW` landings, and since it was last cleared: **one for each change ejected** for a failed gate (`failed`) or a production verdict (`production`), and, in a rollout judged on telemetry, one for each change set aside on a verdict read from telemetry (`held`; [`rollout-model.md`](rollout-model.md)). Nothing else: not `ends-runner`, which is evidence and not a verdict. A production verdict is one, not two: until 2026-12-24 its rollback was counted as well as its ejection |
 | it trips | when that count is more than `BREAKER_THRESHOLD` (3: so the fourth such change); checked at each admission; written to the log once (`breaker-trip`) |
 | while tripped | the queue runs on, in groups of one, and the risk rule is asked with every change's tier raised by one |
 | it clears | only by `clear-breaker`, with a reason, by someone with the lane's clear permission; written to the log (`breaker-clear`). Not by time, not by landings, not by clearing a halt, not by a reset |
@@ -571,7 +573,7 @@ An independent read of `31bd44c` (2026-12-24) found these, each run unless marke
 - **The streak counts ejections, not changes.** One pull request that really ends its runner, given `queue` again on the same head twice with nothing landing between, halts the lane as `evidence-streak` on its third run, and is told twice that it may be clean. So one author can halt the lane.
 - **A landing between ejections ends the streak, so a fault that spares some changes is not bounded by `EVIDENCE_LIMIT`.** Nine clean changes, with a fault that loses the runs carrying seven of them: six are ejected before the halt, and only the last two are told they may be clean.
 - **With the remote unreachable when a run starts, the driver dies** (exit 1, not 4), after printing that the failure could not be recorded. Nothing is touched. T79 removes the remote only after a sync has succeeded.
-- **At the landing push, a remote that fails in words on neither of git's lists ends the driver** with the group on production and the intent standing: a server that closes the connection ("Empty reply from server"), or answers 429. The next run recovers. For `gh`, anything unrecognised is the platform; for git it is still the other way round.
+- **At the landing push, a remote that fails in words on neither of git's lists ends the driver** with the group on production and the intent standing: a server that closes the connection ("Empty reply from server"), or answers 429. The next run recovers. For `gh`, anything unrecognised is the platform. For git that has held for a read of the remote since 2026-12-27 (`fresh()`; [`rollout-model.md`](rollout-model.md), R26, T98); for a push, which is this case, it is still the other way round.
 - **The last resend of the landing push arrives, its answer is lost, and the remote cannot be read and then can:** the log ends `landed`, `rolled-back:landing-unanswered`, `halt:race`, with the change merged and never told. The fourth send of four only.
 - **A refused start of a workflow is retried only in the stand-in.** `gh` prints "not found on the default branch" with no status; the stand-in adds `HTTP 404`. The real words are read as a start that was not seen: waited for, not retried. That is safe, and it is not what T39, T40, T42, T78 and T80 exercise.
 - **A `queue: success` status stays on a group head that did not land**, except on the refused path.
